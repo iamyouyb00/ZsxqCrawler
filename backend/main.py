@@ -389,7 +389,8 @@ class ColumnsSettingsRequest(BaseModel):
     itemsPerBatch: Optional[int] = Field(default=10, ge=3, le=50, description="每批次处理数量")
     downloadFiles: Optional[bool] = Field(default=True, description="是否下载文件")
     downloadVideos: Optional[bool] = Field(default=True, description="是否下载视频(需要ffmpeg)")
-    cacheImages: Optional[bool] = Field(default=True, description="是否缓存图片")
+    downloadImages: Optional[bool] = Field(default=None, description="是否下载图片")
+    cacheImages: Optional[bool] = Field(default=None, description="兼容旧字段，语义同 downloadImages")
     incrementalMode: Optional[bool] = Field(default=False, description="增量模式：跳过已存在的文章详情")
 
 class AccountCreateRequest(BaseModel):
@@ -3912,7 +3913,7 @@ async def clear_file_database(group_id: str):
                     if success:
                         print(f"✅ 图片缓存已清空: {message}")
                     else:
-                        print(f"⚠️ 清空图片缓存失败: {message}")
+                        print(f"⚠️ 清空图片下载失败: {message}")
                     # 清除缓存管理器实例
                     clear_group_cache_manager(group_id)
                 except Exception as cache_error:
@@ -3977,7 +3978,7 @@ async def clear_topic_database(group_id: str):
                     if success:
                         print(f"✅ 图片缓存已清空: {message}")
                     else:
-                        print(f"⚠️ 清空图片缓存失败: {message}")
+                        print(f"⚠️ 清空图片下载失败: {message}")
                     # 清除缓存管理器实例
                     clear_group_cache_manager(group_id)
                 except Exception as cache_error:
@@ -6149,7 +6150,7 @@ async def delete_group_local(group_id: str):
                     print(f"⚠️ 删除图片缓存目录失败: {e}")
             clear_group_cache_manager(group_id)
         except Exception as e:
-            print(f"⚠️ 清理图片缓存失败: {e}")
+            print(f"⚠️ 清理图片下载失败: {e}")
 
         # 若群组目录已空，则删除该目录
         try:
@@ -6396,7 +6397,13 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         items_per_batch = settings.itemsPerBatch or 10
         download_files = settings.downloadFiles if settings.downloadFiles is not None else True
         download_videos = settings.downloadVideos if settings.downloadVideos is not None else True
-        cache_images = settings.cacheImages if settings.cacheImages is not None else True
+        if settings.downloadImages is not None:
+            download_images = settings.downloadImages
+        elif settings.cacheImages is not None:
+            download_images = settings.cacheImages
+        else:
+            download_images = True
+        cache_images = download_images
         incremental_mode = settings.incrementalMode if settings.incrementalMode is not None else False
         
         add_task_log(task_id, f"📚 开始采集群组 {group_id} 的专栏内容")
@@ -6407,7 +6414,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, f"   📦 批次大小: {items_per_batch} 个请求")
         add_task_log(task_id, f"   📥 下载文件: {'是' if download_files else '否'}")
         add_task_log(task_id, f"   🎬 下载视频: {'是' if download_videos else '否'}")
-        add_task_log(task_id, f"   🖼️ 缓存图片: {'是' if cache_images else '否'}")
+        add_task_log(task_id, f"   🖼️ 下载图片: {'是' if download_images else '否'}")
         add_task_log(task_id, f"   🔄 增量模式: {'是（跳过已存在）' if incremental_mode else '否（全量采集）'}")
         add_task_log(task_id, "=" * 50)
         
@@ -6740,7 +6747,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                 log_exception(f"文件下载失败: file_id={file_id}, file_name={file_name}, topic_id={topic_id}")
                                 add_task_log(task_id, f"         ⚠️ 文件下载失败: {fe}")
                 
-                # 缓存图片
+                # 下载图片
                 if cache_images:
                     talk = topic_detail.get('talk', {}) if 'talk' in topic_detail else {}
                     topic_images = talk.get('images', [])
@@ -6760,10 +6767,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                     db.update_image_local_path(image_id, str(local_path))
                                     images_count += 1
                                 elif error_msg:
-                                    add_task_log(task_id, f"      ⚠️ 图片缓存失败: {error_msg}")
+                                    add_task_log(task_id, f"      ⚠️ 图片下载失败: {error_msg}")
                             except Exception as ie:
-                                log_exception(f"图片缓存失败: image_id={image_id}, url={original_url}")
-                                add_task_log(task_id, f"      ⚠️ 图片缓存失败: {ie}")
+                                log_exception(f"图片下载失败: image_id={image_id}, url={original_url}")
+                                add_task_log(task_id, f"      ⚠️ 图片下载失败: {ie}")
                 
                 # 处理视频
                 talk_for_video = topic_detail.get('talk', {}) if 'talk' in topic_detail else {}
@@ -6835,7 +6842,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             add_task_log(task_id, f"   ⏭️ 跳过已存在文章: {skipped_count} 篇")
         add_task_log(task_id, f"   📥 下载文件: {files_count} 个" + (f" (跳过 {files_skipped} 个已存在)" if files_skipped > 0 else ""))
         add_task_log(task_id, f"   🎬 下载视频: {videos_count} 个" + (f" (跳过 {videos_skipped} 个已存在)" if videos_skipped > 0 else ""))
-        add_task_log(task_id, f"   🖼️ 缓存图片: {images_count} 张")
+        add_task_log(task_id, f"   🖼️ 下载图片: {images_count} 张")
         add_task_log(task_id, f"   📡 总请求数: {request_count} 次")
         add_task_log(task_id, "=" * 50)
         

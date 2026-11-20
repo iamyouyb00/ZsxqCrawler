@@ -54,7 +54,7 @@ function ColumnsPageContent() {
   const [itemsPerBatch, setItemsPerBatch] = useState(10);
   const [downloadFiles, setDownloadFiles] = useState(true);
   const [downloadVideos, setDownloadVideos] = useState(true);
-  const [cacheImages, setCacheImages] = useState(true);
+  const [downloadImages, setDownloadImages] = useState(true);
   const [incrementalMode, setIncrementalMode] = useState(true);  // 默认开启增量模式
   
   // 删除确认对话框
@@ -286,7 +286,8 @@ function ColumnsPageContent() {
         itemsPerBatch,
         downloadFiles,
         downloadVideos,
-        cacheImages,
+        downloadImages,
+        cacheImages: downloadImages,
         incrementalMode,
       };
       
@@ -1198,11 +1199,11 @@ function ColumnsPageContent() {
                       <label className="flex items-center gap-2 cursor-pointer">
                         <input
                           type="checkbox"
-                          checked={cacheImages}
-                          onChange={(e) => setCacheImages(e.target.checked)}
+                          checked={downloadImages}
+                          onChange={(e) => setDownloadImages(e.target.checked)}
                           className="w-4 h-4 rounded border-input accent-primary"
                         />
-                        <span className="text-sm">缓存图片</span>
+                        <span className="text-sm">下载图片</span>
                       </label>
                     </div>
                   </div>

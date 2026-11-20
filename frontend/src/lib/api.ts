@@ -1297,6 +1297,8 @@ export interface ColumnsFetchSettings {
   itemsPerBatch?: number;
   downloadFiles?: boolean;
   downloadVideos?: boolean;
+  downloadImages?: boolean;
+  /** 兼容旧后端/旧前端字段，语义同 downloadImages */
   cacheImages?: boolean;
   incrementalMode?: boolean;
 }
