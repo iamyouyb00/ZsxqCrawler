@@ -26,13 +26,16 @@ ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无�
 
 ```
 %APPDATA%\zsxq-crawler-desktop\
-├── config.toml          # 配置文件（自动生成）
+├── config.toml          # 账号与采集参数配置（自动生成）
+├── schedule.toml        # 定时采集+下载配置（在「定时采集」中保存后生成）
 └── output\
     ├── databases\       # SQLite 数据库
-    ├── logs\            # 日志
+    ├── logs\            # 日志（含 imports\ 导入报告）
     ├── downloads\       # 下载的文件
     └── images\          # 图片缓存
 ```
+
+> `config.toml` 与 `schedule.toml` 相互独立：前者由「账号管理 / 采集下载设置」写入，后者只由「定时采集」写入，不会被对方覆盖。
 
 > 不放在安装目录，是为了避免 Program Files 写权限问题，并保证升级/卸载时不误删数据。
 
@@ -44,8 +47,9 @@ ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无�
 
 ```
 D:\Tools\ZsxqCrawler\
-├── ZsxqCrawler-1.0.0-portable.exe
+├── ZsxqCrawler-x.x.x-portable.exe
 ├── config.toml          # 首次启动自动生成
+├── schedule.toml        # 定时配置（保存定时设置后生成）
 └── output\
     ├── databases\
     ├── logs\
@@ -53,7 +57,7 @@ D:\Tools\ZsxqCrawler\
     └── images\
 ```
 
-> 移动软件时，连同 `config.toml` 和 `output` 一起复制即可完成迁移。
+> 移动软件时，连同 `config.toml`、`schedule.toml` 和 `output` 一起复制即可完成迁移。
 > 不要放在 Program Files、系统盘根目录等需要管理员权限的位置。
 
 ### 3. 首次配置
@@ -161,11 +165,24 @@ Electron 开发模式默认加载 `http://localhost:3060`；如果 Next dev serv
 
 ### 1. 应用内操作
 
-- **导出全部数据**：在社群选择页点击「全部导出」，下载 `zsxq_output_<时间戳>.zip`
-- **导出单个社群**：在社群卡片上点击导出按钮，下载 `zsxq_group_<groupId>_<时间戳>.zip`
-- **导入数据**：在首次配置页或社群选择页点击「导入」，选择 ZIP 文件；应用会先显示社群列表、数据大小和冲突检查结果，确认后才会写入
+**导出**（社群选择页点击「导出」按钮）：
 
-导入前应停止正在运行的采集/下载任务。只要 ZIP 中有一个社群在本地已存在，整包都会被拒绝导入（HTTP 409），不会做部分覆盖。
+| 模式 | 说明 | 产物命名 |
+|------|------|----------|
+| 全量导出 | 导出所有本地社群的数据 | `zsxq_output_<时间戳>.zip` |
+| 单一导出 | 勾选一个或多个指定社群 | `zsxq_groups_<时间戳>.zip` |
+| 单社群快捷导出 | 社群卡片上的导出按钮 | `zsxq_group_<groupId>_<时间戳>.zip` |
+
+导出为后台任务，界面显示进度百分比，完成后自动下载。压缩统一使用程序内置的 `zipfile.ZIP_DEFLATED`，不调用外部压缩软件；`manifest.json` 中 `compression` 字段记录该标识。所选社群没有可导出的本地数据时不会生成空包。
+
+**导入**（首次配置页或社群选择页点击「导入」）：
+
+1. 点击「导入」后弹出系统文件选择窗口，选中 ZIP 文件
+2. 应用读取包内 `manifest.json`，显示社群列表、数据大小和冲突检查结果
+3. 对已存在的社群可选择冲突策略：**跳过 / 覆盖 / 合并**
+4. 确认后后台执行导入，实时显示进度；完成后生成导入报告
+
+导入前应停止正在运行的采集/下载任务。若存在活跃任务，导入接口返回 HTTP 409。导入结果按社群逐条记录（新增/合并/替换/跳过/失败及备份路径），可在「导入报告」中查看最近 50 次记录与明细。
 
 ### 2. 导入包格式
 
@@ -205,12 +222,14 @@ zsxq_group_123456789_20261120_091500.zip
             └── ...
 ```
 
+多选社群包（`zsxq_groups_<时间戳>.zip`）结构与全量包相同，但只包含所选社群的 `output/databases/<groupId>/` 目录。
+
 关键规则：
 
 | 路径 | 要求 |
 |------|------|
 | `manifest.json` | 必需，必须在 ZIP 根目录 |
-| `output/` | `all_output` 包必须存在 |
+| `output/` | `all_output` 与 `selected_groups` 包必须存在 |
 | `output/databases/<groupId>/` | 社群数据实际位置；`<groupId>` 必须为纯数字 |
 | `output/logs/` | 全部导出会包含，属于可选内容 |
 | `zsxq_config.db` | 不允许打包，包含账号/配置数据库 |
@@ -229,6 +248,7 @@ zsxq_group_123456789_20261120_091500.zip
   "export_type": "all_output",
   "exported_at": "2026-11-20T09:15:00+08:00",
   "source_root": "output",
+  "compression": "internal:zipfile:ZIP_DEFLATED",
   "data_size_bytes": 1577484391,
   "groups_count": 1,
   "groups": [
@@ -267,9 +287,10 @@ zsxq_group_123456789_20261120_091500.zip
 |------|------|------|
 | `manifest_version` | 否 | 当前为 `1` |
 | `app` | 是 | 必须等于 `ZsxqCrawler` |
-| `export_type` | 是 | `all_output` 或 `single_group` |
+| `export_type` | 是 | `all_output`、`selected_groups`（多选取社群）或 `single_group` |
 | `exported_at` | 否 | 导出时间，ISO 8601 格式 |
-| `source_root` | 是 | 数据根目录；全部导出为 `output`，单社群为 `output/databases/<groupId>` |
+| `source_root` | 是 | 数据根目录；全部导出与多选导出为 `output`，单社群为 `output/databases/<groupId>` |
+| `compression` | 否 | 压缩方式，应用导出为 `internal:zipfile:ZIP_DEFLATED` |
 | `data_size_bytes` | 否 | 打包前数据总字节数 |
 | `groups_count` | 否 | 社群数量 |
 | `groups` | 是 | 社群数组；每项的 `group_id` 必须为纯数字 |
@@ -307,14 +328,42 @@ zsxq_group_123456789_20261120_091500.zip
 
 ### 5. 导入后的账号与冲突处理
 
-- 导入包不包含 Cookie、账号表或 `config.toml`；新环境导入后仍需在「账号管理」中配置 Cookie
+- 导入包不包含 Cookie、账号表或 `config.toml` / `schedule.toml`；新环境导入后仍需在「账号管理」中配置 Cookie，定时任务需单独设置
 - 全部导出包也会包含 `output/logs/`，导入时会一并写入
-- 若提示社群已存在：先关闭导入，删除本地对应社群目录后再试。删除前请先备份
+- 社群已存在时无需手动删目录：在确认弹窗中选择「跳过 / 覆盖 / 合并」即可；「覆盖」会先备份原有社群数据
+- 导入结果可在「导入报告」中查看：列表显示最近 50 次导入的时间、成功状态与统计，点开可看逐社群的处理结果、备份路径和错误明细
 - 不要直接修改 ZIP 内的 SQLite 文件；导入前请确保应用已停止任务，避免数据库被占用或写入不完整
 
 ---
 
-## 五、常见问题
+## 五、一键定时采集 + 下载
+
+桌面版内置定时任务，可在每天的多个时间段内每隔随机几分钟自动采集并下载数据，适合无人值守地持续跟进星球更新。
+
+**入口**：首页工具栏或群详情页顶部的「定时采集」按钮，点击打开设置弹窗。
+
+**配置项**：
+
+| 配置项 | 说明 |
+|--------|------|
+| 启用开关 | 打开后调度器立即生效，无需重启应用 |
+| 每天的时间段 | 可添加多个 `HH:MM - HH:MM` 时段；支持跨午夜（如 `22:00 - 06:00`） |
+| 随机间隔（分钟） | 每次触发后，在最小值与最大值之间随机取一个分钟数作为下次触发间隔 |
+| 执行动作 | 可勾选「采集最新数据」「下载文件」，两者可同时启用 |
+| 定时星球 | 选择要处理的星球；不选则处理全部本地星球 |
+
+**状态与验证**：
+
+- 设置弹窗实时显示：运行状态、当前所处时段、下次触发时间、今日已触发次数、上次触发时间
+- 修改配置点「保存设置」后立即生效；点「立即执行一次」可手动触发一轮用于验证
+- 每轮定时任务在「任务状态」面板中以 `⏰ 定时采集+下载` 类型出现，可查看实时日志
+- 存在其他采集/下载任务时，定时触发会自动跳过，避免并发冲突
+
+**配置存储**：保存在数据目录的 `schedule.toml`（见第一节路径），与 `config.toml` 相互独立；迁移/备份时请一并复制。
+
+---
+
+## 六、常见问题
 
 **Q: 应用启动后白屏？**
 A: 确认 `frontend/out/index.html` 存在；开发模式确认 `localhost:3060` 已启动。查看终端中 Electron 与后端日志。
@@ -332,7 +381,10 @@ A: 关闭应用后，把源码仓库根目录的 `config.toml` 和 `output/` 复
 A: Electron 会自动从 8208 向后查找可用端口，无需手动处理。
 
 **Q: 如何查看日志？**
-A: 安装版：`%APPDATA%\zsxq-crawler-desktop\output\logs`；绿色版：exe 同级 `output\logs`。
+A: 安装版：`%APPDATA%\zsxq-crawler-desktop\output\logs`；绿色版：exe 同级 `output\logs`。导入报告单独存放在 `output\logs\imports\`。
+
+**Q: 定时任务到点没有执行？**
+A: 依次检查：① 启用开关是否打开、状态是否显示「运行中」；② 当前时间是否落在配置的时间段内（弹窗会显示「当前时段」）；③ 是否有其他采集/下载任务在运行（有活跃任务时会自动跳过）；④ 下次触发时间是否还在等待随机间隔内。可用「立即执行一次」验证配置是否正确。
 
 **Q: 卸载会删除数据吗？**
 A: 安装版卸载不会删除 `%APPDATA%` 下的数据；绿色版直接删除整个目录即可（含数据）。
