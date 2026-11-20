@@ -1,14 +1,14 @@
 @echo off
 setlocal
-REM åˆ‡æ¢åˆ°é¡¹ç›®æ ¹ç›®å½•ï¼Œä¿è¯ä»ä»»æ„ç›®å½•å¯åŠ¨éƒ½èƒ½æ­£ç¡®è§£æç›¸å¯¹è·¯å¾„
+REM ÇĞ»»µ½ÏîÄ¿¸ùÄ¿Â¼£¬±£Ö¤´ÓÈÎÒâÄ¿Â¼Æô¶¯¶¼ÄÜÕıÈ·½âÎöÏà¶ÔÂ·¾¶
 cd /d "%~dp0.."
-REM åç«¯ PyInstaller æ‰“åŒ…è„šæœ¬ (Windows)
+REM ºó¶Ë PyInstaller ´ò°ü½Å±¾ (Windows)
 
-echo === å¼€å§‹æ‰“åŒ…åç«¯ ===
+echo === ¿ªÊ¼´ò°üºó¶Ë ===
 
-REM åˆ›å»ºè™šæ‹Ÿç¯å¢ƒï¼ˆå¦‚æœä¸å­˜åœ¨ï¼‰
+REM ´´½¨ĞéÄâ»·¾³£¨Èç¹û²»´æÔÚ£©
 if not exist ".venv-build" (
-    echo åˆ›å»ºæ„å»ºè™šæ‹Ÿç¯å¢ƒ...
+    echo ´´½¨¹¹½¨ĞéÄâ»·¾³...
     where python >nul 2>nul
     if errorlevel 1 (
         py -m venv .venv-build
@@ -18,19 +18,19 @@ if not exist ".venv-build" (
     if errorlevel 1 goto :error
 )
 
-REM æ¿€æ´»è™šæ‹Ÿç¯å¢ƒ
+REM ¼¤»îĞéÄâ»·¾³
 call .venv-build\Scripts\activate.bat
 if errorlevel 1 goto :error
 
-REM å®‰è£…ä¾èµ–
-echo å®‰è£…ä¾èµ–...
+REM °²×°ÒÀÀµ
+echo °²×°ÒÀÀµ...
 python -m pip install -q pyinstaller
 if errorlevel 1 goto :error
 python -m pip install -q -e .
 if errorlevel 1 goto :error
 
-REM æ‰“åŒ…ï¼ˆä½¿ç”¨ specï¼Œç»Ÿä¸€è¾“å‡ºåˆ° backend\distï¼‰
-echo æ‰§è¡Œ PyInstaller æ‰“åŒ…...
+REM ´ò°ü£¨Ê¹ÓÃ spec£¬Í³Ò»Êä³öµ½ backend\dist£©
+echo Ö´ĞĞ PyInstaller ´ò°ü...
 python -m PyInstaller ^
     --clean ^
     --noconfirm ^
@@ -39,11 +39,11 @@ python -m PyInstaller ^
     backend\zsxq-backend.spec
 if errorlevel 1 goto :error
 
-echo === åç«¯æ‰“åŒ…å®Œæˆ ===
-echo è¾“å‡º: backend\dist\zsxq-backend.exe
+echo === ºó¶Ë´ò°üÍê³É ===
+echo Êä³ö: backend\dist\zsxq-backend.exe
 exit /b 0
 
 :error
 echo.
-echo [é”™è¯¯] åç«¯æ‰“åŒ…å¤±è´¥ï¼Œè¯·æŸ¥çœ‹ä¸Šæ–¹æ—¥å¿—ã€‚
+echo [´íÎó] ºó¶Ë´ò°üÊ§°Ü£¬Çë²é¿´ÉÏ·½ÈÕÖ¾¡£
 exit /b 1

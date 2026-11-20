@@ -1,11 +1,11 @@
 @echo off
 setlocal
-REM åˆ‡æ¢åˆ°é¡¹ç›®æ ¹ç›®å½•ï¼Œä¿è¯ä»ä»»æ„ç›®å½•å¯åŠ¨éƒ½èƒ½æ­£ç¡®è§£æç›¸å¯¹è·¯å¾„
+REM ÇĞ»»µ½ÏîÄ¿¸ùÄ¿Â¼£¬±£Ö¤´ÓÈÎÒâÄ¿Â¼Æô¶¯¶¼ÄÜÕıÈ·½âÎöÏà¶ÔÂ·¾¶
 cd /d "%~dp0.."
-REM ä»…ç”Ÿæˆ Windows ç»¿è‰²å…å®‰è£…ç‰ˆï¼ˆportable exeï¼‰
+REM ½öÉú³É Windows ÂÌÉ«Ãâ°²×°°æ£¨portable exe£©
 
 echo ========================================
-echo   ZsxqCrawler ç»¿è‰²å…å®‰è£…ç‰ˆæ‰“åŒ…
+echo   ZsxqCrawler ÂÌÉ«Ãâ°²×°°æ´ò°ü
 echo ========================================
 
 call scripts\build-backend.bat
@@ -13,35 +13,35 @@ if errorlevel 1 goto :error
 
 cd frontend
 if not exist node_modules (
-    echo å®‰è£…å‰ç«¯ä¾èµ–...
+    echo °²×°Ç°¶ËÒÀÀµ...
     call npm install
     if errorlevel 1 goto :error
 )
-echo æ‰§è¡Œ Next.js é™æ€å¯¼å‡º...
+echo Ö´ĞĞ Next.js ¾²Ì¬µ¼³ö...
 set NEXT_PUBLIC_PACKAGED=true
 call npm run build
 if errorlevel 1 goto :error
 cd ..
 
 if not exist node_modules\electron-builder (
-    echo å®‰è£… Electron æ‰“åŒ…ä¾èµ–...
+    echo °²×° Electron ´ò°üÒÀÀµ...
     call npm install electron electron-builder --save-dev
     if errorlevel 1 goto :error
 )
 
-echo ç”Ÿæˆä¾¿æºç‰ˆ exe...
+echo Éú³É±ãĞ¯°æ exe...
 call npx --no-install electron-builder --win portable --x64
 if errorlevel 1 goto :error
 
 echo.
 echo ========================================
-echo   æ‰“åŒ…å®Œæˆï¼
-echo   è¾“å‡º: dist\ZsxqCrawler-*-portable.exe
-echo   æ•°æ®ä¿å­˜åœ¨ portable exe åŒçº§ç›®å½•ï¼ˆoutputã€config.tomlï¼‰
+echo   ´ò°üÍê³É£¡
+echo   Êä³ö: dist\ZsxqCrawler-*-portable.exe
+echo   Êı¾İ±£´æÔÚ portable exe Í¬¼¶Ä¿Â¼£¨output¡¢config.toml£©
 echo ========================================
 exit /b 0
 
 :error
 echo.
-echo [é”™è¯¯] æ‰“åŒ…å¤±è´¥ï¼Œè¯·æŸ¥çœ‹ä¸Šæ–¹æ—¥å¿—ã€‚
+echo [´íÎó] ´ò°üÊ§°Ü£¬Çë²é¿´ÉÏ·½ÈÕÖ¾¡£
 exit /b 1

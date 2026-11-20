@@ -1,30 +1,30 @@
 @echo off
 setlocal
-REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
+REM �л�����Ŀ��Ŀ¼����֤������Ŀ¼����������ȷ�������·��
 cd /d "%~dp0.."
-REM 前端静态导出脚本 (Windows)
+REM ǰ�˾�̬�����ű� (Windows)
 
-echo === 开始构建前端 ===
+echo === ��ʼ����ǰ�� ===
 
 cd frontend
 if errorlevel 1 goto :error
 
 if not exist node_modules (
-    echo 安装前端依赖...
+    echo ��װǰ������...
     call npm install
     if errorlevel 1 goto :error
 )
 
-echo 执行 Next.js 静态导出...
+echo ִ�� Next.js ��̬����...
 set NEXT_PUBLIC_PACKAGED=true
 call npm run build
 if errorlevel 1 goto :error
 cd ..
 
-echo === 前端构建完成 ===
-echo 输出目录: frontend/out/
+echo === ǰ�˹������ ===
+echo ���Ŀ¼: frontend/out/
 exit /b 0
 
 :error
-echo [错误] 前端构建失败
+echo [����] ǰ�˹���ʧ��
 exit /b 1
