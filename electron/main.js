@@ -1,5 +1,5 @@
 const { app, BrowserWindow, dialog, ipcMain } = require("electron");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
@@ -65,6 +65,22 @@ async function findAvailablePort(startPort) {
     }
   }
   return startPort;
+}
+
+/**
+ * 启动窗口前强制清理所有后端进程。
+ * 应用已通过 single-instance lock 保证只有一个实例，因此不会误杀本应用的正常后端。
+ */
+function killExistingBackends() {
+  if (process.platform !== "win32") return;
+  try {
+    spawnSync("taskkill", ["/IM", "zsxq-backend.exe", "/F", "/T"], {
+      windowsHide: true,
+      stdio: "ignore",
+    });
+  } catch (e) {
+    // ignore
+  }
 }
 
 function startBackend() {
@@ -273,13 +289,13 @@ function stopAll() {
     const pid = backendProcess.pid;
     try {
       if (process.platform === "win32" && pid) {
-        // PyInstaller onefile 会派生子进程，必须连同进程树一起结束，
-        // 否则关闭应用后后端仍占用端口。
-        spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        // PyInstaller onefile 会派生子进程，必须同步结束整个进程树，
+        // 否则应用退出后后端仍占用端口。spawnSync 保证退出前完成清理。
+        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
           windowsHide: true,
           stdio: "ignore",
         });
-      } else {
+      } else if (pid) {
         backendProcess.kill();
       }
     } catch (e) {
@@ -313,6 +329,7 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     try {
+      killExistingBackends();
       await startBackend();
       await createWindow();
     } catch (err) {
@@ -329,6 +346,14 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  stopAll();
+});
+
+app.on("will-quit", () => {
+  stopAll();
+});
+
+process.on("exit", () => {
   stopAll();
 });
 
