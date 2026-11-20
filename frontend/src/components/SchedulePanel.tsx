@@ -1,0 +1,299 @@
+'use client';
+
+import { useCallback, useEffect, useState } from 'react';
+import { toast } from 'sonner';
+import { Loader2, Play, Plus, Trash2 } from 'lucide-react';
+
+import { apiClient, Group, ScheduleSettings, ScheduleStatus } from '@/lib/api';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Badge } from '@/components/ui/badge';
+import { cn } from '@/lib/utils';
+
+interface SchedulePanelProps {
+  groups?: Group[];
+  embedded?: boolean;
+}
+
+const DEFAULT_SETTINGS: ScheduleSettings = {
+  enabled: false,
+  windows: [{ start: '08:00', end: '22:00' }],
+  interval_min: 5,
+  interval_max: 15,
+  group_ids: [],
+  run_crawl: true,
+  run_download: true,
+};
+
+export default function SchedulePanel({ groups: groupsProp, embedded = false }: SchedulePanelProps) {
+  const [groups, setGroups] = useState<Group[]>(groupsProp || []);
+  const [settings, setSettings] = useState<ScheduleSettings>(DEFAULT_SETTINGS);
+  const [status, setStatus] = useState<ScheduleStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [runningNow, setRunningNow] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const result = await apiClient.getScheduleSettings();
+      setSettings({ ...DEFAULT_SETTINGS, ...result.settings });
+      setStatus(result.status);
+      if (!groupsProp) {
+        try {
+          const groupData = await apiClient.getGroups();
+          setGroups(groupData.groups || []);
+        } catch {
+          // 群组列表加载失败不影响定时配置编辑
+        }
+      }
+    } catch (err) {
+      toast.error(`加载定时配置失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  }, [groupsProp]);
+
+  useEffect(() => {
+    void load();
+    const timer = window.setInterval(() => {
+      apiClient.getScheduleSettings().then((r) => setStatus(r.status)).catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [load]);
+
+  const updateWindow = (index: number, patch: Partial<{ start: string; end: string }>) => {
+    setSettings((prev) => ({
+      ...prev,
+      windows: prev.windows.map((w, i) => (i === index ? { ...w, ...patch } : w)),
+    }));
+  };
+
+  const toggleGroup = (groupId: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      group_ids: prev.group_ids.includes(groupId)
+        ? prev.group_ids.filter((id) => id !== groupId)
+        : [...prev.group_ids, groupId],
+    }));
+  };
+
+  const handleSave = async () => {
+    if (settings.interval_min > settings.interval_max) {
+      toast.error('随机间隔最小值不能大于最大值');
+      return;
+    }
+    for (const window of settings.windows) {
+      if (!/^\d{2}:\d{2}$/.test(window.start) || !/^\d{2}:\d{2}$/.test(window.end)) {
+        toast.error('时间段需为 HH:MM 格式');
+        return;
+      }
+    }
+    setSaving(true);
+    try {
+      const result = await apiClient.updateScheduleSettings(settings);
+      setSettings(result.settings);
+      const latest = await apiClient.getScheduleSettings();
+      setStatus(latest.status);
+      toast.success('定时配置已保存并立即生效');
+    } catch (err) {
+      toast.error(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleRunNow = async () => {
+    setRunningNow(true);
+    try {
+      const result = await apiClient.runScheduleNow();
+      toast.success(`定时任务已创建: ${result.task_id}`);
+    } catch (err) {
+      toast.error(`触发失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRunningNow(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center py-12 text-sm text-muted-foreground">
+        <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 加载定时配置中...
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <Card>
+        <CardHeader className={embedded ? 'px-0 pt-1 pb-3' : undefined}>
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              {!embedded && <CardTitle>定时采集 + 下载</CardTitle>}
+              {!embedded && <CardDescription>在每天的多个时间段内，每隔随机几分钟自动采集并下载一次数据。</CardDescription>}
+            </div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={settings.enabled}
+                onChange={(e) => setSettings((prev) => ({ ...prev, enabled: e.target.checked }))}
+                className="h-4 w-4 accent-emerald-600"
+              />
+              <span className={cn(settings.enabled ? 'text-emerald-600 font-medium' : 'text-muted-foreground')}>
+                {settings.enabled ? '已启用' : '未启用'}
+              </span>
+            </label>
+          </div>
+        </CardHeader>
+        <CardContent className={embedded ? 'space-y-5 px-0' : 'space-y-5'}>
+          <div className="flex flex-wrap gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs">
+            <span>状态：<Badge variant={status?.running ? 'secondary' : 'outline'}>{status?.running ? '运行中' : '已停止'}</Badge></span>
+            <span>当前时段：{status?.active_window || '-'}</span>
+            <span>下次触发：{status?.next_run_at ? new Date(status.next_run_at).toLocaleString('zh-CN') : '-'}</span>
+            <span>今日已触发：{status?.runs_today ?? 0} 次</span>
+            {status?.last_run_at && <span>上次触发：{new Date(status.last_run_at).toLocaleString('zh-CN')}</span>}
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div>
+                <Label>每天的时间段</Label>
+                <p className="text-xs text-muted-foreground">仅在以下时间段内触发（支持跨午夜，如 22:00-06:00）</p>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setSettings((prev) => ({ ...prev, windows: [...prev.windows, { start: '20:00', end: '23:00' }] }))}
+              >
+                <Plus className="mr-1 h-3.5 w-3.5" /> 添加时段
+              </Button>
+            </div>
+            {settings.windows.map((window, index) => (
+              <div key={index} className="flex items-center gap-2">
+                <Input
+                  type="time"
+                  value={window.start}
+                  onChange={(e) => updateWindow(index, { start: e.target.value })}
+                  className="w-32"
+                />
+                <span className="text-muted-foreground">至</span>
+                <Input
+                  type="time"
+                  value={window.end}
+                  onChange={(e) => updateWindow(index, { end: e.target.value })}
+                  className="w-32"
+                />
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  disabled={settings.windows.length <= 1}
+                  onClick={() => setSettings((prev) => ({
+                    ...prev,
+                    windows: prev.windows.filter((_, i) => i !== index),
+                  }))}
+                >
+                  <Trash2 className="h-4 w-4 text-destructive" />
+                </Button>
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-2">
+            <Label>随机触发间隔（分钟）</Label>
+            <p className="text-xs text-muted-foreground">每次触发后，在最小与最大值之间随机取一个分钟数作为下次间隔。</p>
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <span className="text-sm">最小</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={settings.interval_min}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, interval_min: Number(e.target.value) }))}
+                  className="w-24"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-sm">最大</span>
+                <Input
+                  type="number"
+                  min={1}
+                  max={1440}
+                  value={settings.interval_max}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, interval_max: Number(e.target.value) }))}
+                  className="w-24"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label>执行动作</Label>
+            <div className="flex flex-wrap gap-5">
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={settings.run_crawl}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, run_crawl: e.target.checked }))}
+                  className="h-4 w-4 accent-emerald-600"
+                />
+                采集最新数据
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={settings.run_download}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, run_download: e.target.checked }))}
+                  className="h-4 w-4 accent-emerald-600"
+                />
+                下载文件
+              </label>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label>定时星球（不选则处理全部本地星球）</Label>
+            <div className="flex flex-wrap gap-2">
+              {groups.length === 0 && <span className="text-sm text-muted-foreground">暂无本地星球</span>}
+              {groups.map((group) => {
+                const checked = settings.group_ids.includes(String(group.group_id));
+                return (
+                  <label
+                    key={group.group_id}
+                    className={cn(
+                      'flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs',
+                      checked ? 'border-emerald-500 bg-emerald-500/10 text-emerald-600' : 'border-border text-muted-foreground'
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleGroup(String(group.group_id))}
+                      className="h-3.5 w-3.5 accent-emerald-600"
+                    />
+                    {group.name}
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
+            <Button onClick={() => void handleSave()} disabled={saving}>
+              {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
+              保存设置
+            </Button>
+            <Button variant="outline" onClick={() => void handleRunNow()} disabled={runningNow}>
+              {runningNow ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Play className="mr-1 h-4 w-4" />}
+              立即执行一次
+            </Button>
+            {status?.last_message && (
+              <span className="text-xs text-muted-foreground">最近消息：{status.last_message}</span>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
+}

@@ -96,6 +96,14 @@ from .zsxq_markdown_exporter import (
     write_temp_markdown_file,
     write_temp_topic_archive,
 )
+from .schedule_manager import (
+    ScheduleManager,
+    ScheduleSettings,
+    ScheduleStatus,
+    TimeWindow,
+    load_schedule_settings,
+    save_schedule_settings,
+)
 
 # 初始化日志系统
 ensure_configured()
@@ -111,7 +119,25 @@ async def lifespan(app: FastAPI):
         log_info("应用启动: 本地群扫描完成")
     except Exception as e:
         log_error(f"应用启动: 本地群扫描失败: {e}", exception=e)
+
+    # 启动定时采集+下载调度器
+    global _schedule_manager
+    try:
+        _schedule_manager = ScheduleManager(
+            trigger=trigger_scheduled_cycle,
+            logger=lambda message: log_info(message),
+        )
+        _schedule_manager.start()
+        log_info("应用启动: 定时调度器已启动")
+    except Exception as e:
+        log_error(f"应用启动: 定时调度器启动失败: {e}", exception=e)
+
     yield
+    if _schedule_manager:
+        try:
+            await _schedule_manager.stop()
+        except Exception as e:
+            log_error(f"应用关闭: 定时调度器停止失败: {e}", exception=e)
     log_info("应用关闭: lifespan 退出")
 
 
@@ -232,6 +258,9 @@ def _set_import_progress(
 sse_connections: Dict[str, List] = {}  # 存储SSE连接
 task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
 file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
+
+# 定时采集+下载调度器（在 lifespan 中启动）
+_schedule_manager: Optional[ScheduleManager] = None
 
 # =========================
 # 本地群扫描（output 目录）
@@ -379,6 +408,21 @@ class FileDownloadRequest(BaseModel):
     download_interval_max: Optional[float] = Field(default=None, ge=1.0, le=300.0, description="随机下载间隔最大值（秒）")
     long_sleep_interval_min: Optional[float] = Field(default=None, ge=10.0, le=3600.0, description="随机长休眠间隔最小值（秒）")
     long_sleep_interval_max: Optional[float] = Field(default=None, ge=10.0, le=3600.0, description="随机长休眠间隔最大值（秒）")
+
+class ScheduleWindowModel(BaseModel):
+    start: str = Field(default="08:00", description="时间段开始 HH:MM")
+    end: str = Field(default="22:00", description="时间段结束 HH:MM")
+
+
+class ScheduleSettingsRequest(BaseModel):
+    enabled: bool = Field(default=False, description="是否启用定时采集+下载")
+    windows: List[ScheduleWindowModel] = Field(default_factory=list, description="每天的时间段列表")
+    interval_min: int = Field(default=5, ge=1, le=1440, description="随机间隔最小值(分钟)")
+    interval_max: int = Field(default=15, ge=1, le=1440, description="随机间隔最大值(分钟)")
+    group_ids: List[str] = Field(default_factory=list, description="要定时的群组ID，空表示全部本地群")
+    run_crawl: bool = Field(default=True, description="是否采集")
+    run_download: bool = Field(default=True, description="是否下载")
+
 
 class ColumnsSettingsRequest(BaseModel):
     """专栏采集设置请求"""
@@ -1232,14 +1276,22 @@ def _zip_directory_with_manifest(
     source_abs = os.path.abspath(source_path)
     allowed_abs = [os.path.abspath(item) for item in (allowed_dirs or [])]
 
-    def is_allowed(path: str) -> bool:
+    def is_allowed(path: str, allow_ancestors: bool = False) -> bool:
         if not allowed_abs:
             return True
         candidate = os.path.abspath(path)
-        return any(
+        if any(
             candidate == item or candidate.startswith(item + os.path.sep)
             for item in allowed_abs
-        )
+        ):
+            return True
+        # 目录剪枝时需要保留目标目录的祖先，否则 os.walk 无法递归进入目标目录。
+        if allow_ancestors:
+            return any(
+                item == candidate or item.startswith(candidate + os.path.sep)
+                for item in allowed_abs
+            )
+        return False
 
     total_files = 0
     for root, _dirs, files in os.walk(source_abs):
@@ -1256,7 +1308,7 @@ def _zip_directory_with_manifest(
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for root, dirs, files in os.walk(source_abs):
             if allowed_abs:
-                dirs[:] = [item for item in dirs if is_allowed(os.path.join(root, item))]
+                dirs[:] = [item for item in dirs if is_allowed(os.path.join(root, item), allow_ancestors=True)]
             dirs.sort()
             files.sort()
             rel_dir = os.path.relpath(root, source_abs)
@@ -1405,6 +1457,13 @@ def _parse_import_archive(archive_bytes: bytes) -> Dict[str, Any]:
             raise HTTPException(status_code=400, detail="单社群导出包 manifest.json 缺少有效目录信息")
         if not any(entry == expected_root or entry.startswith(expected_root + "/") for entry in data_entries):
             raise HTTPException(status_code=400, detail="单社群导出包内容与 manifest.json 目录信息不一致")
+    elif manifest.get("export_type") == "selected_groups":
+        if not group_ids:
+            raise HTTPException(status_code=400, detail="多选社群导出包缺少社群信息")
+        if not data_entries:
+            raise HTTPException(status_code=400, detail="多选社群导出包缺少数据文件")
+        if not any(entry.startswith("output/") for entry in data_entries):
+            raise HTTPException(status_code=400, detail="多选社群导出包缺少 output 数据目录")
     else:
         raise HTTPException(status_code=400, detail="manifest.json 包含未知导出类型")
 
@@ -2130,6 +2189,68 @@ async def preview_import_archive(request: Request):
         raise HTTPException(status_code=500, detail=f"读取导入清单失败: {str(e)}")
 
 
+def _resolve_import_local_path(raw_path: str) -> str:
+    """校验并解析桌面端传入的本地 zip 路径，避免任意路径读取。"""
+    candidate = os.path.abspath(os.path.expanduser(raw_path.strip()))
+    if not os.path.isfile(candidate):
+        raise HTTPException(status_code=400, detail="文件不存在或不是有效路径")
+    if not candidate.lower().endswith(".zip"):
+        raise HTTPException(status_code=400, detail="请选择 zip 文件")
+    return candidate
+
+
+@app.post("/api/import/preview-path")
+async def preview_import_local_path(request: Request):
+    """桌面端专用：后端直接读取本地 zip 路径生成预览，避免大文件经 HTTP 上传。"""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    raw_path = body.get("path") if isinstance(body, dict) else None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise HTTPException(status_code=400, detail="缺少文件路径")
+    file_path = _resolve_import_local_path(raw_path)
+    try:
+        with open(file_path, "rb") as f:
+            archive_bytes = f.read()
+        return await asyncio.to_thread(_build_import_preview, archive_bytes)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取导入清单失败: {str(e)}")
+
+
+@app.post("/api/import/confirm-path")
+async def confirm_import_local_path(request: Request):
+    """桌面端专用：后端直接读取本地 zip 路径执行导入。"""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    raw_path = body.get("path") if isinstance(body, dict) else None
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise HTTPException(status_code=400, detail="缺少文件路径")
+    strategy = body.get("strategy", "skip")
+    strategy = str(strategy).strip().lower()
+    if strategy not in IMPORT_STRATEGIES:
+        raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
+    active_task_ids = get_active_task_ids()
+    if active_task_ids:
+        raise HTTPException(
+            status_code=409,
+            detail=f"存在正在运行的任务，请先停止后再导入: {', '.join(active_task_ids)}"
+        )
+    file_path = _resolve_import_local_path(raw_path)
+    try:
+        with open(file_path, "rb") as f:
+            archive_bytes = f.read()
+        return await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"导入数据失败: {str(e)}")
+
+
 @app.post("/api/import/confirm")
 async def confirm_import_archive(request: Request):
     try:
@@ -2259,6 +2380,64 @@ dir = "downloads"
         return {"message": "配置更新成功", "success": True}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新配置失败: {str(e)}")
+
+
+@app.get("/api/settings/schedule")
+async def get_schedule_settings():
+    """获取定时采集+下载配置与运行状态"""
+    try:
+        if _schedule_manager is None:
+            settings = load_schedule_settings()
+            return {"settings": settings.to_dict(), "status": ScheduleStatus().to_dict()}
+        return {
+            "settings": _schedule_manager.settings().to_dict(),
+            "status": _schedule_manager.status().to_dict(),
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取定时配置失败: {str(e)}")
+
+
+@app.post("/api/settings/schedule")
+async def update_schedule_settings(request: ScheduleSettingsRequest):
+    """保存定时采集+下载配置（独立文件，立即生效）"""
+    try:
+        settings = ScheduleSettings(
+            enabled=request.enabled,
+            windows=[TimeWindow(start=w.start, end=w.end) for w in request.windows],
+            interval_min=request.interval_min,
+            interval_max=request.interval_max,
+            group_ids=[str(gid).strip() for gid in request.group_ids if str(gid).strip()],
+            run_crawl=request.run_crawl,
+            run_download=request.run_download,
+        )
+        if _schedule_manager:
+            saved = _schedule_manager.update_settings(settings)
+        else:
+            save_schedule_settings(settings)
+            saved = settings.to_dict()
+        return {"message": "定时配置已保存", "success": True, "settings": saved}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"保存定时配置失败: {str(e)}")
+
+
+@app.post("/api/schedule/run-now")
+async def run_schedule_now():
+    """立即执行一次定时采集+下载（用于测试/手动触发）"""
+    active = get_active_task_ids()
+    if active:
+        raise HTTPException(status_code=409, detail=f"存在正在运行的任务，请先停止: {', '.join(active)}")
+    settings = _schedule_manager.settings() if _schedule_manager else load_schedule_settings()
+    group_ids = _scheduled_target_groups(settings)
+    if not group_ids:
+        raise HTTPException(status_code=400, detail="没有可处理的本地群组")
+    task_id = create_task("scheduled_cycle", "手动触发生成定时采集+下载")
+    asyncio.create_task(
+        asyncio.to_thread(
+            run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl, settings.run_download
+        )
+    )
+    return {"task_id": task_id, "message": "定时任务已创建", "success": True}
+
 
 @app.delete("/api/local-data/reset")
 async def reset_all_local_data():
@@ -2894,6 +3073,109 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         # 清理下载器实例
         if task_id in file_downloader_instances:
             del file_downloader_instances[task_id]
+
+
+def _scheduled_target_groups(settings: ScheduleSettings) -> List[str]:
+    """解析定时任务要处理的群组：优先用配置列表，否则用全部本地群。"""
+    if settings.group_ids:
+        return list(settings.group_ids)
+    return [str(gid) for gid in scan_local_groups()]
+
+
+def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool) -> None:
+    """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。"""
+    try:
+        update_task(task_id, "running", "定时任务开始执行")
+        for group_id in group_ids:
+            if is_task_stopped(task_id):
+                add_task_log(task_id, "🛑 定时任务已停止")
+                return
+            add_task_log(task_id, f"⏰ 定时处理群组 {group_id}")
+
+            if run_crawl:
+                if is_task_stopped(task_id):
+                    return
+                add_task_log(task_id, f"  ├ 采集最新记录 (群组 {group_id})")
+                try:
+                    cookie = get_cookie_for_group(group_id)
+                    path_manager = get_db_path_manager()
+                    db_path = path_manager.get_topics_db_path(group_id)
+                    crawler = ZSXQInteractiveCrawler(
+                        cookie, group_id, db_path,
+                        lambda message: add_task_log(task_id, f"  [采集] {message}"),
+                    )
+                    crawler.stop_check_func = lambda: is_task_stopped(task_id)
+                    result = crawler.crawl_latest_until_complete()
+                    add_task_log(
+                        task_id,
+                        f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}",
+                    )
+                except Exception as exc:
+                    add_task_log(task_id, f"  └ ❌ 采集失败: {exc}")
+
+            if run_download:
+                if is_task_stopped(task_id):
+                    return
+                add_task_log(task_id, f"  ├ 收集并下载文件 (群组 {group_id})")
+                try:
+                    # 先增量收集文件列表，再下载待下载文件
+                    cookie = get_cookie_for_group(group_id)
+                    from .zsxq_file_downloader import ZSXQFileDownloader
+
+                    path_manager = get_db_path_manager()
+                    db_path = path_manager.get_files_db_path(group_id)
+                    downloader = ZSXQFileDownloader(cookie, group_id, db_path)
+                    downloader.log_callback = lambda message: add_task_log(task_id, f"  [下载] {message}")
+                    downloader.stop_check_func = lambda: is_task_stopped(task_id)
+                    file_downloader_instances[task_id] = downloader
+                    try:
+                        downloader.collect_incremental_files()
+                        if not is_task_stopped(task_id):
+                            result = downloader.download_files_from_database(status_filter='pending')
+                            add_task_log(task_id, f"  └ 下载完成：{result}")
+                    finally:
+                        if task_id in file_downloader_instances:
+                            del file_downloader_instances[task_id]
+                except Exception as exc:
+                    add_task_log(task_id, f"  └ ❌ 下载失败: {exc}")
+
+        if _schedule_manager:
+            _schedule_manager.mark_run()
+        update_task(task_id, "completed", "定时任务完成")
+    except Exception as e:
+        if not is_task_stopped(task_id):
+            add_task_log(task_id, f"❌ 定时任务失败: {e}")
+            update_task(task_id, "failed", f"定时任务失败: {e}")
+
+
+def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> None:
+    """调度器回调：创建后台任务执行一轮定时采集+下载（有活跃任务时跳过避免重叠）。"""
+    active = get_active_task_ids()
+    if active:
+        log_warning(f"定时任务跳过：已有活跃任务 {', '.join(active)}")
+        return
+    group_ids = _scheduled_target_groups(settings)
+    if not group_ids:
+        log_warning("定时任务跳过：没有可处理的本地群组")
+        return
+    if not settings.run_crawl and not settings.run_download:
+        log_warning("定时任务跳过：采集与下载均未启用")
+        return
+    task_id = create_task(
+        "scheduled_cycle",
+        f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
+    )
+    log_info(f"⏰ 创建定时任务 {task_id}：采集={settings.run_crawl} 下载={settings.run_download}")
+    asyncio.create_task(
+        asyncio.to_thread(
+            run_scheduled_cycle_task,
+            task_id,
+            group_ids,
+            settings.run_crawl,
+            settings.run_download,
+        )
+    )
+
 
 def run_single_file_download_task(task_id: str, group_id: str, file_id: int):
     """运行单个文件下载任务"""

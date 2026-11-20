@@ -68,6 +68,8 @@ export default function TaskPanel() {
         return '⬇️ 下载文件';
       case 'crawl_time_range':
         return '🗓️ 按时间区间爬取';
+      case 'scheduled_cycle':
+        return '⏰ 定时采集+下载';
       default:
         return type;
     }

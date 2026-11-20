@@ -28,11 +28,14 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
+  const [importFilePath, setImportFilePath] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
+  const [reportRefreshKey, setReportRefreshKey] = useState(0);
+  const [importError, setImportError] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -96,6 +99,47 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
     }
   };
 
+  const handleImportClick = async () => {
+    const electronApi = (window as any).electron;
+    if (electronApi?.selectImportFile) {
+      try {
+        const filePath = await electronApi.selectImportFile();
+        if (!filePath) return;
+        if (!String(filePath).toLowerCase().endsWith('.zip')) {
+          toast.error('请选择 zip 文件');
+          return;
+        }
+        setImportFilePath(String(filePath));
+        setImportFile(null);
+        setImportPreview(null);
+        setImportError(null);
+        setImportPreviewing(true);
+        try {
+          const preview = await apiClient.previewImportByPath(String(filePath));
+          setImportPreview(preview);
+          setImportDialogOpen(true);
+          const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+          if (conflicts.length > 0) {
+            toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
+          }
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          setImportError(`读取导入包失败：${msg}`);
+          toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
+          setImportFilePath(null);
+        } finally {
+          setImportPreviewing(false);
+        }
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setImportError(`选择文件失败：${msg}`);
+        toast.error(`选择文件失败: ${msg}`, { duration: 8000 });
+      }
+      return;
+    }
+    importInputRef.current?.click();
+  };
+
   const handleImportFileChange = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -105,17 +149,22 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
       return;
     }
     setImportFile(file);
+    setImportFilePath(null);
     setImportPreview(null);
+    setImportError(null);
     setImportPreviewing(true);
     try {
       const preview = await apiClient.previewImportArchive(file);
       setImportPreview(preview);
       setImportDialogOpen(true);
-      if (preview.conflicts.length > 0) {
+      const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+      if (conflicts.length > 0) {
         toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
       }
     } catch (error) {
-      toast.error(`读取导入包失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setImportError(`读取导入包失败：${msg}`);
+      toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
       setImportFile(null);
     } finally {
       setImportPreviewing(false);
@@ -123,18 +172,25 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
   };
 
   const handleConfirmImport = async () => {
-    if (!importFile || importing || !importPreview?.can_import) return;
+    if ((!importFile && !importFilePath) || importing || !importPreview?.can_import) return;
     setImporting(true);
     setImportProgress(null);
     try {
-      const result = await apiClient.confirmImportArchive(importFile, importStrategy);
-      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
+      const result = importFilePath
+        ? await apiClient.confirmImportByPath(importFilePath, importStrategy)
+        : await apiClient.confirmImportArchive(importFile!, importStrategy);
+      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`, { duration: 8000 });
       setImportDialogOpen(false);
       setImportFile(null);
+      setImportFilePath(null);
       setImportPreview(null);
+      setReportRefreshKey((key) => key + 1);
+      setReportDialogOpen(true);
       onConfigSaved();
     } catch (error) {
-      toast.error(`导入失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      const msg = error instanceof Error ? error.message : String(error);
+      setImportError(`导入失败：${msg}`);
+      toast.error(`导入失败: ${msg}`, { duration: 8000 });
     } finally {
       setImporting(false);
     }
@@ -169,12 +225,12 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                 ref={importInputRef}
                 type="file"
                 accept=".zip,application/zip"
-                className="hidden"
+                className="sr-only"
                 onChange={handleImportFileChange}
               />
               <Button
                 variant="outline"
-                onClick={() => importInputRef.current?.click()}
+                onClick={() => void handleImportClick()}
                 disabled={importPreviewing || importing}
                 className="w-full"
               >
@@ -185,6 +241,18 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                 )}
                 {importPreviewing ? '读取清单中...' : '选择 zip 导入'}
               </Button>
+              {importError && (
+                <div className="flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-2.5 text-sm text-destructive">
+                  <span className="min-w-0 break-all">{importError}</span>
+                  <button
+                    type="button"
+                    className="shrink-0 text-xs underline"
+                    onClick={() => setImportError(null)}
+                  >
+                    关闭
+                  </button>
+                </div>
+              )}
               <Button
                 variant="ghost"
                 size="sm"
@@ -413,7 +481,11 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
           </AlertDialogContent>
         </AlertDialog>
 
-        <ImportReportDialog open={reportDialogOpen} onOpenChange={setReportDialogOpen} />
+        <ImportReportDialog
+          open={reportDialogOpen}
+          onOpenChange={setReportDialogOpen}
+          refreshKey={reportRefreshKey}
+        />
       </div>
     </div>
   );

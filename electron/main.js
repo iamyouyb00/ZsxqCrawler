@@ -381,6 +381,18 @@ ipcMain.handle("get-data-dir", () => {
   return getDataDir();
 });
 
+ipcMain.handle("select-import-file", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "选择导入数据包",
+    filters: [
+      { name: "ZIP 数据包", extensions: ["zip"] },
+      { name: "所有文件", extensions: ["*"] },
+    ],
+    properties: ["openFile"],
+  });
+  return result.canceled || !result.filePaths.length ? null : result.filePaths[0];
+});
+
 ipcMain.handle("select-directory", async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ["openDirectory"],

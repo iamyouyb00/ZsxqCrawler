@@ -19,6 +19,8 @@ import ImportProgressBar from './ImportProgressBar';
 import ImportStrategyPicker from './ImportStrategyPicker';
 import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
+import SchedulePanel from './SchedulePanel';
+import { Clock } from 'lucide-react';
 import '../styles/group-selector.css';
 
 interface GroupSelectorProps {
@@ -52,11 +54,15 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [importing, setImporting] = useState(false);
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
+  const [importFilePath, setImportFilePath] = useState<string | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
   const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
   const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
+  const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
+  const [reportRefreshKey, setReportRefreshKey] = useState(0);
+  const [importError, setImportError] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   // 当前激活的来源筛选标签
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -373,6 +379,47 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     return `${value.toFixed(value >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
   };
 
+  const handleImportClick = async () => {
+    const electronApi = (window as any).electron;
+    if (electronApi?.selectImportFile) {
+      try {
+        const filePath = await electronApi.selectImportFile();
+        if (!filePath) return;
+        if (!String(filePath).toLowerCase().endsWith('.zip')) {
+          toast.error('请选择 zip 文件');
+          return;
+        }
+        setImportFilePath(String(filePath));
+        setImportFile(null);
+        setImportPreview(null);
+        setImportError(null);
+        setImportPreviewing(true);
+        try {
+          const preview = await apiClient.previewImportByPath(String(filePath));
+          setImportPreview(preview);
+          setImportDialogOpen(true);
+          const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+          if (conflicts.length > 0) {
+            toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setImportError(`读取导入包失败：${msg}`);
+          toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
+          setImportFilePath(null);
+        } finally {
+          setImportPreviewing(false);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setImportError(`选择文件失败：${msg}`);
+        toast.error(`选择文件失败: ${msg}`, { duration: 8000 });
+      }
+      return;
+    }
+    importInputRef.current?.click();
+  };
+
   const handleImportFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     event.target.value = '';
@@ -382,18 +429,22 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
       return;
     }
     setImportFile(file);
+    setImportFilePath(null);
     setImportPreview(null);
+    setImportError(null);
     setImportPreviewing(true);
     try {
       const preview = await apiClient.previewImportArchive(file);
       setImportPreview(preview);
       setImportDialogOpen(true);
-      if (preview.conflicts.length > 0) {
+      const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
+      if (conflicts.length > 0) {
         toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`读取导入包失败: ${msg}`);
+      setImportError(`读取导入包失败：${msg}`);
+      toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
       setImportFile(null);
     } finally {
       setImportPreviewing(false);
@@ -401,19 +452,25 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   };
 
   const handleConfirmImport = async () => {
-    if (!importFile || importing || !importPreview?.can_import) return;
+    if ((!importFile && !importFilePath) || importing || !importPreview?.can_import) return;
     setImporting(true);
     setImportProgress(null);
     try {
-      const result = await apiClient.confirmImportArchive(importFile, importStrategy);
-      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
+      const result = importFilePath
+        ? await apiClient.confirmImportByPath(importFilePath, importStrategy)
+        : await apiClient.confirmImportArchive(importFile!, importStrategy);
+      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`, { duration: 8000 });
       setImportDialogOpen(false);
       setImportFile(null);
+      setImportFilePath(null);
       setImportPreview(null);
+      setReportRefreshKey((key) => key + 1);
+      setReportDialogOpen(true);
       await loadGroups(0);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`导入失败: ${msg}`);
+      setImportError(`导入失败：${msg}`);
+      toast.error(`导入失败: ${msg}`, { duration: 8000 });
     } finally {
       setImporting(false);
     }
@@ -704,12 +761,12 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 ref={importInputRef}
                 type="file"
                 accept=".zip,application/zip"
-                className="hidden"
+                className="sr-only"
                 onChange={handleImportFileChange}
               />
               <Button
                 variant="outline"
-                onClick={() => importInputRef.current?.click()}
+                onClick={() => void handleImportClick()}
                 disabled={importPreviewing || importing}
                 className="flex items-center gap-2"
               >
@@ -718,7 +775,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 ) : (
                   <Download className="h-4 w-4" />
                 )}
-                导入
+                {importPreviewing ? '读取清单中...' : '导入'}
               </Button>
               <Button
                 variant="outline"
@@ -778,6 +835,14 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </Button>
               <Button
                 variant="outline"
+                onClick={() => setScheduleDialogOpen(true)}
+                className="flex items-center gap-2"
+              >
+                <Clock className="h-4 w-4" />
+                定时采集
+              </Button>
+              <Button
+                variant="outline"
                 onClick={() => router.push('/accounts')}
                 className="flex items-center gap-2"
               >
@@ -787,6 +852,18 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               <McpPromptDialog />
             </div>
           </div>
+          {importError && (
+            <div className="mt-3 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+              <span className="min-w-0 break-all">{importError}</span>
+              <button
+                type="button"
+                className="shrink-0 text-xs underline"
+                onClick={() => setImportError(null)}
+              >
+                关闭
+              </button>
+            </div>
+          )}
           {exportingAll && (
             <div className="mt-3 space-y-1.5 rounded-lg border border-border p-3">
               <div className="flex items-center justify-between text-xs">
@@ -961,7 +1038,21 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
         onStart={(mode, groupIds) => void handleStartExport(mode, groupIds)}
       />
 
-      <ImportReportDialog open={reportDialogOpen} onOpenChange={setReportDialogOpen} />
+      <ImportReportDialog
+        open={reportDialogOpen}
+        onOpenChange={setReportDialogOpen}
+        refreshKey={reportRefreshKey}
+      />
+
+      <Dialog open={scheduleDialogOpen} onOpenChange={setScheduleDialogOpen}>
+        <DialogContent className="max-h-[85vh] w-[95vw] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>定时采集 + 下载</DialogTitle>
+            <DialogDescription>在每天的多个时间段内按随机间隔自动采集并下载数据。</DialogDescription>
+          </DialogHeader>
+          <SchedulePanel groups={groups} embedded />
+        </DialogContent>
+      </Dialog>
 
       {/* 全屏导航加载遮罩：点击群组卡片后立即显示，给用户即时反馈，
           避免详情页首屏 chunk 下载或后端 /api/groups 请求时出现"无反应"的错觉。 */}

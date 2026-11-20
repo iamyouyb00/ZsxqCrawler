@@ -315,6 +315,30 @@ export interface ImportProgress {
   message: string;
 }
 
+export interface ScheduleWindow {
+  start: string;
+  end: string;
+}
+
+export interface ScheduleSettings {
+  enabled: boolean;
+  windows: ScheduleWindow[];
+  interval_min: number;
+  interval_max: number;
+  group_ids: string[];
+  run_crawl: boolean;
+  run_download: boolean;
+}
+
+export interface ScheduleStatus {
+  running: boolean;
+  active_window: string | null;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  runs_today: number;
+  last_message: string;
+}
+
 export interface ExportProgress {
   status: 'idle' | 'running' | 'ready' | 'error';
   percent: number;
@@ -827,9 +851,27 @@ class ApiClient {
     return this.uploadZip<ImportPreview>('/api/import/preview', file);
   }
 
+  /** 桌面端：按本地路径预览，避免大文件经 HTTP 上传 */
+  async previewImportByPath(filePath: string): Promise<ImportPreview> {
+    return this.request<ImportPreview>('/api/import/preview-path', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: filePath }),
+    });
+  }
+
   async confirmImportArchive(file: File, strategy: ImportStrategy = 'skip'): Promise<ImportConfirmResult> {
     return this.uploadZip<ImportConfirmResult>('/api/import/confirm', file, {
       'X-Import-Strategy': strategy,
+    });
+  }
+
+  /** 桌面端：按本地路径导入 */
+  async confirmImportByPath(filePath: string, strategy: ImportStrategy = 'skip'): Promise<ImportConfirmResult> {
+    return this.request<ImportConfirmResult>('/api/import/confirm-path', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: filePath, strategy }),
     });
   }
 
@@ -927,6 +969,29 @@ class ApiClient {
       method: 'POST',
       body: JSON.stringify(settings),
     });
+  }
+
+  // 定时采集+下载
+  async getScheduleSettings(): Promise<{
+    settings: ScheduleSettings;
+    status: ScheduleStatus;
+  }> {
+    return this.request('/api/settings/schedule');
+  }
+
+  async updateScheduleSettings(settings: ScheduleSettings): Promise<{
+    message: string;
+    success: boolean;
+    settings: ScheduleSettings;
+  }> {
+    return this.request('/api/settings/schedule', {
+      method: 'POST',
+      body: JSON.stringify(settings),
+    });
+  }
+
+  async runScheduleNow(): Promise<{ task_id: string; message: string; success: boolean }> {
+    return this.request('/api/schedule/run-now', { method: 'POST' });
   }
 
   async getCrawlSettings() {

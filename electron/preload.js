@@ -17,5 +17,6 @@ contextBridge.exposeInMainWorld("electron", {
   getOutputDir: () => ipcRenderer.invoke("get-output-dir"),
   getDataDir: () => ipcRenderer.invoke("get-data-dir"),
   selectDirectory: () => ipcRenderer.invoke("select-directory"),
+  selectImportFile: () => ipcRenderer.invoke("select-import-file"),
   platform: process.platform,
 });

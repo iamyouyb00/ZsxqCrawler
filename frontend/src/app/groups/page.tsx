@@ -18,6 +18,7 @@ import TaskLogViewer from '@/components/TaskLogViewer';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { createSafeHtml, createSafeHtmlWithHighlight, extractPlainText } from '@/lib/zsxq-content-renderer';
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
+import SchedulePanel from '@/components/SchedulePanel';
 import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
 import ImageGallery from '@/components/ImageGallery';
 import ModeTip from '@/components/ModeTip';
@@ -227,6 +228,7 @@ function GroupDetailPageContent() {
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
   const [activeMode, setActiveMode] = useState<'crawl' | 'download'>('crawl');
   const [activeTab, setActiveTab] = useState('topics');
+  const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [isRetrying, setIsRetrying] = useState(false);
   const [selectedCrawlOption, setSelectedCrawlOption] = useState<'latest' | 'all' | 'range' | 'gap' | null>('all');
@@ -2126,6 +2128,16 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
             返回群组列表
           </Button>
 
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setScheduleDialogOpen(true)}
+            className="flex items-center gap-2"
+          >
+            <Clock className="h-4 w-4" />
+            定时采集
+          </Button>
+
           <div className="flex items-center gap-4 flex-1 justify-center max-w-2xl mx-auto">
             {/* 专栏入口按钮 - 仅在有专栏时显示 */}
             {hasColumns && (
@@ -3264,6 +3276,16 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
         pagesPerBatch={crawlPagesPerBatch}
         onSettingsChange={handleCrawlSettingsChange}
       />
+
+      <Dialog open={scheduleDialogOpen} onOpenChange={setScheduleDialogOpen}>
+        <DialogContent className="max-h-[85vh] w-[95vw] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>定时采集 + 下载</DialogTitle>
+            <DialogDescription>在每天的多个时间段内按随机间隔自动采集并下载数据。</DialogDescription>
+          </DialogHeader>
+          <SchedulePanel embedded />
+        </DialogContent>
+      </Dialog>
 
       {/* 跳转到专栏页时的全屏加载遮罩，立即给用户反馈，避免"点击无反应"的错觉 */}
       {navigatingToColumns && (
