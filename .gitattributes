@@ -1,0 +1,5 @@
+# Windows 批处理必须使用 CRLF，且按 GBK 编码保存
+*.bat text eol=crlf
+
+# Shell 脚本使用 LF
+*.sh text eol=lf
