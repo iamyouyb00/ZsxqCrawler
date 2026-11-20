@@ -1,5 +1,7 @@
 @echo off
 setlocal
+REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
+cd /d "%~dp0.."
 REM 前端静态导出脚本 (Windows)
 
 echo === 开始构建前端 ===

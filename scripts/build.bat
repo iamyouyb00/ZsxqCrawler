@@ -1,5 +1,7 @@
 @echo off
 setlocal
+REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
+cd /d "%~dp0.."
 REM ZsxqCrawler 桌面应用完整打包脚本 (Windows)
 
 echo ========================================
@@ -30,7 +32,8 @@ cd ..
 REM 3. 安装 Electron 依赖
 echo.
 echo [3/4] 安装 Electron 依赖...
-if not exist node_modules\electron (
+if not exist node_modules\electron-builder (
+    echo 安装 Electron 打包依赖...
     call npm install electron electron-builder --save-dev
     if errorlevel 1 goto :error
 )
@@ -38,7 +41,7 @@ if not exist node_modules\electron (
 REM 4. 打包 Electron 应用（安装版 + 绿色版）
 echo.
 echo [4/4] 打包 Electron 应用...
-call npx electron-builder --win --x64
+call npx --no-install electron-builder --win --x64
 if errorlevel 1 goto :error
 
 echo.
@@ -48,11 +51,9 @@ echo   输出目录: dist\
 echo   - ZsxqCrawler-Setup-*.exe       安装版
 echo   - ZsxqCrawler-*-portable.exe    绿色免安装版
 echo ========================================
-pause
 exit /b 0
 
 :error
 echo.
 echo [错误] 打包失败，请查看上方日志。
-pause
 exit /b 1

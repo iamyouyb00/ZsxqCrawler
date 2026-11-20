@@ -1,5 +1,7 @@
 @echo off
 setlocal
+REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
+cd /d "%~dp0.."
 REM 仅生成 Windows 绿色免安装版（portable exe）
 
 echo ========================================
@@ -21,13 +23,14 @@ call npm run build
 if errorlevel 1 goto :error
 cd ..
 
-if not exist node_modules\electron (
+if not exist node_modules\electron-builder (
+    echo 安装 Electron 打包依赖...
     call npm install electron electron-builder --save-dev
     if errorlevel 1 goto :error
 )
 
 echo 生成便携版 exe...
-call npx electron-builder --win portable --x64
+call npx --no-install electron-builder --win portable --x64
 if errorlevel 1 goto :error
 
 echo.
@@ -36,11 +39,9 @@ echo   打包完成！
 echo   输出: dist\ZsxqCrawler-*-portable.exe
 echo   数据保存在 portable exe 同级目录（output、config.toml）
 echo ========================================
-pause
 exit /b 0
 
 :error
 echo.
 echo [错误] 打包失败，请查看上方日志。
-pause
 exit /b 1
