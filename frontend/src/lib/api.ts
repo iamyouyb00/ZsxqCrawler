@@ -302,6 +302,15 @@ export interface ImportReportSummary {
   summary?: Record<string, number>;
 }
 
+export interface ImportProgress {
+  status: 'idle' | 'running' | 'success' | 'error';
+  percent: number;
+  phase: string;
+  current: number;
+  total: number;
+  message: string;
+}
+
 export interface ImportReport extends ImportReportSummary {
   finished_at?: string;
   archive?: Record<string, any>;
@@ -779,6 +788,10 @@ class ApiClient {
     return this.uploadZip<ImportConfirmResult>('/api/import/confirm', file, {
       'X-Import-Strategy': strategy,
     });
+  }
+
+  async getImportProgress(): Promise<ImportProgress> {
+    return this.request('/api/import/progress');
   }
 
   async listImportReports(): Promise<{ reports: ImportReportSummary[] }> {

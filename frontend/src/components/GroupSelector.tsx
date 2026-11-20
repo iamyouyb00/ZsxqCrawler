@@ -7,13 +7,14 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { MessageSquare, Crown, UserCog, RefreshCw, Trash2, Loader2, Download, Upload, HardDrive } from 'lucide-react';
-import { apiClient, Group, GroupStats, ImportPreview, ImportStrategy } from '@/lib/api';
+import { apiClient, Group, GroupStats, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
 import { toast } from 'sonner';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import SafeImage from './SafeImage';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
+import ImportProgressBar from './ImportProgressBar';
 import ImportStrategyPicker from './ImportStrategyPicker';
 import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
@@ -48,7 +49,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
-  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('skip');
+  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
@@ -56,6 +58,16 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   // 用户点击某个群组卡片后正在跳转到详情页的群组 id；用于立即显示全屏加载遮罩
   const [navigatingTo, setNavigatingTo] = useState<{ id: number; name: string } | null>(null);
+
+  useEffect(() => {
+    if (!importing) return;
+    const poll = () => {
+      apiClient.getImportProgress().then(setImportProgress).catch(() => undefined);
+    };
+    poll();
+    const timer = window.setInterval(poll, 300);
+    return () => window.clearInterval(timer);
+  }, [importing]);
 
   useEffect(() => {
     loadGroups();
@@ -348,6 +360,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const handleConfirmImport = async () => {
     if (!importFile || importing || !importPreview?.can_import) return;
     setImporting(true);
+    setImportProgress(null);
     try {
       const result = await apiClient.confirmImportArchive(importFile, importStrategy);
       toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
@@ -831,6 +844,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 hasConflicts={importPreview.conflicts.length > 0}
                 disabled={importing}
               />
+
+              {importing && <ImportProgressBar progress={importProgress} />}
 
               <div className="rounded-lg border border-border">
                 <div className="px-3 py-2 text-sm font-medium border-b border-border">

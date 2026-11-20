@@ -1,6 +1,6 @@
 'use client';
 
-import { ChangeEvent, useRef, useState } from 'react';
+import { ChangeEvent, useEffect, useRef, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -9,8 +9,9 @@ import { Badge } from '@/components/ui/badge';
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Loader2, Upload } from 'lucide-react';
-import { apiClient, getApiBaseUrl, ImportPreview, ImportStrategy } from '@/lib/api';
+import { apiClient, getApiBaseUrl, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
+import ImportProgressBar from './ImportProgressBar';
 import ImportStrategyPicker from './ImportStrategyPicker';
 import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
@@ -28,10 +29,21 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
   const [importing, setImporting] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
-  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('skip');
+  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!importing) return;
+    const poll = () => {
+      apiClient.getImportProgress().then(setImportProgress).catch(() => undefined);
+    };
+    poll();
+    const timer = window.setInterval(poll, 300);
+    return () => window.clearInterval(timer);
+  }, [importing]);
 
   const handleSaveConfig = async () => {
     if (!cookie.trim()) {
@@ -104,6 +116,7 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
   const handleConfirmImport = async () => {
     if (!importFile || importing || !importPreview?.can_import) return;
     setImporting(true);
+    setImportProgress(null);
     try {
       const result = await apiClient.confirmImportArchive(importFile, importStrategy);
       toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
@@ -294,6 +307,8 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                   hasConflicts={importPreview.conflicts.length > 0}
                   disabled={importing}
                 />
+
+                {importing && <ImportProgressBar progress={importProgress} />}
 
                 <div className="rounded-lg border border-border">
                   <div className="px-3 py-2 text-sm font-medium border-b border-border">

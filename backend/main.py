@@ -182,6 +182,36 @@ current_tasks: Dict[str, Dict[str, Any]] = {}
 task_counter = 0
 task_state_lock = threading.Lock()
 task_logs: Dict[str, List[str]] = {}  # 存储任务日志
+
+import_progress: Dict[str, Any] = {
+    "status": "idle",
+    "percent": 0,
+    "phase": "",
+    "current": 0,
+    "total": 0,
+    "message": "",
+}
+import_progress_lock = threading.Lock()
+
+
+def _set_import_progress(
+    percent: int,
+    phase: str,
+    current: int = 0,
+    total: int = 0,
+    message: str = "",
+    status: str = "running",
+) -> None:
+    with import_progress_lock:
+        import_progress.update({
+            "status": status,
+            "percent": max(0, min(100, int(percent))),
+            "phase": phase,
+            "current": current,
+            "total": total,
+            "message": message,
+        })
+
 sse_connections: Dict[str, List] = {}  # 存储SSE连接
 task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
 file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
@@ -1508,108 +1538,137 @@ def _persist_imported_group_meta(group_id: str, group: Dict[str, Any]) -> None:
 
 
 def _extract_import_archive(archive_bytes: bytes, strategy: str = "skip") -> Dict[str, Any]:
-    if strategy not in IMPORT_STRATEGIES:
-        raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
-
-    preview = _build_import_preview(archive_bytes)
-    compatibility = preview.get("compatibility") or {}
-    if not compatibility.get("compatible", True):
-        raise HTTPException(status_code=400, detail=compatibility.get("note", "导入包版本不兼容"))
-    conflict_ids = {str(item.get("group_id")) for item in preview["conflicts"]}
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    report: Dict[str, Any] = {
-        "report_id": f"{stamp}-{os.getpid():04x}",
-        "started_at": datetime.now().isoformat(timespec="seconds"),
-        "strategy": strategy,
-        "archive": {
-            "groups_count": len(preview["groups"]),
-            "exported_at": (preview.get("manifest") or {}).get("exported_at"),
-        },
-        "groups": [],
-        "errors": [],
-    }
-
-    temp_root = _extract_archive_to_temp(archive_bytes)
+    _set_import_progress(2, "读取导入包", message="正在解析数据包清单")
     try:
-        path_manager = get_db_path_manager()
-        action_counts = {"imported": 0, "merged": 0, "replaced": 0, "skipped": 0, "failed": 0}
+        if strategy not in IMPORT_STRATEGIES:
+            raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
 
-        for group in preview["groups"]:
-            group_id = str(group.get("group_id") or "")
-            group_report: Dict[str, Any] = {
-                "group_id": group_id,
-                "name": group.get("name"),
-                "action": "skipped",
-            }
-            try:
-                src_group_dir = _find_extracted_group_dir(temp_root, group_id)
-                if not src_group_dir:
-                    raise RuntimeError("导入包中缺少该社群目录")
-
-                target_group_dir = os.path.join(path_manager.base_dir, group_id)
-                conflicted = group_id in conflict_ids
-                backup_dir = None
-
-                if not conflicted:
-                    if os.path.isdir(target_group_dir):
-                        shutil.rmtree(target_group_dir)
-                    shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
-                    group_report["action"] = "imported"
-                elif strategy == "skip":
-                    group_report["action"] = "skipped"
-                    group_report["reason"] = "local_group_exists"
-                else:
-                    backup_dir = _backup_group_dir(target_group_dir, group_id, stamp)
-                    group_report["backup_path"] = backup_dir
-
-                    if strategy == "replace":
-                        for path in _conflict_paths_for(preview["conflicts"], group_id):
-                            if os.path.isdir(path):
-                                shutil.rmtree(path)
-                        shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
-                        group_report["action"] = "replaced"
-                    else:
-                        merge_report = import_merge_module.merge_group(
-                            src_group_dir, target_group_dir, group_id
-                        )
-                        group_report.update(merge_report)
-                        if merge_report.get("errors"):
-                            _restore_group_dir(target_group_dir, backup_dir)
-                            group_report["action"] = "failed"
-                            group_report["error"] = "; ".join(merge_report["errors"])
-                        else:
-                            group_report["action"] = "merged"
-
-                if group_report["action"] != "skipped":
-                    _persist_imported_group_meta(group_id, group)
-            except Exception as exc:
-                group_report["action"] = "failed"
-                group_report["error"] = str(exc)
-                report["errors"].append(f"{group_id}: {exc}")
-
-            action_counts[group_report["action"]] = action_counts.get(group_report["action"], 0) + 1
-            report["groups"].append(group_report)
-
-        scan_local_groups()
-        report["finished_at"] = datetime.now().isoformat(timespec="seconds")
-        report["summary"] = action_counts
-        report["success"] = action_counts["failed"] == 0
-        report["message"] = (
-            f"导入完成：新增 {action_counts['imported']} 个，合并 {action_counts['merged']} 个，"
-            f"替换 {action_counts['replaced']} 个，跳过 {action_counts['skipped']} 个"
-        )
-        report_path = _write_import_report(report)
-        return {
-            "success": bool(report["success"]),
-            "message": report["message"],
-            "report_id": report["report_id"],
-            "report_path": os.path.relpath(report_path, data_dir),
-            "manifest": preview["manifest"],
-            "groups": preview["groups"],
-            "summary": action_counts,
+        preview = _build_import_preview(archive_bytes)
+        _set_import_progress(8, "校验导入包", message="正在检查 schema 与本地冲突")
+        compatibility = preview.get("compatibility") or {}
+        if not compatibility.get("compatible", True):
+            raise HTTPException(status_code=400, detail=compatibility.get("note", "导入包版本不兼容"))
+        conflict_ids = {str(item.get("group_id")) for item in preview["conflicts"]}
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        report: Dict[str, Any] = {
+            "report_id": f"{stamp}-{os.getpid():04x}",
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "strategy": strategy,
+            "archive": {
+                "groups_count": len(preview["groups"]),
+                "exported_at": (preview.get("manifest") or {}).get("exported_at"),
+            },
+            "groups": [],
+            "errors": [],
         }
-    finally:
-        shutil.rmtree(temp_root, ignore_errors=True)
+
+        temp_root = _extract_archive_to_temp(archive_bytes)
+        _set_import_progress(15, "解压数据包", message="正在解压到临时目录")
+        try:
+            path_manager = get_db_path_manager()
+            action_counts = {"imported": 0, "merged": 0, "replaced": 0, "skipped": 0, "failed": 0}
+            total = len(preview["groups"]) or 1
+
+            for index, group in enumerate(preview["groups"]):
+                group_id = str(group.get("group_id") or "")
+                group_name = str(group.get("name") or group_id)
+                _set_import_progress(
+                    15 + int(75 * index / total),
+                    "处理社群",
+                    index,
+                    total,
+                    f"正在处理：{group_name}",
+                )
+                group_report: Dict[str, Any] = {
+                    "group_id": group_id,
+                    "name": group_name,
+                    "action": "skipped",
+                }
+                try:
+                    src_group_dir = _find_extracted_group_dir(temp_root, group_id)
+                    if not src_group_dir:
+                        raise RuntimeError("导入包中缺少该社群目录")
+
+                    target_group_dir = os.path.join(path_manager.base_dir, group_id)
+                    conflicted = group_id in conflict_ids
+                    backup_dir = None
+
+                    if not conflicted:
+                        if os.path.isdir(target_group_dir):
+                            shutil.rmtree(target_group_dir)
+                        shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
+                        group_report["action"] = "imported"
+                    elif strategy == "skip":
+                        group_report["action"] = "skipped"
+                        group_report["reason"] = "local_group_exists"
+                    else:
+                        backup_dir = _backup_group_dir(target_group_dir, group_id, stamp)
+                        group_report["backup_path"] = backup_dir
+
+                        if strategy == "replace":
+                            for path in _conflict_paths_for(preview["conflicts"], group_id):
+                                if os.path.isdir(path):
+                                    shutil.rmtree(path)
+                            shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
+                            group_report["action"] = "replaced"
+                        else:
+                            merge_report = import_merge_module.merge_group(
+                                src_group_dir, target_group_dir, group_id
+                            )
+                            group_report.update(merge_report)
+                            if merge_report.get("errors"):
+                                _restore_group_dir(target_group_dir, backup_dir)
+                                group_report["action"] = "failed"
+                                group_report["error"] = "; ".join(merge_report["errors"])
+                            else:
+                                group_report["action"] = "merged"
+
+                    if group_report["action"] != "skipped":
+                        _persist_imported_group_meta(group_id, group)
+                except Exception as exc:
+                    group_report["action"] = "failed"
+                    group_report["error"] = str(exc)
+                    report["errors"].append(f"{group_id}: {exc}")
+
+                action_counts[group_report["action"]] = action_counts.get(group_report["action"], 0) + 1
+                report["groups"].append(group_report)
+                _set_import_progress(
+                    15 + int(75 * (index + 1) / total),
+                    "社群处理完成",
+                    index + 1,
+                    total,
+                    f"{group_name}：{group_report['action']}",
+                )
+
+            _set_import_progress(96, "刷新群组缓存", total, total)
+            scan_local_groups()
+            report["finished_at"] = datetime.now().isoformat(timespec="seconds")
+            report["summary"] = action_counts
+            report["success"] = action_counts["failed"] == 0
+            report["message"] = (
+                f"导入完成：新增 {action_counts['imported']} 个，合并 {action_counts['merged']} 个，"
+                f"替换 {action_counts['replaced']} 个，跳过 {action_counts['skipped']} 个"
+            )
+            report_path = _write_import_report(report)
+            _set_import_progress(100, "导入完成", total, total, report["message"], status="success")
+            return {
+                "success": bool(report["success"]),
+                "message": report["message"],
+                "report_id": report["report_id"],
+                "report_path": os.path.relpath(report_path, data_dir),
+                "manifest": preview["manifest"],
+                "groups": preview["groups"],
+                "summary": action_counts,
+            }
+        finally:
+            shutil.rmtree(temp_root, ignore_errors=True)
+    except Exception as exc:
+        with import_progress_lock:
+            percent = import_progress["percent"]
+            current = import_progress["current"]
+            total = import_progress["total"]
+        _set_import_progress(percent, "导入失败", current, total, str(exc), status="error")
+        raise
 
 
 # API路由定义
@@ -1871,6 +1930,13 @@ async def confirm_import_archive(request: Request):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"导入数据失败: {str(e)}")
+
+
+@app.get("/api/import/progress")
+async def get_import_progress():
+    """返回最近一次导入的进度快照。"""
+    with import_progress_lock:
+        return dict(import_progress)
 
 
 @app.get("/api/import/reports")
