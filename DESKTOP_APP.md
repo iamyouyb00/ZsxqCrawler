@@ -22,22 +22,26 @@ ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无�
 3. 从桌面快捷方式或开始菜单启动
 4. 首次启动会自动启动内置后端服务，并打开主窗口
 
-数据默认保存在系统的用户数据目录：
+数据默认保存在**安装目录**（与绿色版一致，便于查找和整体迁移）：
 
 ```
-%APPDATA%\zsxq-crawler-desktop\
-├── config.toml          # 账号与采集参数配置（自动生成）
-├── schedule.toml        # 定时采集+下载配置（在「定时采集」中保存后生成）
+<安装目录>\                       # 默认为 C:\Users\<用户名>\AppData\Local\Programs\zsxq-crawler-desktop\
+├── ZsxqCrawler.exe
+├── resources\                  # 程序资源（勿修改）
+├── config.toml                 # 账号与采集参数配置（自动生成）
+├── schedule.toml               # 定时采集+下载配置（在「定时采集」中保存后生成）
 └── output\
-    ├── databases\       # SQLite 数据库
-    ├── logs\            # 日志（含 imports\ 导入报告）
-    ├── downloads\       # 下载的文件
-    └── images\          # 图片缓存
+    ├── databases\              # SQLite 数据库
+    ├── logs\                   # 日志（含 imports\ 导入报告）
+    ├── downloads\              # 下载的文件
+    └── images\                 # 图片缓存
 ```
 
 > `config.toml` 与 `schedule.toml` 相互独立：前者由「账号管理 / 采集下载设置」写入，后者只由「定时采集」写入，不会被对方覆盖。
 
-> 不放在安装目录，是为了避免 Program Files 写权限问题，并保证升级/卸载时不误删数据。
+> **升级请注意**：数据现在跟随安装目录，**卸载或覆盖安装目录会删除数据**。升级前请先备份 `config.toml`、`schedule.toml` 和 `output\` 目录，或使用应用内「导出」功能保存数据包。
+
+> 若安装目录不可写（如装到 `C:\Program Files` 且无管理员权限），应用会自动回退到系统用户数据目录 `%APPDATA%\zsxq-crawler-desktop\`。首次以新版本启动时，若检测到旧目录中有数据而安装目录为空，会自动**复制**一份到安装目录（旧目录保留作为备份）。
 
 ### 2. 绿色免安装版（Windows）
 
@@ -60,14 +64,23 @@ D:\Tools\ZsxqCrawler\
 > 移动软件时，连同 `config.toml`、`schedule.toml` 和 `output` 一起复制即可完成迁移。
 > 不要放在 Program Files、系统盘根目录等需要管理员权限的位置。
 
-### 3. 首次配置
+### 3. 从菜单打开本地数据库目录
+
+应用顶部有英文原生菜单栏（File / Edit / View / Window / Help）。点击 **File → Open Local Database Folder**（快捷键 `Ctrl+Shift+D`），会用系统文件管理器打开本地数据库目录：
+
+- 安装版 / 绿色版：`exe 所在目录\output\databases\`
+- 安装目录不可写回退时：`%APPDATA%\zsxq-crawler-desktop\output\databases\`
+
+该目录按社群 ID 分文件夹存放 `zsxq_topics_<id>.db`、`zsxq_files_<id>.db`、`zsxq_columns_<id>.db` 等。菜单中的 Help → About 也会显示当前数据目录与数据库目录路径。
+
+### 4. 首次配置
 
 1. 浏览器登录知识星球，按 F12 → Network，复制任意请求头里的 `Cookie`
 2. 在应用内打开「账号管理」，粘贴 Cookie 并保存
 3. 回到首页，选择要采集的星球
 4. 选择采集模式（历史 / 增量 / 全量 / 时间范围）开始任务
 
-### 4. macOS / Linux
+### 5. macOS / Linux
 
 - macOS：打开 `ZsxqCrawler-x.x.x.dmg`，拖入 Applications
 - Linux：`chmod +x ZsxqCrawler-x.x.x.AppImage` 后双击运行
@@ -375,16 +388,16 @@ A: 可能被杀毒软件拦截，或将 `zsxq-backend.exe` 隔离。添加信任
 A: 绿色版数据在 exe 同级目录。迁移时需同时复制 `config.toml` 和 `output` 文件夹。
 
 **Q: 之前用源码版采集的数据如何迁移到桌面版？**
-A: 关闭应用后，把源码仓库根目录的 `config.toml` 和 `output/` 复制到桌面版数据目录（安装版：`%APPDATA%\zsxq-crawler-desktop\`；绿色版：portable exe 同级目录），再重新启动。账号信息和数据库都在 `output/databases/` 中，随 `output/` 一起复制即可。
+A: 关闭应用后，把源码仓库根目录的 `config.toml`、`schedule.toml`（如有）和 `output/` 复制到桌面版数据目录（安装版与绿色版均为 exe 所在目录），再重新启动。账号信息和数据库都在 `output/databases/` 中，随 `output/` 一起复制即可。
 
 **Q: 端口 8208 被占用？**
 A: Electron 会自动从 8208 向后查找可用端口，无需手动处理。
 
 **Q: 如何查看日志？**
-A: 安装版：`%APPDATA%\zsxq-crawler-desktop\output\logs`；绿色版：exe 同级 `output\logs`。导入报告单独存放在 `output\logs\imports\`。
+A: 安装版与绿色版均为 exe 同级 `output\logs`（安装目录不可写回退时为 `%APPDATA%\zsxq-crawler-desktop\output\logs`）。导入报告单独存放在 `output\logs\imports\`。
 
 **Q: 定时任务到点没有执行？**
 A: 依次检查：① 启用开关是否打开、状态是否显示「运行中」；② 当前时间是否落在配置的时间段内（弹窗会显示「当前时段」）；③ 是否有其他采集/下载任务在运行（有活跃任务时会自动跳过）；④ 下次触发时间是否还在等待随机间隔内。可用「立即执行一次」验证配置是否正确。
 
 **Q: 卸载会删除数据吗？**
-A: 安装版卸载不会删除 `%APPDATA%` 下的数据；绿色版直接删除整个目录即可（含数据）。
+A: 数据现在位于安装目录内，卸载或覆盖安装目录会删除数据，**卸载前请务必备份**（复制 `config.toml`、`schedule.toml`、`output\`，或用应用内导出）。若因安装目录不可写而回退到 `%APPDATA%`，该处数据不受安装版卸载影响。绿色版删除整个目录即删除数据。

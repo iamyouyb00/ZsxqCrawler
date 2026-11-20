@@ -42,7 +42,7 @@ def get_data_dir() -> str:
     优先级：
     1. 环境变量 ZSXQ_DATA_DIR（由 Electron 主进程注入）
        - 绿色便携版：便携版 exe 所在目录
-       - 安装版：系统的 userData 目录
+       - 安装版：exe 所在安装目录（不可写时回退到系统 userData 目录）
     2. 打包环境：可执行文件所在目录
     3. 开发环境：项目根目录
     """

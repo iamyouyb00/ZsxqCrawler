@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -18,8 +18,22 @@ function isDev() {
  * 数据目录：
  * - 开发环境：仓库根目录
  * - 绿色便携版：portable exe 同级目录（electron-builder 注入 PORTABLE_EXECUTABLE_DIR）
- * - 安装版：系统 userData 目录（避免安装目录只读/卸载丢数据）
+ * - 安装版：exe 所在目录（与绿色版一致，便于查找和整体迁移）
+ *   - 若安装目录不可写（如装在 Program Files），自动回退到系统 userData 目录
  */
+function getInstallDir() {
+  return path.dirname(app.getPath("exe"));
+}
+
+function isDirWritable(dir) {
+  try {
+    fs.accessSync(dir, fs.constants.W_OK);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 function getDataDir() {
   if (isDev()) {
     return path.join(__dirname, "..");
@@ -27,7 +41,135 @@ function getDataDir() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     return process.env.PORTABLE_EXECUTABLE_DIR;
   }
+  const installDir = getInstallDir();
+  if (isDirWritable(installDir)) {
+    return installDir;
+  }
   return app.getPath("userData");
+}
+
+/**
+ * 把旧 userData 目录中的应用数据迁移到安装目录。
+ * 只在目标目录尚无数据、旧目录有数据时执行；采用复制，保留旧数据作为备份。
+ */
+function migrateLegacyData() {
+  if (isDev()) return;
+  const target = getDataDir();
+  const legacy = app.getPath("userData");
+  if (path.resolve(target) === path.resolve(legacy)) return;
+
+  const hasData = (dir) =>
+    fs.existsSync(path.join(dir, "output")) || fs.existsSync(path.join(dir, "config.toml"));
+  if (hasData(target) || !hasData(legacy)) return;
+
+  try {
+    fs.mkdirSync(target, { recursive: true });
+    for (const name of ["config.toml", "schedule.toml", "output", "accounts.json"]) {
+      const src = path.join(legacy, name);
+      if (!fs.existsSync(src)) continue;
+      const dst = path.join(target, name);
+      if (fs.existsSync(dst)) continue;
+      console.log(`迁移历史数据: ${src} -> ${dst}`);
+      fs.cpSync(src, dst, { recursive: true, errorOnExist: false, force: false });
+    }
+    console.log(`历史数据迁移完成，旧目录已保留: ${legacy}`);
+  } catch (e) {
+    console.error(`历史数据迁移失败（旧目录已保留）: ${e.message}`);
+  }
+}
+
+function getDatabasesDir() {
+  return path.join(getDataDir(), "output", "databases");
+}
+
+/** 用系统文件管理器打开本地数据库目录 */
+async function openLocalDatabaseFolder() {
+  const target = getDatabasesDir();
+  try {
+    fs.mkdirSync(target, { recursive: true });
+    const error = await shell.openPath(target);
+    if (error) {
+      console.error(`打开本地数据库目录失败: ${error}`);
+      dialog.showErrorBox("Open Local Database Folder", error);
+    }
+  } catch (e) {
+    console.error(`打开本地数据库目录失败: ${e.message}`);
+    dialog.showErrorBox("Open Local Database Folder", e.message);
+  }
+}
+
+/** 构建英文原生菜单栏，与其他英文菜单项语言保持一致 */
+function buildApplicationMenu() {
+  const isMac = process.platform === "darwin";
+  const template = [
+    ...(isMac
+      ? [{ role: "appMenu", label: app.name }]
+      : []),
+    {
+      label: "File",
+      submenu: [
+        {
+          label: "Open Local Database Folder",
+          accelerator: "CmdOrCtrl+Shift+D",
+          click: () => {
+            void openLocalDatabaseFolder();
+          },
+        },
+        { type: "separator" },
+        { role: "quit", label: "Quit" },
+      ],
+    },
+    {
+      label: "Edit",
+      submenu: [
+        { role: "undo", label: "Undo" },
+        { role: "redo", label: "Redo" },
+        { type: "separator" },
+        { role: "cut", label: "Cut" },
+        { role: "copy", label: "Copy" },
+        { role: "paste", label: "Paste" },
+        { role: "selectAll", label: "Select All" },
+      ],
+    },
+    {
+      label: "View",
+      submenu: [
+        { role: "reload", label: "Reload" },
+        { role: "forceReload", label: "Force Reload" },
+        { role: "toggleDevTools", label: "Toggle Developer Tools" },
+        { type: "separator" },
+        { role: "resetZoom", label: "Actual Size" },
+        { role: "zoomIn", label: "Zoom In" },
+        { role: "zoomOut", label: "Zoom Out" },
+        { type: "separator" },
+        { role: "togglefullscreen", label: "Toggle Full Screen" },
+      ],
+    },
+    {
+      label: "Window",
+      submenu: [
+        { role: "minimize", label: "Minimize" },
+        { role: "close", label: "Close" },
+      ],
+    },
+    {
+      label: "Help",
+      submenu: [
+        {
+          label: "About",
+          click: () => {
+            dialog.showMessageBox(mainWindow, {
+              type: "info",
+              title: "About",
+              message: "ZsxqCrawler Desktop",
+              detail: `Data directory: ${getDataDir()}\nDatabase directory: ${getDatabasesDir()}`,
+            });
+          },
+        },
+      ],
+    },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 function getBackendExecutable() {
@@ -329,7 +471,9 @@ if (!gotSingleInstanceLock) {
 
   app.whenReady().then(async () => {
     try {
+      buildApplicationMenu();
       killExistingBackends();
+      migrateLegacyData();
       await startBackend();
       await createWindow();
     } catch (err) {

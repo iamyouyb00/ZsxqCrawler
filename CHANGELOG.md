@@ -30,6 +30,9 @@
 - 前端改为 Next.js 静态导出模式
 - API 客户端支持打包模式动态获取后端端口（每次请求动态解析，避免旧端口竞态）
 - 后端路径管理、日志路径、数据库路径适配打包环境
+- **安装版数据目录改为 exe 所在安装目录**（与绿色版一致），不再使用 `%APPDATA%\zsxq-crawler-desktop`；安装目录不可写时自动回退到 userData
+- 安装版升级时自动将旧 userData 数据复制到新目录（保留旧目录作为备份）
+- 新增英文原生菜单栏（File / Edit / View / Window / Help），`File → Open Local Database Folder`（`Ctrl+Shift+D`）可用系统文件管理器打开本地数据库目录
 - 导入改为 Electron 原生文件对话框（`select-import-file` IPC）+ 后端按本地路径读取（`/api/import/preview-path`、`/api/import/confirm-path`），避免 1GB+ 数据包经 HTTP 上传卡顿；网页环境保留上传方式作为回退
 - 导出压缩统一使用内置 `zipfile.ZIP_DEFLATED`，manifest 增加 `compression` 标识，不依赖外部压缩软件
 - 专栏设置项「缓存图片」更名为「下载图片」，后端兼容旧字段 `cacheImages`
