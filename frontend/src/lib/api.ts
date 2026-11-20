@@ -267,11 +267,19 @@ export interface ImportGroupInfo {
 
 export type ImportPreviewGroup = ExportManifestGroup & { import_info?: ImportGroupInfo };
 
+export interface ImportCompatibility {
+  source_schema: number;
+  current_schema: number;
+  compatible: boolean;
+  note?: string;
+}
+
 export interface ImportPreview {
   success: boolean;
   manifest: ExportManifest;
   groups: ImportPreviewGroup[];
   conflicts: ImportConflict[];
+  compatibility?: ImportCompatibility;
   can_import: boolean;
 }
 

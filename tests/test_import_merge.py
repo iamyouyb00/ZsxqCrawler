@@ -156,5 +156,87 @@ class ImportMergeTest(unittest.TestCase):
             self.assertEqual(fh.read(), b"local")
 
 
+    def test_auto_table_signature_dedupe(self):
+        src = os.path.join(self.root, "src_topics.db")
+        dst = os.path.join(self.root, "dst_topics.db")
+        self._create_topic_db(src, [("t1", "g1", "title")], [])
+        self._create_topic_db(dst, [("t1", "g1", "title")], [])
+        for path in (src, dst):
+            conn = sqlite3.connect(path)
+            conn.execute(
+                "CREATE TABLE talks (id INTEGER PRIMARY KEY AUTOINCREMENT, topic_id TEXT, "
+                "owner_user_id TEXT, text TEXT, created_at TEXT)"
+            )
+            conn.commit()
+            conn.close()
+
+        conn = sqlite3.connect(dst)
+        conn.execute(
+            "INSERT INTO talks (topic_id, owner_user_id, text, created_at) VALUES (?,?,?,?)",
+            ("t1", "u1", "same", "2026-01-01"),
+        )
+        conn.execute(
+            "INSERT INTO talks (topic_id, owner_user_id, text, created_at) VALUES (?,?,?,?)",
+            ("t1", "u1", "same", "2026-01-02"),
+        )
+        conn.commit()
+        conn.close()
+
+        conn = sqlite3.connect(src)
+        conn.execute(
+            "INSERT INTO talks (topic_id, owner_user_id, text, created_at) VALUES (?,?,?,?)",
+            ("t1", "u1", "same", "2026-02-01"),
+        )
+        conn.execute(
+            "INSERT INTO talks (topic_id, owner_user_id, text, created_at) VALUES (?,?,?,?)",
+            ("t2", "u2", "different", "2026-02-01"),
+        )
+        conn.commit()
+        conn.close()
+
+        report = {}
+        merge_topic_db(src, dst, "g1", report)
+
+        conn = sqlite3.connect(dst)
+        rows = conn.execute("SELECT topic_id, text FROM talks ORDER BY topic_id").fetchall()
+        self.assertEqual(rows, [("t1", "same"), ("t2", "different")])
+        conn.close()
+
+    def test_remap_absolute_paths(self):
+        from backend.import_merge import remap_group_paths
+
+        gid = "999"
+        group_dir = os.path.join(self.root, "group", gid)
+        os.makedirs(os.path.join(group_dir, "downloads"))
+        asset = os.path.join(group_dir, "downloads", "a.pdf")
+        with open(asset, "wb") as fh:
+            fh.write(b"data")
+        db = os.path.join(group_dir, "zsxq_files_{}.db".format(gid))
+        conn = sqlite3.connect(db)
+        conn.executescript(
+            """
+            CREATE TABLE files (
+                file_id TEXT PRIMARY KEY, file_name TEXT,
+                download_status TEXT, local_path TEXT, download_time TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO files VALUES (?,?,?,?,?)",
+            ("f1", "a.pdf", "completed", r"D:\old\output\databases\999\downloads\a.pdf", "now"),
+        )
+        conn.commit()
+        conn.close()
+
+        report = remap_group_paths(group_dir)
+        self.assertEqual(report.get("files"), 1)
+        conn = sqlite3.connect(db)
+        self.assertEqual(
+            conn.execute("SELECT local_path FROM files WHERE file_id='f1'").fetchone()[0],
+            asset,
+        )
+        conn.close()
+
+
 if __name__ == "__main__":
     unittest.main()

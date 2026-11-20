@@ -1156,6 +1156,7 @@ def _build_export_manifest(export_type: str, source_path: str, archive_root: str
     ]
     return {
         "manifest_version": 1,
+        "schema_version": import_merge_module.CURRENT_SCHEMA_VERSION,
         "app": "ZsxqCrawler",
         "export_type": export_type,
         "exported_at": exported_at,
@@ -1408,12 +1409,14 @@ def _build_import_preview(archive_bytes: bytes) -> Dict[str, Any]:
         }
         groups.append(group)
 
+    compatibility = import_merge_module.check_schema_compatibility(manifest)
     return {
         "success": True,
         "manifest": manifest,
         "groups": groups,
         "conflicts": conflicts,
-        "can_import": len(groups) > 0,
+        "compatibility": compatibility,
+        "can_import": len(groups) > 0 and compatibility["compatible"],
     }
 
 
@@ -1509,6 +1512,9 @@ def _extract_import_archive(archive_bytes: bytes, strategy: str = "skip") -> Dic
         raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
 
     preview = _build_import_preview(archive_bytes)
+    compatibility = preview.get("compatibility") or {}
+    if not compatibility.get("compatible", True):
+        raise HTTPException(status_code=400, detail=compatibility.get("note", "导入包版本不兼容"))
     conflict_ids = {str(item.get("group_id")) for item in preview["conflicts"]}
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     report: Dict[str, Any] = {

@@ -10,11 +10,37 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import posixpath
 import shutil
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
+
+CURRENT_SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+
+
+def check_schema_compatibility(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """检查导入包 schema 版本；旧包按 v1 兼容处理。"""
+    raw = manifest.get("schema_version", manifest.get("manifest_version", 1))
+    try:
+        version = int(raw)
+    except (TypeError, ValueError):
+        version = -1
+    compatible = version in SUPPORTED_SCHEMA_VERSIONS
+    if compatible:
+        note = "当前版本兼容" if version == CURRENT_SCHEMA_VERSION else "旧版数据包，按兼容模式导入"
+    else:
+        note = "数据包 schema 版本不受支持，请升级程序或重新导出"
+    return {
+        "source_schema": version,
+        "current_schema": CURRENT_SCHEMA_VERSION,
+        "compatible": compatible,
+        "note": note,
+    }
 
 PRESERVE_FIELDS = {
     "download_status",
@@ -46,6 +72,127 @@ def _common_columns(conn: sqlite3.Connection, table: str) -> List[str]:
 
 def _quote(identifier: str) -> str:
     return '"{}"'.format(identifier.replace('"', '""'))
+
+
+AUTO_TABLE_KEYS: Dict[str, Sequence[str]] = {
+    "talks": ("topic_id", "owner_user_id", "text"),
+    "articles": ("topic_id", "article_id"),
+    "likes": ("topic_id", "user_id"),
+    "like_emojis": ("topic_id", "emoji_key"),
+    "user_liked_emojis": ("topic_id", "emoji_key"),
+    "questions": ("topic_id", "owner_user_id", "text"),
+    "answers": ("topic_id", "owner_user_id", "text"),
+    "topic_tags": ("topic_id", "tag_id"),
+    "topic_files": ("topic_id", "file_id"),
+    "file_topic_relations": ("file_id", "topic_id"),
+    "latest_likes": ("topic_id", "owner_user_id"),
+    "topic_columns": ("topic_id", "column_id"),
+    "solutions": ("topic_id", "task_id", "text"),
+    "topic_owners": ("topic_id", "owner_type"),
+}
+
+
+def _signature_hash(values: Sequence[Any]) -> str:
+    normalized = [None if value is None else str(value) for value in values]
+    payload = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _ensure_signature_index(conn: sqlite3.Connection, table: str, keys: Sequence[str]) -> bool:
+    """为自增表建立稳定的业务签名索引，并清理历史重复行。"""
+    if not _table_exists(conn, "main", table):
+        return False
+    columns = _columns(conn, "main", table)
+    if any(key not in columns for key in keys):
+        return False
+    if "import_signature" not in columns:
+        conn.execute(
+            "ALTER TABLE main.{} ADD COLUMN import_signature TEXT".format(_quote(table))
+        )
+
+    rows = conn.execute(
+        "SELECT rowid, {} FROM main.{}".format(
+            ", ".join(_quote(key) for key in keys), _quote(table)
+        )
+    ).fetchall()
+    signatures: Dict[Any, str] = {}
+    for row in rows:
+        signatures[row[0]] = _signature_hash(row[1:])
+
+    conn.executemany(
+        "UPDATE main.{} SET import_signature=? WHERE rowid=?".format(_quote(table)),
+        ((signature, rowid) for rowid, signature in signatures.items()),
+    )
+
+    seen: Set[str] = set()
+    duplicates: List[Any] = []
+    for rowid in sorted(signatures, key=lambda value: int(value)):
+        signature = signatures[rowid]
+        if signature in seen:
+            duplicates.append(rowid)
+        else:
+            seen.add(signature)
+    if duplicates:
+        conn.executemany(
+            "DELETE FROM main.{} WHERE rowid=?".format(_quote(table)),
+            ((rowid,) for rowid in duplicates),
+        )
+
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_{}_import_signature ON {} (import_signature)".format(
+            table, _quote(table)
+        )
+    )
+    return True
+
+
+def merge_auto_table(conn: sqlite3.Connection, table: str, keys: Sequence[str]) -> int:
+    """全局去重合并自增主键表（不复制自增 id）。"""
+    if not _ensure_signature_index(conn, table, keys):
+        return 0
+    src_columns = _columns(conn, "src", table)
+    if any(key not in src_columns for key in keys):
+        return 0
+
+    existing = {
+        row[0]
+        for row in conn.execute(
+            "SELECT import_signature FROM main.{} WHERE import_signature IS NOT NULL".format(
+                _quote(table)
+            )
+        )
+    }
+    insert_columns = [
+        column
+        for column in _common_columns(conn, table)
+        if column not in ("id", "import_signature")
+    ]
+    col_sql = ", ".join(_quote(column) for column in insert_columns + ["import_signature"])
+    placeholders = ", ".join("?" for _ in range(len(insert_columns) + 1))
+
+    if any(key not in insert_columns for key in keys):
+        return 0
+    rows = conn.execute(
+        "SELECT {} FROM src.{}".format(
+            ", ".join(_quote(column) for column in insert_columns), _quote(table)
+        )
+    ).fetchall()
+    to_insert: List[tuple] = []
+    for row in rows:
+        signature = _signature_hash([row[insert_columns.index(key)] for key in keys])
+        if signature in existing:
+            continue
+        existing.add(signature)
+        to_insert.append(tuple(list(row) + [signature]))
+
+    if to_insert:
+        conn.executemany(
+            "INSERT INTO main.{} ({}) VALUES ({})".format(
+                _quote(table), col_sql, placeholders
+            ),
+            to_insert,
+        )
+    return len(to_insert)
 
 
 def _insert_missing(
@@ -178,25 +325,21 @@ def merge_topic_db(src_path: str, dst_path: str, group_id: str, report: Dict[str
         report["groups"]["tags"] = _insert_missing(conn, "tags", ["tag_id"])
         report["groups"]["topics"] = _insert_missing(conn, "topics", ["topic_id"])
 
-        _create_temp_id_table(conn, "import_new_topics", new_topic_ids)
-
-        # 新增话题的附属内容整组复制，避免自增表重复。
-        for table, keys in (
-            ("talks", ["id"]),
-            ("articles", ["id"]),
-            ("likes", ["id"]),
-            ("like_emojis", ["id"]),
-            ("user_liked_emojis", ["id"]),
-            ("questions", ["id"]),
-            ("answers", ["id"]),
-            ("topic_tags", ["id"]),
-            ("topic_files", ["id"]),
+        # 自增表按业务签名全局去重合并，已有话题也能安全补内容。
+        for table in (
+            "talks",
+            "articles",
+            "likes",
+            "like_emojis",
+            "user_liked_emojis",
+            "questions",
+            "answers",
+            "topic_tags",
+            "topic_files",
         ):
-            report["groups"][table] = _copy_related_by_new_parent(
-                conn, table, "topic_id", "import_new_topics", keys
-            )
+            report["groups"][table] = merge_auto_table(conn, table, AUTO_TABLE_KEYS[table])
 
-        # 评论/图片：新增话题整组复制；已有话题按业务 ID 补缺失。
+        # 业务主键表按 ID 补缺失。
         report["groups"]["comments"] = _insert_missing(conn, "comments", ["comment_id"])
         report["groups"]["images"] = _insert_missing(conn, "images", ["image_id"])
 
@@ -240,35 +383,22 @@ def merge_file_db(
             for row in conn.execute("SELECT file_id FROM src.files")
             if row[0] is not None
         }
-        new_file_ids = source_files - existing_files
-        _create_temp_id_table(conn, "import_new_files", new_file_ids, column="id")
-
-        report["files"]["file_topic_relations"] = _copy_related_by_new_parent(
-            conn, "file_topic_relations", "file_id", "import_new_files", ["id"]
-        )
-
-        _create_temp_id_table(conn, "import_new_topics_files", new_topic_ids)
-        for table, parent in (
-            ("talks", "topic_id"),
-            ("topic_files", "topic_id"),
-            ("columns", "column_id"),
-            ("topic_columns", "topic_id"),
-            ("solutions", "topic_id"),
+        for table in (
+            "file_topic_relations",
+            "talks",
+            "topic_files",
+            "latest_likes",
+            "like_emojis",
+            "user_liked_emojis",
+            "topic_columns",
+            "solutions",
         ):
-            if parent == "column_id":
-                continue
-            _copy_related_by_new_parent(conn, table, parent, "import_new_topics_files", ["id"])
+            report["files"][table] = merge_auto_table(conn, table, AUTO_TABLE_KEYS[table])
 
         for table, key in (
             ("comments", "comment_id"),
             ("images", "image_id"),
-            ("like_emojis", "id"),
-            ("latest_likes", "id"),
-            ("user_liked_emojis", "id"),
         ):
-            if key in ("id",):
-                # 自增表只复制新增话题相关内容，上面已处理主要表。
-                continue
             report["files"][table] = _insert_missing(conn, table, [key])
 
         conn.commit()
@@ -300,6 +430,76 @@ def merge_columns_db(src_path: str, dst_path: str, report: Dict[str, Any]) -> No
     finally:
         _detach_source(conn)
         conn.close()
+
+
+def _is_absolute_like(path: str) -> bool:
+    return (
+        os.path.isabs(path)
+        or (len(path) >= 2 and path[1] == ":")
+        or path.startswith("\\\\")
+        or path.startswith("//")
+    )
+
+
+def remap_absolute_paths(conn: sqlite3.Connection, table: str, column: str, group_dir: str) -> int:
+    """把旧机器上的绝对路径重映射到当前群目录。"""
+    if not _table_exists(conn, "main", table) or column not in _columns(conn, "main", table):
+        return 0
+    expected_dir = os.path.join(group_dir, "downloads")
+    rows = conn.execute(
+        "SELECT rowid, {} FROM main.{} WHERE {} IS NOT NULL AND {} != ''".format(
+            _quote(column), _quote(table), _quote(column), _quote(column)
+        )
+    ).fetchall()
+
+    updates: List[tuple] = []
+    for rowid, value in rows:
+        path = str(value)
+        if not _is_absolute_like(path) or os.path.exists(path):
+            continue
+        name = posixpath.basename(path.replace("\\", "/"))
+        if not name:
+            continue
+        candidates = [
+            os.path.join(group_dir, subdir, name)
+            for subdir in ("downloads", "images", "videos", "")
+        ]
+        target = next((item for item in candidates if os.path.exists(item)), None)
+        if target is None:
+            target = os.path.join(expected_dir, name)
+        updates.append((target, rowid))
+
+    if updates:
+        conn.executemany(
+            "UPDATE main.{} SET {}=? WHERE rowid=?".format(_quote(table), _quote(column)),
+            updates,
+        )
+    return len(updates)
+
+
+def remap_group_paths(group_dir: str) -> Dict[str, int]:
+    """重映射三类数据库里的本地文件路径。"""
+    report: Dict[str, int] = {}
+    specs = (
+        ("topics", (("files", "local_path"), ("images", "local_path"), ("images", "cover_local_path"))),
+        ("files", (("files", "local_path"), ("images", "local_path"))),
+        ("columns", (("files", "local_path"), ("images", "local_path"), ("videos", "local_path"))),
+    )
+    for kind, table_columns in specs:
+        db_path = os.path.join(group_dir, "zsxq_{}_{}.db".format(kind, os.path.basename(group_dir)))
+        if not os.path.exists(db_path):
+            continue
+        conn = sqlite3.connect(db_path)
+        try:
+            count = 0
+            for table, column in table_columns:
+                count += remap_absolute_paths(conn, table, column, group_dir)
+            if count:
+                conn.commit()
+            report[kind] = count
+        finally:
+            conn.close()
+    return report
 
 
 def copy_missing_assets(src_group_dir: str, dst_group_dir: str) -> Dict[str, int]:
@@ -348,11 +548,10 @@ def merge_group(src_group_dir: str, dst_group_dir: str, group_id: str) -> Dict[s
                 merge_file_db(src_db, dst_db, new_topic_ids, report)
             else:
                 merge_columns_db(src_db, dst_db, report)
-            if kind == "topics":
-                report["_new_topic_ids"] = new_topic_ids
         except Exception as exc:  # 单库失败不影响其他库，由主流程判断回滚
             report["errors"].append("{}: {}".format(kind, exc))
 
     report["assets"] = copy_missing_assets(src_group_dir, dst_group_dir)
+    report["path_remap"] = remap_group_paths(dst_group_dir)
     report.pop("_new_topic_ids", None)
     return report
