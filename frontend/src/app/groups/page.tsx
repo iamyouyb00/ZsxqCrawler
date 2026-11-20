@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useSearchParams, useRouter } from 'next/navigation';
 import { useState, useEffect, useRef, memo, useCallback, useMemo } from 'react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -200,9 +200,17 @@ const VirtualizedTagList = memo(function VirtualizedTagList({
 });
 
 export default function GroupDetailPage() {
-  const params = useParams();
+  return (
+    <React.Suspense fallback={<div className="p-6 text-sm text-muted-foreground">加载中...</div>}>
+      <GroupDetailPageContent />
+    </React.Suspense>
+  );
+}
+
+function GroupDetailPageContent() {
+  const searchParams = useSearchParams();
   const router = useRouter();
-  const groupId = parseInt(params.groupId as string);
+  const groupId = parseInt(searchParams.get('groupId') || '0');
 
   const [group, setGroup] = useState<Group | null>(null);
   const [groupStats, setGroupStats] = useState<GroupStats | null>(null);
@@ -1077,7 +1085,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
   useEffect(() => {
     if (!hasColumns) return;
     try {
-      router.prefetch(`/groups/${groupId}/columns`);
+      router.prefetch(`/groups/columns/?groupId=${groupId}`);
     } catch {
       // prefetch 失败不影响功能
     }
@@ -1101,7 +1109,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
   const handleOpenColumns = () => {
     if (navigatingToColumns) return;
     setNavigatingToColumns(true);
-    router.push(`/groups/${groupId}/columns`);
+    router.push(`/groups/columns/?groupId=${groupId}`);
   };
 
   // 清空图片缓存（使用自定义弹窗，不再重复浏览器确认）
@@ -2591,10 +2599,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                             ? 'bg-blue-50 border-blue-200'
                             : 'border-gray-200 hover:bg-gray-50'
                         }`}
-                        onClick={() => {
-                          setSelectedCrawlOption('latest');
-                          setLatestDialogOpen(true);
-                        }}
+                        onClick={() => setSelectedCrawlOption('latest')}
                       >
                         <ModeTip>
                           <div className="space-y-1">
@@ -2711,7 +2716,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                             ? 'bg-violet-50 border-violet-200'
                             : 'border-gray-200 hover:bg-gray-50'
                         }`}
-                        onClick={() => { void handleOpenGapDialog(); }}
+                        onClick={() => setSelectedCrawlOption('gap')}
                       >
                         <ModeTip>
                           <div className="space-y-1">
@@ -2735,7 +2740,11 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                           )}
                         </div>
                         {selectedCrawlOption === 'gap' && (
-                          <Dialog open={gapDialogOpen} onOpenChange={setGapDialogOpen}>
+                          <div
+                            onClick={(event) => event.stopPropagation()}
+                            onPointerDown={(event) => event.stopPropagation()}
+                          >
+                            <Dialog open={gapDialogOpen} onOpenChange={setGapDialogOpen}>
                             <Button
                               size="sm"
                               className="w-full h-7 text-xs bg-violet-600 hover:bg-violet-700"
@@ -2828,6 +2837,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                               </DialogFooter>
                             </DialogContent>
                           </Dialog>
+                          </div>
                         )}
                       </div>
                       {/* 按时间区间爬取 */}

@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Loader2, Upload } from 'lucide-react';
-import { apiClient, ImportPreview } from '@/lib/api';
+import { apiClient, getApiBaseUrl, ImportPreview } from '@/lib/api';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
 import McpPromptDialog from './McpPromptDialog';
 import { toast } from 'sonner';
@@ -224,7 +224,7 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
             <CardContent>
               <Button
                 variant="outline"
-                onClick={() => window.open('http://localhost:8208/docs', '_blank')}
+                onClick={() => window.open(`${getApiBaseUrl()}/docs`, '_blank')}
                 className="w-full"
               >
                 📖 查看API文档

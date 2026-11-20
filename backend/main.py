@@ -13,6 +13,7 @@ import io
 import posixpath
 import sqlite3
 import tempfile
+import threading
 import zipfile
 from typing import Dict, Any, Optional, List
 from datetime import datetime
@@ -31,8 +32,24 @@ import random
 import time
 from urllib.parse import urlparse
 
+
+async def async_requests_get(url, headers=None, timeout=30, **kwargs):
+    """在线程池执行同步 requests.get，避免阻塞 FastAPI 事件循环（兼容 Python 3.8）。"""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None,
+        lambda: requests.get(url, headers=headers, timeout=timeout, **kwargs),
+    )
+
+
 # 添加项目根目录到 Python 路径（后端代码位于 backend 包内）
-project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+try:
+    from .packaged_path import get_data_dir, get_project_root
+    project_root = get_project_root()
+    data_dir = get_data_dir()
+except ImportError:
+    project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+    data_dir = project_root
 if project_root not in sys.path:
     sys.path.append(project_root)
 
@@ -162,6 +179,7 @@ async def log_http_requests(request: Request, call_next):
 crawler_instance: Optional[ZSXQInteractiveCrawler] = None
 current_tasks: Dict[str, Dict[str, Any]] = {}
 task_counter = 0
+task_state_lock = threading.Lock()
 task_logs: Dict[str, List[str]] = {}  # 存储任务日志
 sse_connections: Dict[str, List] = {}  # 存储SSE连接
 task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
@@ -171,8 +189,11 @@ file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
 # 本地群扫描（output 目录）
 # =========================
 
-# 可配置：默认 ./output；可通过环境变量 OUTPUT_DIR 覆盖
+# 可配置：默认 <数据目录>/output；可通过环境变量 OUTPUT_DIR 覆盖
 LOCAL_OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "output")
+if not os.path.isabs(LOCAL_OUTPUT_DIR):
+    # 打包/绿色版下不能落到只读的程序目录，必须跟随 ZSXQ_DATA_DIR
+    LOCAL_OUTPUT_DIR = os.path.join(data_dir, LOCAL_OUTPUT_DIR)
 # 处理上限保护，默认 10000；可通过 LOCAL_GROUPS_SCAN_LIMIT 覆盖
 try:
     LOCAL_SCAN_LIMIT = int(os.environ.get("LOCAL_GROUPS_SCAN_LIMIT", "10000"))
@@ -434,22 +455,24 @@ def is_configured() -> bool:
 def create_task(task_type: str, description: str) -> str:
     """创建新任务"""
     global task_counter
-    task_counter += 1
-    task_id = f"task_{task_counter}_{int(datetime.now().timestamp())}"
-    
-    current_tasks[task_id] = {
-        "task_id": task_id,
-        "type": task_type,
-        "status": "pending",
-        "message": description,
-        "result": None,
-        "created_at": datetime.now(),
-        "updated_at": datetime.now()
-    }
+    with task_state_lock:
+        task_counter += 1
+        task_id = f"task_{task_counter}_{int(datetime.now().timestamp())}"
 
-    # 初始化任务日志和停止标志
-    task_logs[task_id] = []
-    task_stop_flags[task_id] = False
+        current_tasks[task_id] = {
+            "task_id": task_id,
+            "type": task_type,
+            "status": "pending",
+            "message": description,
+            "result": None,
+            "created_at": datetime.now(),
+            "updated_at": datetime.now()
+        }
+
+        # 初始化任务日志和停止标志
+        task_logs[task_id] = []
+        task_stop_flags[task_id] = False
+
     add_task_log(task_id, f"任务创建: {description}")
 
     return task_id
@@ -639,7 +662,14 @@ def close_runtime_handles() -> None:
 
 
 def _get_output_dir() -> str:
-    return LOCAL_OUTPUT_DIR if os.path.isabs(LOCAL_OUTPUT_DIR) else os.path.join(project_root, LOCAL_OUTPUT_DIR)
+    if os.path.isabs(LOCAL_OUTPUT_DIR):
+        return LOCAL_OUTPUT_DIR
+    # 使用打包路径适配器获取输出目录
+    try:
+        from .packaged_path import get_output_dir
+        return get_output_dir()
+    except ImportError:
+        return os.path.join(project_root, LOCAL_OUTPUT_DIR)
 
 
 def _open_local_topics_db(group_id: str) -> ZSXQDatabase:
@@ -1346,7 +1376,7 @@ def _extract_import_archive(archive_bytes: bytes) -> Dict[str, Any]:
                 continue
             if _is_ignored_export_import_path(name):
                 continue
-            target = _safe_zip_join(project_root, name)
+            target = _safe_zip_join(data_dir, name)
             if member.is_dir():
                 os.makedirs(target, exist_ok=True)
                 continue
@@ -1392,7 +1422,13 @@ def _find_default_mcp_database_path() -> Optional[str]:
     """为 MCP 选择默认项目输出数据库，不再默认读取项目根目录 zsxq.db。"""
     topics_candidates: List[str] = []
     all_output_candidates: List[str] = []
-    databases_dir = os.path.join(project_root, "output", "databases")
+    # 使用打包路径适配器获取数据库目录
+    try:
+        from .packaged_path import get_output_dir
+        output_dir = get_output_dir()
+    except ImportError:
+        output_dir = os.path.join(project_root, "output")
+    databases_dir = os.path.join(output_dir, "databases")
     if os.path.isdir(databases_dir):
         for dirpath, _, filenames in os.walk(databases_dir):
             for filename in filenames:
@@ -1428,9 +1464,12 @@ def _find_default_mcp_database_path() -> Optional[str]:
     return None
 
 
-def _build_mcp_install_prompt(script_path: str, database_path: Optional[str], python_command: str) -> str:
+def _build_mcp_install_prompt(script_path: str, database_path: Optional[str], python_command: str,
+                              data_dir: Optional[str] = None) -> str:
     """生成可复制给 AI 的 MCP 配置提示词。"""
     args = [script_path]
+    if data_dir:
+        args.extend(["--data-dir", data_dir])
     toml_args = ",\n  ".join(json.dumps(item, ensure_ascii=False) for item in args)
     json_config = json.dumps(
         {
@@ -1445,20 +1484,22 @@ def _build_mcp_install_prompt(script_path: str, database_path: Optional[str], py
         indent=2,
     )
     db_note = (
-        f"- 已发现项目输出数据库示例：{database_path}（配置时通常不需要写入 --db，脚本会自动从 output/databases 发现全部群组）"
+        f"- 已发现项目输出数据库示例：{database_path}（配置时通常不需要写入 --db，脚本会自动从数据目录的 output/databases 发现全部群组）"
         if database_path
-        else "- 当前未发现项目输出数据库；请先确认项目 output/databases 下存在 zsxq_topics_*.db、zsxq_files_*.db 或 zsxq_columns_*.db。"
+        else "- 当前未发现项目输出数据库；请先确认数据目录的 output/databases 下存在 zsxq_topics_*.db、zsxq_files_*.db 或 zsxq_columns_*.db。"
     )
+    data_note = f"- 数据目录：{data_dir}" if data_dir else "- 数据目录：脚本所在项目目录"
 
     return f"""你是我的本地开发助手。请帮我配置并启用一个独立的知识星球数据库 MCP。
 
 已知文件路径：
 - MCP 脚本：{script_path}
+{data_note}
 {db_note}
 - 推荐 Python 命令：{python_command}
 
 目标：
-把 zsxq_mcp.py 配置为本地 stdio MCP 服务，服务名统一使用 zsxq-data，让当前 AI 客户端可以通过 MCP 只读分析知识星球 SQLite 数据库。默认不要绑定项目根目录 zsxq.db，也不要固定某一个群组库；让脚本自动从项目 output/databases 发现全部群组。
+把 zsxq_mcp.py 配置为本地 stdio MCP 服务，服务名统一使用 zsxq-data，让当前 AI 客户端可以通过 MCP 只读分析知识星球 SQLite 数据库。默认不要绑定项目根目录 zsxq.db，也不要固定某一个群组库；让脚本自动从数据目录的 output/databases 发现全部群组。
 
 请按以下步骤执行：
 
@@ -1512,13 +1553,18 @@ async def get_mcp_prompt():
     """生成用于接入 MCP 的复制提示词。"""
     script_path = os.path.join(project_root, "zsxq_mcp.py")
     database_path = _find_default_mcp_database_path()
-    python_command = sys.executable or "python"
+    # 打包后 sys.executable 是后端 exe，不能作为 Python 解释器启动 MCP 脚本
+    if getattr(sys, "frozen", False):
+        python_command = shutil.which("python") or shutil.which("python3") or "python"
+    else:
+        python_command = sys.executable or "python"
     return {
         "project_root": project_root,
         "script_path": script_path,
         "database_path": database_path,
+        "data_dir": data_dir,
         "python_command": python_command,
-        "prompt": _build_mcp_install_prompt(script_path, database_path, python_command),
+        "prompt": _build_mcp_install_prompt(script_path, database_path, python_command, data_dir),
     }
 
 
@@ -1537,7 +1583,7 @@ async def export_group_folder(group_id: str):
         if not group_dir:
             raise HTTPException(status_code=404, detail=f"社群 {group_id} 本地文件夹不存在")
 
-        archive_root = os.path.relpath(group_dir, project_root).replace("\\", "/")
+        archive_root = os.path.relpath(group_dir, data_dir).replace("\\", "/")
         if not _is_safe_zip_path(archive_root):
             archive_root = posixpath.join("output", "databases", group_id)
         manifest = _build_export_manifest(
@@ -1567,7 +1613,7 @@ async def export_all_output_folder():
         if not os.path.isdir(output_dir):
             raise HTTPException(status_code=404, detail="output 文件夹不存在")
 
-        archive_root = os.path.relpath(output_dir, project_root).replace("\\", "/")
+        archive_root = os.path.relpath(output_dir, data_dir).replace("\\", "/")
         if not _is_safe_zip_path(archive_root) or archive_root.startswith(".."):
             archive_root = "output"
         groups = _find_group_dirs_under_output(output_dir)
@@ -1650,15 +1696,19 @@ async def update_config(config: ConfigModel):
 
 [auth]
 # 知识星球登录Cookie
-cookie = "{config.cookie}"
+cookie = {json.dumps(config.cookie or "", ensure_ascii=False)}
 
 [download]
 # 下载目录
 dir = "downloads"
 """
 
-        # 保存配置文件
-        config_path = "config.toml"
+        # 保存配置文件（打包/绿色版写入数据目录，保证可写且重启后仍生效）
+        try:
+            from .packaged_path import get_config_path
+            config_path = get_config_path()
+        except ImportError:
+            config_path = os.path.join(project_root, "config.toml")
         with open(config_path, 'w', encoding='utf-8') as f:
             f.write(config_content)
 
@@ -1717,7 +1767,12 @@ async def reset_all_local_data():
                 errors.append({"path": path, "error": str(exc)})
 
         path_manager = get_db_path_manager()
-        output_dir = LOCAL_OUTPUT_DIR if os.path.isabs(LOCAL_OUTPUT_DIR) else os.path.join(project_root, LOCAL_OUTPUT_DIR)
+        # 使用打包路径适配器获取输出目录
+        try:
+            from .packaged_path import get_output_dir
+            output_dir = get_output_dir()
+        except ImportError:
+            output_dir = LOCAL_OUTPUT_DIR if os.path.isabs(LOCAL_OUTPUT_DIR) else os.path.join(project_root, LOCAL_OUTPUT_DIR)
         database_root = (
             os.path.dirname(path_manager.base_dir)
             if os.path.basename(path_manager.base_dir) == "databases"
@@ -1728,9 +1783,14 @@ async def reset_all_local_data():
         if os.path.abspath(database_root) != os.path.abspath(output_dir):
             remove_dir("database_dir_removed", database_root)
 
-        remove_dir("cache_dir_removed", os.path.join(project_root, "cache"))
-        remove_dir("downloads_dir_removed", os.path.join(project_root, "downloads"))
-        remove_file("config_removed", os.path.join(project_root, "config.toml"))
+        try:
+            from .packaged_path import get_data_dir
+            data_dir = get_data_dir()
+        except ImportError:
+            data_dir = project_root
+        remove_dir("cache_dir_removed", os.path.join(data_dir, "cache"))
+        remove_dir("downloads_dir_removed", os.path.join(data_dir, "downloads"))
+        remove_file("config_removed", os.path.join(data_dir, "config.toml"))
 
         for env_path in (
             os.path.join(project_root, ".env"),
@@ -1748,7 +1808,7 @@ async def reset_all_local_data():
             except Exception as exc:
                 errors.append({"path": env_path, "error": str(exc)})
 
-        accounts_path = os.path.join(project_root, "accounts.json")
+        accounts_path = os.path.join(data_dir, "accounts.json")
         try:
             with open(accounts_path, "w", encoding="utf-8") as f:
                 json.dump({"accounts": [], "group_account_map": {}}, f, ensure_ascii=False, indent=2)
@@ -1769,7 +1829,8 @@ async def reset_all_local_data():
         task_logs.clear()
         task_stop_flags.clear()
         sse_connections.clear()
-        task_counter = 0
+        with task_state_lock:
+            task_counter = 0
         details["task_state_cleared"] = True
 
         success = len(errors) == 0
@@ -1859,7 +1920,7 @@ async def get_group_account(group_id: str):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取群组账号失败: {str(e)}")
 
-# 账号“自我信息”持久化 (/v3/users/self)
+# 账号"自我信息"持久化 (/v3/users/self)
 def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict[str, Any]]:
     """同步抓取 /v3/users/self 并写入数据库；失败时返回 None。供后台线程或 to_thread 调用。"""
     try:
@@ -2247,7 +2308,7 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         add_task_log(task_id, "📡 连接到知识星球API...")
         add_task_log(task_id, "🔍 开始收集文件列表...")
 
-        # 先收集文件列表。按时间下载支持像话题“获取最新”一样先从最新页按范围补齐文件库。
+        # 先收集文件列表。按时间下载支持像话题"获取最新"一样先从最新页按范围补齐文件库。
         if sort_by == "create_time" and collect_mode == "range":
             collect_result = downloader.collect_files_by_time(
                 sort="by_create_time",
@@ -3585,7 +3646,7 @@ async def get_groups():
             for gid in (local_ids or [])
         }
 
-        # 获取“当前账号”的群列表（优先账号默认账号，其次config.toml；若未配置则视为空集合）
+        # 获取"当前账号"的群列表（优先账号默认账号，其次config.toml；若未配置则视为空集合）
         groups_data: List[dict] = []
         try:
             primary_cookie = get_primary_cookie()
@@ -3725,7 +3786,7 @@ async def get_groups():
                                     if row[2]:
                                         local_bg = row[2]
 
-                            # 本地数据时间范围（以话题时间替代“加入/过期时间”的近似）
+                            # 本地数据时间范围（以话题时间替代"加入/过期时间"的近似）
                             if not join_time or not expiry_time:
                                 cur.execute(
                                     """
@@ -3813,7 +3874,7 @@ async def get_topic_detail(topic_id: str, group_id: str):
             db.close()
 
         if not topic_detail:
-            # 业务上这是一个“正常”的不存在场景，直接向外抛 404，
+            # 业务上这是一个"正常"的不存在场景，直接向外抛 404，
             # 避免被下面的通用异常包装成 500。
             raise HTTPException(status_code=404, detail="话题不存在")
 
@@ -3964,7 +4025,7 @@ async def refresh_topic(topic_id: str, group_id: str):
         url = f"https://api.zsxq.com/v2/topics/{topic_id}/info"
         headers = crawler.get_stealth_headers()
 
-        response = requests.get(url, headers=headers, timeout=30)
+        response = await async_requests_get(url, headers=headers, timeout=30)
 
         if response.status_code == 200:
             data = response.json()
@@ -4006,7 +4067,7 @@ async def fetch_more_comments(topic_id: str, group_id: str):
         # 先获取话题基本信息（仅查本地）
         topic_detail = crawler.db.get_topic_detail(topic_id)
         if not topic_detail:
-            # 同样这属于业务层面的“话题未采集”，直接返回 404
+            # 同样这属于业务层面的"话题未采集"，直接返回 404
             raise HTTPException(status_code=404, detail="话题不存在")
 
         comments_count = topic_detail.get('comments_count', 0)
@@ -4106,7 +4167,7 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
         # 拉取话题详细信息
         url = f"https://api.zsxq.com/v2/topics/{topic_id}/info"
         headers = crawler.get_stealth_headers()
-        response = requests.get(url, headers=headers, timeout=30)
+        response = await async_requests_get(url, headers=headers, timeout=30)
 
         if response.status_code != 200:
             raise HTTPException(status_code=response.status_code, detail="API请求失败")
@@ -4249,6 +4310,8 @@ async def proxy_image(url: str, group_id: str = None):
         else:
             raise HTTPException(status_code=404, detail=f"图片加载失败: {error}")
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"代理图片失败: {str(e)}")
 
@@ -4274,6 +4337,8 @@ async def clear_image_cache(group_id: str):
             return {"success": True, "message": message}
         else:
             raise HTTPException(status_code=500, detail=message)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"清空缓存失败: {str(e)}")
 
@@ -4288,9 +4353,10 @@ async def get_local_image(group_id: str, image_path: str):
         group_dir = path_manager.get_group_data_dir(group_id)
         images_dir = Path(group_dir) / "images"
         
-        # 安全检查：确保路径在图片目录内
-        image_file = (images_dir / image_path).resolve()
-        if not str(image_file).startswith(str(images_dir.resolve())):
+        # 安全检查：确保路径在图片目录内（不能用字符串前缀，images_backup 会绕过）
+        images_root = images_dir.resolve()
+        image_file = (images_root / image_path).resolve()
+        if image_file != images_root and images_root not in image_file.parents:
             raise HTTPException(status_code=403, detail="禁止访问该路径")
         
         if not image_file.exists():
@@ -4322,9 +4388,10 @@ async def get_local_video(group_id: str, video_path: str):
         group_dir = path_manager.get_group_dir(group_id)
         videos_dir = Path(group_dir) / "column_videos"
         
-        # 安全检查：确保路径在视频目录内
-        video_file = (videos_dir / video_path).resolve()
-        if not str(video_file).startswith(str(videos_dir.resolve())):
+        # 安全检查：确保路径在视频目录内（不能用字符串前缀，column_videos_backup 会绕过）
+        videos_root = videos_dir.resolve()
+        video_file = (videos_root / video_path).resolve()
+        if video_file != videos_root and videos_root not in video_file.parents:
             raise HTTPException(status_code=403, detail="禁止访问该路径")
         
         if not video_file.exists():
@@ -4405,7 +4472,7 @@ async def get_group_columns_summary(group_id: str):
         headers = build_stealth_headers(cookie)
         url = f"https://api.zsxq.com/v2/groups/{group_id}/columns/summary"
         
-        response = requests.get(url, headers=headers, timeout=30)
+        response = await async_requests_get(url, headers=headers, timeout=30)
         
         if response.status_code == 200:
             data = response.json()
@@ -4491,7 +4558,7 @@ async def get_group_info(group_id: str):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
 
-        response = requests.get(url, headers=headers, timeout=30)
+        response = await async_requests_get(url, headers=headers, timeout=30)
 
         if response.status_code == 200:
             data = response.json()
@@ -4585,7 +4652,7 @@ async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, sea
             debug_list = [(row[0], row[1]) for row in debug_rows]
             print(f"[DEBUG get_group_topics] first topics from DB (topic_id, title): {debug_list}")
 
-            # 特别打印“Offer选择”这条（如果存在）
+            # 特别打印"Offer选择"这条（如果存在）
             for row in debug_rows:
                 title = row[1] or ""
                 if isinstance(title, str) and title.startswith("Offer选择"):
@@ -4593,9 +4660,16 @@ async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, sea
         except Exception as e:
             print(f"[DEBUG get_group_topics] failed to debug topics: {e}")
 
-        # 获取总数
+        # 获取总数（与列表查询使用相同的 JOIN 和过滤条件，避免页码/总数不一致）
         if search:
-            cursor.execute("SELECT COUNT(*) FROM topics WHERE group_id = ? AND title LIKE ?", (group_id, f"%{search}%"))
+            cursor.execute("""
+                SELECT COUNT(*)
+                FROM topics t
+                LEFT JOIN questions q ON t.topic_id = q.topic_id
+                LEFT JOIN answers a ON t.topic_id = a.topic_id
+                LEFT JOIN talks tk ON t.topic_id = tk.topic_id
+                WHERE t.group_id = ? AND (t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)
+            """, (group_id, f"%{search}%", f"%{search}%", f"%{search}%"))
         else:
             cursor.execute("SELECT COUNT(*) FROM topics WHERE group_id = ?", (group_id,))
         total = cursor.fetchone()[0]
@@ -4762,6 +4836,7 @@ async def get_group_database_info(group_id: int):
 @app.delete("/api/groups/{group_id}/topics")
 async def delete_group_topics(group_id: int):
     """删除指定群组的所有话题数据"""
+    crawler = None
     try:
         # 使用指定群组的爬虫实例
         crawler = get_crawler_for_group(str(group_id))
@@ -4819,8 +4894,12 @@ async def delete_group_topics(group_id: int):
         }
 
     except Exception as e:
-        # 回滚事务
-        crawler.db.conn.rollback()
+        # 回滚事务（crawler 初始化失败时不能访问其数据库）
+        if crawler is not None and getattr(crawler, "db", None):
+            try:
+                crawler.db.conn.rollback()
+            except Exception:
+                pass
         raise HTTPException(status_code=500, detail=f"删除话题数据失败: {str(e)}")
 
 @app.get("/api/tasks/{task_id}/logs")
@@ -4908,7 +4987,7 @@ async def proxy_image(url: str):
             'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
         }
 
-        response = requests.get(url, headers=headers, timeout=10)
+        response = await async_requests_get(url, headers=headers, timeout=10)
         response.raise_for_status()
 
         return Response(
@@ -4983,6 +5062,8 @@ async def update_crawler_settings(request: CrawlerSettingsRequest):
                 "debug_mode": crawler.debug_mode
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新爬虫设置失败: {str(e)}")
 
@@ -5052,6 +5133,8 @@ async def update_downloader_settings(request: DownloaderSettingsRequest):
                 "long_delay_max": downloader.long_delay_max
             }
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新下载器设置失败: {str(e)}")
 
@@ -5228,7 +5311,7 @@ class CrawlTimeRangeRequest(BaseModel):
 
 
 def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRangeRequest"):
-    """后台执行“按时间区间爬取”任务：仅导入位于区间 [startTime, endTime] 内的话题"""
+    """后台执行"按时间区间爬取"任务：仅导入位于区间 [startTime, endTime] 内的话题"""
     try:
         from datetime import datetime, timedelta, timezone
 
@@ -5354,6 +5437,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
                 if not topics:
                     add_task_log(task_id, "📭 无更多数据，任务结束")
                     page_processed = True
+                    end_time_param = None
                     break
 
                 # 过滤时间范围
@@ -5723,24 +5807,25 @@ async def export_column_topic_markdown(group_id: str, topic_id: str, format: str
 async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest, background_tasks: BackgroundTasks):
     """采集群组的所有专栏内容（后台任务）"""
     global task_counter
-    
+
     try:
-        task_counter += 1
-        task_id = f"columns_{group_id}_{task_counter}"
-        
-        # 创建任务记录
-        current_tasks[task_id] = {
-            "task_id": task_id,
-            "type": "columns_fetch",
-            "group_id": group_id,
-            "status": "running",
-            "message": "正在采集专栏内容...",
-            "created_at": datetime.now().isoformat(),
-            "updated_at": datetime.now().isoformat(),
-            "result": None
-        }
-        task_logs[task_id] = []
-        task_stop_flags[task_id] = False
+        with task_state_lock:
+            task_counter += 1
+            task_id = f"columns_{group_id}_{task_counter}"
+
+            # 创建任务记录
+            current_tasks[task_id] = {
+                "task_id": task_id,
+                "type": "columns_fetch",
+                "group_id": group_id,
+                "status": "running",
+                "message": "正在采集专栏内容...",
+                "created_at": datetime.now().isoformat(),
+                "updated_at": datetime.now().isoformat(),
+                "result": None
+            }
+            task_logs[task_id] = []
+            task_stop_flags[task_id] = False
         
         # 添加到后台任务
         background_tasks.add_task(
@@ -5818,7 +5903,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 break
             
             try:
-                resp = requests.get(columns_url, headers=headers, timeout=30)
+                resp = await async_requests_get(columns_url, headers=headers, timeout=30)
                 request_count += 1
             except Exception as req_err:
                 log_exception(f"获取专栏目录请求异常: group_id={group_id}, url={columns_url}")
@@ -5920,7 +6005,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                     add_task_log(task_id, f"   🔄 重试获取文章列表 ({retry+1}/{max_topic_list_retries})")
 
                 try:
-                    topics_resp = requests.get(topics_url, headers=headers, timeout=30)
+                    topics_resp = await async_requests_get(topics_url, headers=headers, timeout=30)
                     request_count += 1
                 except Exception as req_err:
                     log_exception(f"获取专栏文章列表请求异常: column_id={column_id}, url={topics_url}")
@@ -6021,7 +6106,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                     # 获取文章详情
                     detail_url = f"https://api.zsxq.com/v2/topics/{topic_id}/info"
                     try:
-                        detail_resp = requests.get(detail_url, headers=headers, timeout=30)
+                        detail_resp = await async_requests_get(detail_url, headers=headers, timeout=30)
                         request_count += 1
                     except Exception as req_err:
                         log_exception(f"获取文章详情请求异常: topic_id={topic_id}, url={detail_url}")
@@ -6249,7 +6334,11 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     path_manager = get_db_path_manager()
     group_dir = path_manager.get_group_dir(group_id)
     downloads_dir = os.path.join(group_dir, "column_downloads")
-    local_path = os.path.join(downloads_dir, file_name)
+    # 远端返回的文件名不可信：统一取 basename，防止 ../ 或绝对路径越界写入
+    safe_file_name = os.path.basename(str(file_name or "").replace("\\", "/"))
+    if safe_file_name in ("", ".", ".."):
+        safe_file_name = f"file_{file_id}"
+    local_path = os.path.join(downloads_dir, safe_file_name)
     
     # 如果文件已存在且大小匹配，跳过下载
     if os.path.exists(local_path):
@@ -6270,7 +6359,7 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     
     for retry in range(max_retries):
         try:
-            resp = requests.get(download_url, headers=mobile_api_headers, timeout=30)
+            resp = await async_requests_get(download_url, headers=mobile_api_headers, timeout=30)
         except Exception as req_err:
             if retry < max_retries - 1:
                 wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
@@ -6324,12 +6413,13 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     last_error = None
     
     for download_attempt in range(download_retries):
+        file_resp = None
         try:
-            file_resp = requests.get(real_url, headers=mobile_stream_headers, stream=True, timeout=300)
+            file_resp = await async_requests_get(real_url, headers=mobile_stream_headers, stream=True, timeout=300)
             if file_resp.status_code in [401, 403] and cookie:
                 file_resp.close()
                 cookie_stream_headers = build_zsxq_file_stream_headers(cookie, group_id, include_cookie=True)
-                file_resp = requests.get(real_url, headers=cookie_stream_headers, stream=True, timeout=300)
+                file_resp = await async_requests_get(real_url, headers=cookie_stream_headers, stream=True, timeout=300)
             if file_resp.status_code == 200:
                 with open(local_path, 'wb') as f:
                     for chunk in file_resp.iter_content(chunk_size=8192):
@@ -6356,6 +6446,9 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
                 log_warning(f"文件下载网络错误 (尝试 {download_attempt + 1}/{download_retries}): file_id={file_id}, error={req_err}")
                 await asyncio.sleep(2 * (download_attempt + 1))
                 continue
+        finally:
+            if file_resp is not None:
+                file_resp.close()
     
     # 所有重试都失败
     db.update_file_download_status(file_id, 'failed')
@@ -6397,7 +6490,7 @@ async def _download_column_video(group_id: str, video_id: int, video_size: int, 
     
     for retry in range(max_retries):
         try:
-            resp = requests.get(video_url_api, headers=mobile_api_headers, timeout=30)
+            resp = await async_requests_get(video_url_api, headers=mobile_api_headers, timeout=30)
         except Exception as req_err:
             if retry < max_retries - 1:
                 wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
@@ -6652,7 +6745,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         # 获取完整评论（参数与官网一致）
         comments_url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments?sort=asc&count=30&with_sticky=true"
         log_info(f"Fetching comments from: {comments_url}")
-        resp = requests.get(comments_url, headers=headers, timeout=30)
+        resp = await async_requests_get(comments_url, headers=headers, timeout=30)
 
         if resp.status_code != 200:
             log_error(f"Failed to fetch comments: HTTP {resp.status_code}, response={resp.text[:500] if resp.text else 'empty'}")

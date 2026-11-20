@@ -11,10 +11,19 @@ import datetime
 import json
 import os
 import random
+import sys
 import time
 from typing import Dict, Optional, Any
 
 import requests
+
+# Windows 控制台默认 GBK，emoji 日志会导致 UnicodeEncodeError（测试/命令行直跑时尤其明显）
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 from .zsxq_file_database import ZSXQFileDatabase
 from .zsxq_request_profiles import (
@@ -659,6 +668,7 @@ class ZSXQFileDownloader:
             self.log(f"   ❌ 无法获取下载链接")
             return False
 
+        response = None
         try:
             # 下载文件
             self.log(f"   🚀 开始下载...")
@@ -737,6 +747,9 @@ class ZSXQFileDownloader:
                 os.remove(file_path)
                 self.log(f"   🗑️ 删除不完整文件")
             return False
+        finally:
+            if response is not None:
+                response.close()
 
     def _apply_download_intervals(self):
         """应用下载间隔控制"""

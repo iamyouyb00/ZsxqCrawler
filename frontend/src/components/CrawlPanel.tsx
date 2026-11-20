@@ -226,6 +226,8 @@ export default function CrawlPanel({ onStatsUpdate, selectedGroup }: CrawlPanelP
       return;
     }
 
+    setGapDialogOpen(false);
+
     try {
       setLoading('gap');
       const response = await apiClient.crawlByTimeRange(selectedGroup.group_id, {
@@ -238,7 +240,6 @@ export default function CrawlPanel({ onStatsUpdate, selectedGroup }: CrawlPanelP
         pagesPerBatch: Math.max(pagesPerBatch, 5),
       });
       toast.success(`补全断层任务已创建: ${response.task_id}`);
-      setGapDialogOpen(false);
       onStatsUpdate();
       setTimeout(() => {
         refreshLocalGroupStats();

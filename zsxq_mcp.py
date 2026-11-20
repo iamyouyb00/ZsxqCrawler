@@ -1549,6 +1549,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--data-dir",
+        default=os.environ.get("ZSXQ_DATA_DIR"),
+        help=(
+            "Application data directory. Databases are discovered under "
+            "<data-dir>/output/databases (also reads ZSXQ_DATA_DIR)."
+        ),
+    )
+    parser.add_argument(
         "--allow-any-db",
         action="store_true",
         help="Allow tools to open any SQLite path passed by the client.",
@@ -1563,7 +1571,12 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def configure_from_args(args: argparse.Namespace) -> None:
-    global CONFIG
+    global CONFIG, OUTPUT_DB_ROOT
+    if args.data_dir:
+        data_root = Path(args.data_dir).expanduser()
+        if not data_root.is_absolute():
+            data_root = PROJECT_ROOT / data_root
+        OUTPUT_DB_ROOT = data_root / "output" / "databases"
     default_db = Path(args.db).expanduser() if args.db else None
     if default_db and not default_db.is_absolute():
         default_db = PROJECT_ROOT / default_db

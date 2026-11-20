@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import React, { Suspense, useState, useEffect, useRef, useCallback } from 'react';
+import { useSearchParams, useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -20,9 +20,17 @@ import TaskLogViewer from '@/components/TaskLogViewer';
 import { createSafeHtml } from '@/lib/zsxq-content-renderer';
 
 export default function ColumnsPage() {
-  const params = useParams();
+  return (
+    <Suspense fallback={<div className="p-6 text-sm text-muted-foreground">加载中...</div>}>
+      <ColumnsPageContent />
+    </Suspense>
+  );
+}
+
+function ColumnsPageContent() {
+  const searchParams = useSearchParams();
   const router = useRouter();
-  const groupId = params.groupId as string;
+  const groupId = searchParams.get('groupId') || '';
 
   // 状态
   const [columns, setColumns] = useState<ColumnInfo[]>([]);
@@ -189,7 +197,7 @@ export default function ColumnsPage() {
   ) => {
     const { silent = false, preserveSelection = false } = options;
 
-    if (silent && columnsRefreshInFlightRef.current) {
+    if (columnsRefreshInFlightRef.current) {
       return;
     }
 
@@ -987,7 +995,7 @@ export default function ColumnsPage() {
           <div className="flex items-center gap-4">
             <Button
               variant="ghost"
-              onClick={() => router.push(`/groups/${groupId}`)}
+              onClick={() => router.push(`/groups/?groupId=${groupId}`)}
               className="flex items-center gap-2"
             >
               <ArrowLeft className="h-4 w-4" />
@@ -1013,6 +1021,7 @@ export default function ColumnsPage() {
               variant="outline"
               size="sm"
               onClick={() => loadColumns()}
+              disabled={fetchingColumns}
               className="flex items-center gap-2"
             >
               <RefreshCw className="h-4 w-4" />

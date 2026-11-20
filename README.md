@@ -87,7 +87,31 @@ uv sync
 
 ### 3. 运行应用
 
-#### 方式一：Web界面（推荐）
+#### 方式一：桌面应用（推荐，无需 Python/Node.js）
+
+下载或打包生成后直接运行：
+
+- **安装版**：`ZsxqCrawler-Setup-x.x.x.exe`，双击安装，桌面快捷方式启动
+- **绿色免安装版**：`ZsxqCrawler-x.x.x-portable.exe`，双击即用，数据保存在 exe 同级目录
+
+详细说明见 [DESKTOP_APP.md](DESKTOP_APP.md)，数据导入/导出包格式见该文档第四节。
+
+自行打包：
+
+```bash
+# Windows：安装版 + 绿色版
+scripts\build.bat
+
+# Windows：仅绿色免安装版
+scripts\build-portable.bat
+
+# macOS/Linux
+bash scripts/build-all.sh
+```
+
+打包产物在 `dist/`，打包代码位于 `electron/`、`scripts/`、`electron-builder.yml`、`backend/zsxq-backend.spec`。
+
+#### 方式二：Web界面（开发调试）
 
 ```bash
 # 1. 启动后端API服务
@@ -108,7 +132,7 @@ NEXT_PUBLIC_API_BASE_URL=http://192.168.x.x:8208
 - **Web 界面**: http://localhost:3060
 - **API 文档**: http://localhost:8208/docs
 
-#### 方式二：命令行工具
+#### 方式三：命令行工具
 
 ```bash
 # 运行交互式命令行工具

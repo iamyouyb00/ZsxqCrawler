@@ -1,0 +1,364 @@
+const { app, BrowserWindow, dialog, ipcMain } = require("electron");
+const { spawn } = require("child_process");
+const path = require("path");
+const fs = require("fs");
+const http = require("http");
+
+let backendProcess = null;
+let mainWindow = null;
+let backendPort = 8208;
+let staticServer = null;
+let staticServerPort = 0;
+
+function isDev() {
+  return !app.isPackaged;
+}
+
+/**
+ * 数据目录：
+ * - 开发环境：仓库根目录
+ * - 绿色便携版：portable exe 同级目录（electron-builder 注入 PORTABLE_EXECUTABLE_DIR）
+ * - 安装版：系统 userData 目录（避免安装目录只读/卸载丢数据）
+ */
+function getDataDir() {
+  if (isDev()) {
+    return path.join(__dirname, "..");
+  }
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    return process.env.PORTABLE_EXECUTABLE_DIR;
+  }
+  return app.getPath("userData");
+}
+
+function getBackendExecutable() {
+  if (isDev()) {
+    return process.env.PYTHON || "python";
+  }
+  const exeName = process.platform === "win32" ? "zsxq-backend.exe" : "zsxq-backend";
+  return path.join(process.resourcesPath, "backend", exeName);
+}
+
+function getBackendCwd() {
+  if (isDev()) {
+    return path.join(__dirname, "..");
+  }
+  return path.join(process.resourcesPath, "backend");
+}
+
+function isPortAvailable(port) {
+  return new Promise((resolve) => {
+    const server = require("net").createServer();
+    server.once("error", () => resolve(false));
+    server.once("listening", () => {
+      server.close();
+      resolve(true);
+    });
+    server.listen(port, "127.0.0.1");
+  });
+}
+
+async function findAvailablePort(startPort) {
+  for (let i = 0; i < 100; i++) {
+    const candidate = startPort + i;
+    if (await isPortAvailable(candidate)) {
+      return candidate;
+    }
+  }
+  return startPort;
+}
+
+function startBackend() {
+  return new Promise(async (resolve, reject) => {
+    const backendPath = getBackendExecutable();
+    const cwd = getBackendCwd();
+
+    if (!isDev() && !fs.existsSync(backendPath)) {
+      reject(new Error(`后端可执行文件不存在: ${backendPath}`));
+      return;
+    }
+
+    backendPort = await findAvailablePort(8208);
+
+    const args = isDev()
+      ? [path.join(__dirname, "..", "main.py"), "--port", String(backendPort), "--host", "127.0.0.1"]
+      : ["--port", String(backendPort), "--host", "127.0.0.1"];
+
+    const dataDir = getDataDir();
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    console.log(`启动后端: ${backendPath} ${args.join(" ")}`);
+    console.log(`数据目录: ${dataDir}`);
+
+    backendProcess = spawn(backendPath, args, {
+      cwd,
+      windowsHide: true,
+      stdio: isDev() ? "inherit" : "pipe",
+      env: {
+        ...process.env,
+        ZSXQ_DATA_DIR: dataDir,
+        ZSXQ_LOG_DIR: path.join(dataDir, "output", "logs"),
+        PYTHONIOENCODING: "utf-8",
+      },
+    });
+
+    if (!isDev()) {
+      backendProcess.stdout.on("data", (data) => {
+        console.log(`[backend] ${data}`);
+      });
+      backendProcess.stderr.on("data", (data) => {
+        console.error(`[backend] ${data}`);
+      });
+    }
+
+    // 等待后端就绪
+    let retries = 0;
+    let settled = false;
+    const maxRetries = 60;
+    const checkInterval = setInterval(async () => {
+      if (settled) return;
+      try {
+        const response = await fetch(`http://127.0.0.1:${backendPort}/api/health`);
+        if (response.ok && !settled) {
+          settled = true;
+          clearInterval(checkInterval);
+          console.log(`后端已就绪，端口: ${backendPort}`);
+          resolve(backendPort);
+        }
+      } catch (e) {
+        // 继续等待
+      }
+      retries++;
+      if (retries >= maxRetries && !settled) {
+        settled = true;
+        clearInterval(checkInterval);
+        reject(new Error("后端启动超时"));
+      }
+    }, 500);
+
+    backendProcess.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(checkInterval);
+      reject(new Error(`后端进程启动失败: ${err.message}`));
+    });
+
+    backendProcess.on("exit", (code) => {
+      if (settled) {
+        if (code !== 0 && code !== null) {
+          console.error(`后端进程异常退出，退出码: ${code}`);
+        }
+        return;
+      }
+      settled = true;
+      clearInterval(checkInterval);
+      reject(new Error(`后端进程提前退出，退出码: ${code}`));
+    });
+  });
+}
+
+const MIME_TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".txt": "text/plain; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+};
+
+/**
+ * 用本地 HTTP 服务托管 Next.js 静态导出产物。
+ * 相比 file://，这样可以正常工作：客户端路由、相对资源路径、CORS。
+ */
+function startStaticServer() {
+  const root = path.resolve(path.join(__dirname, "..", "frontend", "out"));
+
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+        const relPath = urlPath.replace(/^\/+/, "");
+        const rootAbs = root;
+        let fileAbs = path.resolve(rootAbs, relPath || "index.html");
+
+        // 防止目录穿越
+        if (fileAbs !== rootAbs && !fileAbs.startsWith(rootAbs + path.sep)) {
+          res.writeHead(403);
+          res.end("Forbidden");
+          return;
+        }
+
+        // 目录 / 无扩展名路由 → index.html
+        if (!fs.existsSync(fileAbs) || fs.statSync(fileAbs).isDirectory()) {
+          if (fs.existsSync(path.join(fileAbs, "index.html"))) {
+            fileAbs = path.join(fileAbs, "index.html");
+          } else if (fs.existsSync(`${fileAbs}.html`)) {
+            fileAbs = `${fileAbs}.html`;
+          } else {
+            res.writeHead(404);
+            res.end("Not found");
+            return;
+          }
+        }
+
+        const ext = path.extname(fileAbs).toLowerCase();
+        res.writeHead(200, {
+          "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+          "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+        });
+        fs.createReadStream(fileAbs).pipe(res);
+      } catch (err) {
+        console.error("静态服务错误:", err);
+        res.writeHead(500);
+        res.end("Server error");
+      }
+    });
+
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      staticServer = server;
+      staticServerPort = server.address().port;
+      console.log(`前端静态服务已启动: http://127.0.0.1:${staticServerPort}`);
+      resolve(staticServerPort);
+    });
+  });
+}
+
+async function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1400,
+    height: 900,
+    minWidth: 1024,
+    minHeight: 700,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      preload: path.join(__dirname, "preload.js"),
+    },
+    icon: path.join(__dirname, "../assets/icon.png"),
+    title: "知识星球数据采集器",
+  });
+
+  if (isDev()) {
+    // 开发模式：加载 Next.js dev server（前端需先 npm run dev）
+    const devUrl = process.env.ELECTRON_START_URL || "http://localhost:3060";
+    console.log(`加载开发页面: ${devUrl}`);
+    await mainWindow.loadURL(devUrl).catch(async (err) => {
+      console.warn(`无法加载 ${devUrl}: ${err.message}，尝试加载构建产物`);
+      const port = await startStaticServer();
+      await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+    });
+    mainWindow.webContents.openDevTools();
+  } else {
+    const port = await startStaticServer();
+    await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+  }
+
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+  });
+}
+
+function stopAll() {
+  if (backendProcess) {
+    const pid = backendProcess.pid;
+    try {
+      if (process.platform === "win32" && pid) {
+        // PyInstaller onefile 会派生子进程，必须连同进程树一起结束，
+        // 否则关闭应用后后端仍占用端口。
+        spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+      } else {
+        backendProcess.kill();
+      }
+    } catch (e) {
+      // ignore
+    }
+    backendProcess = null;
+  }
+  if (staticServer) {
+    try {
+      staticServer.close();
+    } catch (e) {
+      // ignore
+    }
+    staticServer = null;
+  }
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+
+if (!gotSingleInstanceLock) {
+  // 已经有一个实例在运行：立即退出，避免两个后端同时写数据库。
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.whenReady().then(async () => {
+    try {
+      await startBackend();
+      await createWindow();
+    } catch (err) {
+      console.error("启动失败:", err);
+      dialog.showErrorBox("启动失败", `后端服务启动失败: ${err.message}`);
+      app.quit();
+    }
+  });
+}
+
+app.on("window-all-closed", () => {
+  stopAll();
+  app.quit();
+});
+
+app.on("before-quit", () => {
+  stopAll();
+});
+
+app.on("activate", () => {
+  if (BrowserWindow.getAllWindows().length === 0) {
+    createWindow();
+  }
+});
+
+// 处理 IPC 通信
+// 同步接口：preload 在页面脚本执行前调用，确保首个 API 请求就拿到正确端口。
+ipcMain.on("get-backend-port-sync", (event) => {
+  event.returnValue = backendPort;
+});
+
+ipcMain.handle("get-backend-port", () => {
+  return backendPort;
+});
+
+ipcMain.handle("get-output-dir", () => {
+  return path.join(getDataDir(), "output");
+});
+
+ipcMain.handle("get-data-dir", () => {
+  return getDataDir();
+});
+
+ipcMain.handle("select-directory", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ["openDirectory"],
+  });
+  return result.canceled ? null : result.filePaths[0];
+});

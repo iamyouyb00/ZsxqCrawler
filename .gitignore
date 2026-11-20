@@ -1,46 +1,39 @@
 # ===== 后端 (Python) =====
-# Python-generated files
 __pycache__/
 *.py[oc]
 build/
 dist/
 wheels/
-*.egg-info
+*.egg-info/
 
-# Virtual environments
-.venv
+# 虚拟环境
+.venv/
+.venv-build/
 
-# Database files
+# 数据库文件及 SQLite 辅助文件
 *.db
 *.sqlite
 *.sqlite3
+*.db-wal
+*.db-shm
 
-# ===== IDE & 编辑器 =====
-# JetBrains IDEs
+# ===== IDE 与编辑器 =====
 .idea/
-
-# VSCode
 .vscode/
+.ace-tool/
 
 # ===== 系统文件 =====
-# MacOS
 .DS_Store
 .AppleDouble
 .LSOverride
-
-# Windows
 Thumbs.db
 ehthumbs.db
 Desktop.ini
-
-# Linux
 *~
 
-# ===== 日志文件 =====
+# ===== 日志与临时文件 =====
 *.log
 logs/
-
-# ===== 临时文件 =====
 *.tmp
 *.temp
 cache
@@ -48,6 +41,17 @@ cache
 /downloads/
 /output/
 
-# local config
+# ===== 本地配置与凭据 =====
 config.toml
-.ace-tool/
+accounts.json
+.env.local
+.env.*.local
+
+# ===== 桌面应用打包 =====
+node_modules/
+frontend/out/
+frontend/.next/
+backend/dist/
+backend/build/
+dist/
+release/

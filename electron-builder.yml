@@ -1,0 +1,73 @@
+appId: com.zsxq.crawler
+productName: 知识星球数据采集器
+copyright: Copyright © 2024
+
+directories:
+  output: dist
+  buildResources: assets
+
+files:
+  - electron/**/*
+  - frontend/out/**/*
+  - assets/**/*
+  - package.json
+
+extraResources:
+  - from: backend/dist
+    to: backend
+    filter:
+      - "zsxq-backend*"
+  - from: zsxq_mcp.py
+    to: backend/zsxq_mcp.py
+  - from: mcp.svg
+    to: backend/mcp.svg
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  # 准备好图标后取消注释：
+  # icon: assets/icon.ico
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 知识星球数据采集器
+  artifactName: ZsxqCrawler-Setup-${version}.${ext}
+
+portable:
+  artifactName: ZsxqCrawler-${version}-portable.${ext}
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+  category: public.app-category.productivity
+  # icon: assets/icon.icns
+
+dmg:
+  window:
+    width: 540
+    height: 380
+  contents:
+    - x: 110
+      y: 160
+    - x: 350
+      y: 160
+      type: link
+      path: /Applications
+
+linux:
+  target:
+    - target: AppImage
+  category: Utility
+  # icon: assets/icon.png

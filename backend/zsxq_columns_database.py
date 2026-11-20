@@ -7,9 +7,18 @@
 
 import sqlite3
 import re
+import sys
 from typing import Dict, List, Any, Optional
 from datetime import datetime
 from urllib.parse import unquote
+
+# Windows 控制台默认 GBK，emoji 日志会导致 UnicodeEncodeError（测试/命令行直跑时尤其明显）
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
 
 
 _ZSXQ_TAG_TITLE_RE = re.compile(r'<e\b[^>]*\btitle="([^"]*)"[^>]*\/?>')
@@ -1252,8 +1261,23 @@ class ZSXQColumnsDatabase:
     
     def close(self):
         """关闭数据库连接"""
-        if self.conn:
+        if getattr(self, "conn", None):
             self.conn.close()
+            self.conn = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def __del__(self):
+        """兜底关闭，避免异常路径遗漏 close() 导致连接句柄泄漏"""
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def main():

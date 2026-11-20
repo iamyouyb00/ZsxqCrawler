@@ -2,7 +2,31 @@
  * API客户端 - 与后端FastAPI服务通信
  */
 
-const API_BASE_URL = (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8208').replace(/\/$/, '');
+const DEV_API_URL = (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://localhost:8208').replace(/\/$/, '');
+
+/**
+ * 同步解析 API 地址，确保模块加载后的第一个请求就指向正确端口。
+ * - Electron 环境：优先使用 preload 同步注入的 backendPort
+ * - 浏览器/开发环境：NEXT_PUBLIC_API_BASE_URL 或 http://localhost:8208
+ * - 非 Electron 环境（如直接打开构建产物）：回退 8208
+ */
+function resolveApiBaseUrl(): string {
+  if (typeof window !== "undefined") {
+    const win = window as any;
+    const port = win.electron?.backendPort;
+    if (typeof port === "number" && port > 0) {
+      return `http://127.0.0.1:${port}`;
+    }
+  }
+  return DEV_API_URL;
+}
+
+let API_BASE_URL = resolveApiBaseUrl();
+
+/** 供 SSE、下载链接等非 ApiClient 场景获取当前后端地址 */
+export function getApiBaseUrl(): string {
+  return API_BASE_URL;
+}
 
 // 类型定义
 export interface ApiResponse<T = any> {
@@ -307,8 +331,10 @@ class ApiClient {
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
-    const url = `${this.baseUrl}${endpoint}`;
-    
+    // 以全局 API_BASE_URL 为准，保证打包环境解析到的端口生效
+    const effectiveBaseUrl = API_BASE_URL || this.baseUrl;
+    const url = `${effectiveBaseUrl}${endpoint}`;
+
     const response = await fetch(url, {
       headers: {
         'Content-Type': 'application/json',
@@ -454,7 +480,7 @@ class ApiClient {
       fetch_article: fetchArticle ? 'true' : 'false',
       format,
     });
-    return `${this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
+    return `${API_BASE_URL || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
   }
 
   async deleteSingleTopic(groupId: number | string, topicId: number | string) {
@@ -467,7 +493,8 @@ class ApiClient {
   async fetchSingleTopic(groupId: number | string, topicId: number | string, fetchComments: boolean = false) {
     const id = String(topicId);
     const params = new URLSearchParams();
-    if (fetchComments) params.append('fetch_comments', 'true');
+    // 后端默认 fetch_comments=True，必须显式传值，否则默认不抓评论的语义会被覆盖
+    params.append('fetch_comments', String(fetchComments));
     const url = `/api/topics/fetch-single/${groupId}/${id}${params.toString() ? '?' + params.toString() : ''}`;
     return this.request(url, { method: 'POST' });
   }
@@ -479,19 +506,19 @@ class ApiClient {
     if (groupId) {
       params.append('group_id', groupId);
     }
-    return `${API_BASE_URL}/api/proxy-image?${params.toString()}`;
+    return `${API_BASE_URL || this.baseUrl}/api/proxy-image?${params.toString()}`;
   }
 
   // 获取本地缓存图片URL
   getLocalImageUrl(groupId: string, localPath: string): string {
     if (!localPath) return '';
-    return `${API_BASE_URL}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
+    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
   }
 
   // 获取本地缓存视频URL
   getLocalVideoUrl(groupId: string, videoFilename: string): string {
     if (!videoFilename) return '';
-    return `${API_BASE_URL}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`;
+    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`;
   }
 
   // 图片缓存管理
@@ -698,11 +725,11 @@ class ApiClient {
   }
 
   getGroupExportUrl(groupId: number | string): string {
-    return `${this.baseUrl}/api/groups/${groupId}/export`;
+    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/export`;
   }
 
   getAllExportUrl(): string {
-    return `${this.baseUrl}/api/export/all`;
+    return `${API_BASE_URL || this.baseUrl}/api/export/all`;
   }
 
   async previewImportArchive(file: File): Promise<ImportPreview> {
@@ -714,7 +741,7 @@ class ApiClient {
   }
 
   private async uploadZip<T>(endpoint: string, file: File): Promise<T> {
-    const response = await fetch(`${this.baseUrl}${endpoint}`, {
+    const response = await fetch(`${API_BASE_URL || this.baseUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',
@@ -949,7 +976,7 @@ class ApiClient {
   ): string {
     const id = String(topicId);
     const params = new URLSearchParams({ format });
-    return `${this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`;
+    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`;
   }
 
   async getColumnTopicFullComments(groupId: number | string, topicId: number | string): Promise<{

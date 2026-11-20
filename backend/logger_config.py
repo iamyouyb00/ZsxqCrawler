@@ -24,7 +24,18 @@ from loguru import logger
 logger.remove()
 
 
-LOG_ROOT = Path(os.getenv("ZSXQ_LOG_DIR", "output/logs"))
+# 导入打包路径适配器
+try:
+    from .packaged_path import get_log_dir, is_packaged
+except ImportError:
+    from packaged_path import get_log_dir, is_packaged
+
+
+# 打包环境中日志目录基于可执行文件所在目录
+if is_packaged():
+    LOG_ROOT = Path(get_log_dir())
+else:
+    LOG_ROOT = Path(os.getenv("ZSXQ_LOG_DIR", "output/logs"))
 LOG_LEVEL = os.getenv("ZSXQ_LOG_LEVEL", "DEBUG").upper()
 CONSOLE_LOG_LEVEL = os.getenv("ZSXQ_CONSOLE_LOG_LEVEL", "INFO").upper()
 LOG_ROTATION = os.getenv("ZSXQ_LOG_ROTATION", "00:00")
@@ -133,6 +144,40 @@ class InterceptHandler(logging.Handler):
         logger.opt(depth=depth, exception=record.exc_info).log(level, record.getMessage())
 
 
+class _SafeStream:
+    """包装控制台输出流，吞掉编码/管道异常。
+
+    Windows 隐藏控制台、Electron 管道被关闭等场景下，直接写 sys.stdout 可能
+    抛出 UnicodeEncodeError 或 OSError(22)，而 Loguru 的控制台 sink 不会捕获
+    这些异常，会在 error.log 中产生噪声。日志文件 sink 不受影响。
+    """
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, message: str) -> int:
+        try:
+            self._stream.write(message)
+            return len(message)
+        except (OSError, ValueError, UnicodeEncodeError):
+            return len(message)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def isatty(self) -> bool:
+        try:
+            return bool(self._stream.isatty())
+        except Exception:
+            return False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
 class StreamToLogger:
     """把 print/stdout/stderr 输出拆行写入 Loguru。"""
 
@@ -214,16 +259,18 @@ def setup_logger():
     logger.configure(patcher=_patch_record)
 
     # 控制台 sink 使用原始 stdout，避免 print 捕获后递归。
+    # PyInstaller --windowed 打包时 stdout 可能为 None，此时跳过控制台输出。
     console_sink = sys.__stdout__ or _original_stdout
-    logger.add(
-        console_sink,
-        format=CONSOLE_FORMAT,
-        level=console_level,
-        colorize=True,
-        enqueue=True,
-        backtrace=True,
-        diagnose=DIAGNOSE_TRACEBACK,
-    )
+    if console_sink is not None:
+        logger.add(
+            _SafeStream(console_sink),
+            format=CONSOLE_FORMAT,
+            level=console_level,
+            colorize=True,
+            enqueue=True,
+            backtrace=True,
+            diagnose=DIAGNOSE_TRACEBACK,
+        )
 
     logger.add(
         _dated_log_path("debug.log"),

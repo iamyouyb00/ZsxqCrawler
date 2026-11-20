@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { X, Minimize2, Maximize2, Terminal, MessageSquare, Square, AlertTriangle } from 'lucide-react';
+import { getApiBaseUrl } from '@/lib/api';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -51,8 +52,8 @@ export default function TaskLogViewer({
   useEffect(() => {
     if (!taskId) return;
 
-    // 建立SSE连接
-    const API_BASE_URL = 'http://localhost:8208';
+    // 建立SSE连接（打包环境端口由 Electron 动态分配）
+    const API_BASE_URL = getApiBaseUrl();
     const eventSource = new EventSource(`${API_BASE_URL}/api/tasks/${taskId}/stream`);
     eventSourceRef.current = eventSource;
 

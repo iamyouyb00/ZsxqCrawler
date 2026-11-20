@@ -1,0 +1,338 @@
+# ZsxqCrawler 桌面应用版
+
+## 概述
+
+ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无需单独安装 Python、Node.js，双击即可运行。
+
+提供两种 Windows 分发形式：
+
+| 形式 | 产物 | 特点 |
+|------|------|------|
+| 安装版 | `ZsxqCrawler-Setup-*.exe` | 有安装向导、桌面/开始菜单快捷方式、可卸载 |
+| 绿色免安装版 | `ZsxqCrawler-*-portable.exe` | 单个 exe，双击即用，不写注册表，数据保存在 exe 同级目录 |
+
+---
+
+## 一、如何使用
+
+### 1. 安装版（Windows）
+
+1. 双击 `ZsxqCrawler-Setup-x.x.x.exe`
+2. 选择安装目录，完成安装
+3. 从桌面快捷方式或开始菜单启动
+4. 首次启动会自动启动内置后端服务，并打开主窗口
+
+数据默认保存在系统的用户数据目录：
+
+```
+%APPDATA%\zsxq-crawler-desktop\
+├── config.toml          # 配置文件（自动生成）
+└── output\
+    ├── databases\       # SQLite 数据库
+    ├── logs\            # 日志
+    ├── downloads\       # 下载的文件
+    └── images\          # 图片缓存
+```
+
+> 不放在安装目录，是为了避免 Program Files 写权限问题，并保证升级/卸载时不误删数据。
+
+### 2. 绿色免安装版（Windows）
+
+1. 将 `ZsxqCrawler-x.x.x-portable.exe` 放到任意可写目录（如 `D:\Tools\ZsxqCrawler\`）
+2. 双击运行，无需安装
+3. 数据保存在 exe 同级目录：
+
+```
+D:\Tools\ZsxqCrawler\
+├── ZsxqCrawler-1.0.0-portable.exe
+├── config.toml          # 首次启动自动生成
+└── output\
+    ├── databases\
+    ├── logs\
+    ├── downloads\
+    └── images\
+```
+
+> 移动软件时，连同 `config.toml` 和 `output` 一起复制即可完成迁移。
+> 不要放在 Program Files、系统盘根目录等需要管理员权限的位置。
+
+### 3. 首次配置
+
+1. 浏览器登录知识星球，按 F12 → Network，复制任意请求头里的 `Cookie`
+2. 在应用内打开「账号管理」，粘贴 Cookie 并保存
+3. 回到首页，选择要采集的星球
+4. 选择采集模式（历史 / 增量 / 全量 / 时间范围）开始任务
+
+### 4. macOS / Linux
+
+- macOS：打开 `ZsxqCrawler-x.x.x.dmg`，拖入 Applications
+- Linux：`chmod +x ZsxqCrawler-x.x.x.AppImage` 后双击运行
+
+macOS/Linux 的数据目录同样由 Electron 的 `userData` 目录管理（macOS 为 `~/Library/Application Support/zsxq-crawler-desktop`）。
+
+---
+
+## 二、打包代码在哪
+
+所有打包相关代码都在仓库中，位置如下：
+
+| 路径 | 作用 |
+|------|------|
+| `electron/main.js` | Electron 主进程：启动后端、端口检测、静态文件服务、窗口管理、数据目录注入 |
+| `electron/preload.js` | 预加载脚本：向页面暴露后端端口、数据目录等 IPC 接口 |
+| `electron-builder.yml` | electron-builder 打包配置（NSIS 安装版 + portable 绿色版 + macOS/Linux，唯一配置来源） |
+| `package.json` | 依赖与 npm 打包命令（`dev` / `dist:win` / `dist:win:portable`） |
+| `backend/zsxq-backend.spec` | PyInstaller 打包配置（后端 exe） |
+| `backend/packaged_path.py` | 打包路径适配：程序目录与数据目录分离 |
+| `scripts/build.bat` | Windows 一键打包（安装版 + 绿色版） |
+| `scripts/build-portable.bat` | 只打 Windows 绿色免安装版 |
+| `scripts/build-backend.bat` / `.sh` | 后端 PyInstaller 打包 |
+| `scripts/build-frontend.sh` | 前端 Next.js 静态导出 |
+| `scripts/build-all.sh` | macOS/Linux 一键打包 |
+| `scripts/export_output_package.py` | 将现有 `output/` 打包为可导入 ZIP（复用后端导出逻辑） |
+| `main.py` | 后端启动入口（支持 `--port` / `--host`） |
+| `frontend/next.config.ts` | Next.js 静态导出配置（`output: "export"`） |
+
+### 打包产物
+
+执行打包后生成在 `dist/`：
+
+```
+dist/
+├── ZsxqCrawler-Setup-1.0.0.exe        # 安装版
+├── ZsxqCrawler-1.0.0-portable.exe     # 绿色免安装版
+└── win-unpacked/                      # 未压缩目录（调试用）
+```
+
+后端中间产物：`backend/dist/zsxq-backend.exe`
+前端中间产物：`frontend/out/`
+
+### 打包命令
+
+```bash
+# 一次性安装依赖
+npm install
+cd frontend && npm install && cd ..
+
+# Windows：安装版 + 绿色版
+scripts\build.bat
+
+# Windows：仅绿色免安装版
+scripts\build-portable.bat
+
+# macOS / Linux（当前平台）
+bash scripts/build-all.sh
+
+# 已经构建好后端和前端时，可只执行 Electron 打包
+npx electron-builder --win --x64
+npx electron-builder --win portable --x64
+```
+
+**打包前注意：**
+
+- `backend/dist/zsxq-backend.exe` 与 `frontend/out/` 必须先生成
+- 后端打包脚本使用 `.venv-build` 虚拟环境
+- 图标可选：准备 `assets/icon.ico` 后，在 `electron-builder.yml` 中取消 `icon` 注释
+- 未代码签名时，Windows SmartScreen 可能提示“未知发布者”，选择“仍要运行”
+
+> 当前 `dist/ZsxqCrawler-1.0.0-portable.exe` 与 `dist/ZsxqCrawler-Setup-1.0.0.exe` 已在 Windows 11 上实际构建，并验证绿色版可启动、后端健康检查通过、前端可正常请求接口。
+
+---
+
+## 三、开发模式运行
+
+```bash
+# 终端 1：后端
+uv run main.py
+
+# 终端 2：前端
+cd frontend
+npm run dev
+
+# 终端 3：Electron（加载 http://localhost:3060）
+npm run dev
+```
+
+Electron 开发模式默认加载 `http://localhost:3060`；如果 Next dev server 未启动，会回退到 `frontend/out/` 的构建产物。
+
+---
+
+## 四、数据导入与导出
+
+### 1. 应用内操作
+
+- **导出全部数据**：在社群选择页点击「全部导出」，下载 `zsxq_output_<时间戳>.zip`
+- **导出单个社群**：在社群卡片上点击导出按钮，下载 `zsxq_group_<groupId>_<时间戳>.zip`
+- **导入数据**：在首次配置页或社群选择页点击「导入」，选择 ZIP 文件；应用会先显示社群列表、数据大小和冲突检查结果，确认后才会写入
+
+导入前应停止正在运行的采集/下载任务。只要 ZIP 中有一个社群在本地已存在，整包都会被拒绝导入（HTTP 409），不会做部分覆盖。
+
+### 2. 导入包格式
+
+导入包必须是标准 ZIP（不能是 7z、RAR、分卷或加密 ZIP），且 `manifest.json` 必须位于压缩包**根目录**，不能多套一层文件夹。
+
+全部数据包结构：
+
+```text
+zsxq_output_20261120_091500.zip
+├── manifest.json                         # 必需，位于 ZIP 根目录
+└── output/                               # 必须存在
+    ├── databases/
+    │   ├── 123456789/
+    │   │   ├── group_meta.json
+    │   │   ├── zsxq_topics_123456789.db
+    │   │   ├── zsxq_files_123456789.db
+    │   │   ├── zsxq_columns_123456789.db
+    │   │   ├── downloads/
+    │   │   ├── column_downloads/
+    │   │   └── images/
+    │   └── 987654321/
+    │       └── ...
+    └── logs/                             # 全部导出时存在的日志目录
+```
+
+单社群包结构：
+
+```text
+zsxq_group_123456789_20261120_091500.zip
+├── manifest.json
+└── output/
+    └── databases/
+        └── 123456789/
+            ├── group_meta.json
+            ├── zsxq_topics_123456789.db
+            ├── downloads/
+            └── ...
+```
+
+关键规则：
+
+| 路径 | 要求 |
+|------|------|
+| `manifest.json` | 必需，必须在 ZIP 根目录 |
+| `output/` | `all_output` 包必须存在 |
+| `output/databases/<groupId>/` | 社群数据实际位置；`<groupId>` 必须为纯数字 |
+| `output/logs/` | 全部导出会包含，属于可选内容 |
+| `zsxq_config.db` | 不允许打包，包含账号/配置数据库 |
+| `*-wal`、`*-shm` | 不允许打包，属于 SQLite 临时文件 |
+
+导入时应用会将 ZIP 中的相对路径原样写入当前数据目录。例如 `output/databases/123456789/...` 会写入 `<数据目录>/output/databases/123456789/...`。ZIP 内不能包含绝对路径、盘符或 `..` 路径。
+
+### 3. manifest.json 格式
+
+全部数据包示例（省略了可选的封面 Base64 字段）：
+
+```json
+{
+  "manifest_version": 1,
+  "app": "ZsxqCrawler",
+  "export_type": "all_output",
+  "exported_at": "2026-11-20T09:15:00+08:00",
+  "source_root": "output",
+  "data_size_bytes": 1577484391,
+  "groups_count": 1,
+  "groups": [
+    {
+      "group_id": "123456789",
+      "name": "示例星球",
+      "type": "pay",
+      "background_url": "https://images.zsxq.com/...",
+      "owner": {
+        "user_id": 10001,
+        "name": "星主"
+      },
+      "statistics": {
+        "members": { "count": 4590 },
+        "topics": { "topics_count": 7567 },
+        "files": { "count": 831 }
+      },
+      "members_count": 4590,
+      "topics_count": 7567,
+      "files_count": 831,
+      "description": "",
+      "join_time": "2025-10-10T22:36:16+08:00",
+      "expiry_time": "2027-10-10T22:36:16+08:00",
+      "last_active_time": "2026-08-01T08:38:51+08:00",
+      "is_trial": false,
+      "directory": "123456789",
+      "size_bytes": 1561643172
+    }
+  ]
+}
+```
+
+字段说明：
+
+| 字段 | 必需 | 说明 |
+|------|------|------|
+| `manifest_version` | 否 | 当前为 `1` |
+| `app` | 是 | 必须等于 `ZsxqCrawler` |
+| `export_type` | 是 | `all_output` 或 `single_group` |
+| `exported_at` | 否 | 导出时间，ISO 8601 格式 |
+| `source_root` | 是 | 数据根目录；全部导出为 `output`，单社群为 `output/databases/<groupId>` |
+| `data_size_bytes` | 否 | 打包前数据总字节数 |
+| `groups_count` | 否 | 社群数量 |
+| `groups` | 是 | 社群数组；每项的 `group_id` 必须为纯数字 |
+| `groups[].name` | 否 | 社群名称，缺少时显示为“本地群（ID）” |
+| `groups[].statistics` | 否 | 成员、话题、文件统计，用于导入预览 |
+| `groups[].size_bytes` | 否 | 单个社群占用空间 |
+| `groups[].cover_image_data_url` | 否 | 封面 Base64，仅用于预览；实际导出可能包含 |
+
+单社群包的 `export_type` 为 `single_group`，`source_root` 必须和 ZIP 中的实际目录一致，例如 `output/databases/123456789`。导入校验只要求 `manifest.json` 中的应用标识、导出类型、社群 ID 和目录结构有效；预览中的成员数、话题数、文件数会优先从包内的 SQLite 数据库重新统计。
+
+### 4. 手工打包（开发/迁移用）
+
+推荐使用仓库内脚本。它直接复用后端的导出函数，生成的包与应用内「全部导出」一致：
+
+```powershell
+.venv\Scripts\python.exe scripts\export_output_package.py
+
+# 指定输出文件（已存在时需加 --force）
+.venv\Scripts\python.exe scripts\export_output_package.py `
+  --source output `
+  --output dist\my_output_backup.zip `
+  --force
+```
+
+脚本会：
+
+1. 扫描 `output/databases/` 下的数字社群目录
+2. 生成包含统计信息和封面预览的 `manifest.json`
+3. 把数据写入 `output/`，自动排除 `zsxq_config.db`、`*-wal`、`*-shm`
+4. 校验 ZIP 根目录、社群目录和排除项后输出到 `dist/zsxq_output_<时间戳>.zip`
+
+输出文件不要放在待打包的 `output/` 目录内，脚本会拒绝这种递归打包。建议统一放在 `dist/`。
+
+> 不建议用“右键 → 压缩”手工打包。这样很容易把 `output/` 多套一层目录，或漏掉根目录 `manifest.json`，导入时会被拒绝。
+
+### 5. 导入后的账号与冲突处理
+
+- 导入包不包含 Cookie、账号表或 `config.toml`；新环境导入后仍需在「账号管理」中配置 Cookie
+- 全部导出包也会包含 `output/logs/`，导入时会一并写入
+- 若提示社群已存在：先关闭导入，删除本地对应社群目录后再试。删除前请先备份
+- 不要直接修改 ZIP 内的 SQLite 文件；导入前请确保应用已停止任务，避免数据库被占用或写入不完整
+
+---
+
+## 五、常见问题
+
+**Q: 应用启动后白屏？**
+A: 确认 `frontend/out/index.html` 存在；开发模式确认 `localhost:3060` 已启动。查看终端中 Electron 与后端日志。
+
+**Q: 启动提示“后端服务启动超时”？**
+A: 可能被杀毒软件拦截，或将 `zsxq-backend.exe` 隔离。添加信任后重试。日志位于数据目录的 `output/logs`。
+
+**Q: 绿色版换电脑后数据没了？**
+A: 绿色版数据在 exe 同级目录。迁移时需同时复制 `config.toml` 和 `output` 文件夹。
+
+**Q: 之前用源码版采集的数据如何迁移到桌面版？**
+A: 关闭应用后，把源码仓库根目录的 `config.toml` 和 `output/` 复制到桌面版数据目录（安装版：`%APPDATA%\zsxq-crawler-desktop\`；绿色版：portable exe 同级目录），再重新启动。账号信息和数据库都在 `output/databases/` 中，随 `output/` 一起复制即可。
+
+**Q: 端口 8208 被占用？**
+A: Electron 会自动从 8208 向后查找可用端口，无需手动处理。
+
+**Q: 如何查看日志？**
+A: 安装版：`%APPDATA%\zsxq-crawler-desktop\output\logs`；绿色版：exe 同级 `output\logs`。
+
+**Q: 卸载会删除数据吗？**
+A: 安装版卸载不会删除 `%APPDATA%` 下的数据；绿色版直接删除整个目录即可（含数据）。

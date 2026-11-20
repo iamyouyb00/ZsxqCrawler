@@ -1649,11 +1649,24 @@ def load_config():
         return None
 
     # 尝试多个可能的配置文件路径
-    config_paths = [
+    config_paths = []
+
+    # 打包/绿色版：优先从数据目录读取（由 ZSXQ_DATA_DIR 指定）
+    try:
+        try:
+            from .packaged_path import get_config_path, is_packaged
+        except ImportError:
+            from packaged_path import get_config_path, is_packaged
+        if is_packaged() or os.getenv("ZSXQ_DATA_DIR"):
+            config_paths.append(get_config_path())
+    except Exception:
+        pass
+
+    config_paths.extend([
         "config.toml",           # 当前目录
         "../config.toml",        # 上级目录（从backend目录运行时）
         "../../config.toml"      # 上上级目录
-    ]
+    ])
 
     config_file = None
     for path in config_paths:
@@ -1662,8 +1675,8 @@ def load_config():
             break
 
     if config_file is None:
-        log_warning("⚠️ 未找到config.toml配置文件，请先创建并配置")
-        log_warning("💡 可以复制config.toml.example为config.toml并修改")
+        log_warning("⚠️ 未找到config.toml配置文件，请先在应用配置界面填写 Cookie")
+        log_warning("💡 首次运行会在数据目录自动生成配置模板，无需手动复制 config.toml.example")
         return None
     
     try:

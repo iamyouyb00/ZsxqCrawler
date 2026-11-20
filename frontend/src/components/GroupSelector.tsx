@@ -210,7 +210,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     // 仅预取前 24 个，避免极端情况下一次性发太多请求
     filteredGroups.slice(0, 24).forEach((g) => {
       try {
-        router.prefetch(`/groups/${g.group_id}`);
+        router.prefetch(`/groups/?groupId=${g.group_id}`);
       } catch {
         // prefetch 失败不影响功能
       }
@@ -223,7 +223,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     if (navigatingTo) return; // 防止重复点击
     onGroupSelected?.(group);
     setNavigatingTo({ id: group.group_id, name: group.name });
-    router.push(`/groups/${group.group_id}`);
+    router.push(`/groups/?groupId=${group.group_id}`);
   };
 
   const handleRefresh = async () => {

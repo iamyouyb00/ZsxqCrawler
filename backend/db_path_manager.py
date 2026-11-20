@@ -2,7 +2,15 @@
 # -*- coding: utf-8 -*-
 
 import os
+import sys
 from typing import Dict, Any
+
+# 导入打包路径适配器
+try:
+    from .packaged_path import get_data_dir, get_project_root, is_packaged
+except ImportError:
+    # 直接运行时的回退
+    from packaged_path import get_data_dir, get_project_root, is_packaged
 
 _DEFAULT_CONFIG_TOML = """# 知识星球数据采集器配置文件
 # 首次启动自动生成；请按需修改
@@ -27,18 +35,20 @@ class DatabasePathManager:
     """数据库路径管理器 - 统一管理所有数据库文件的存储位置"""
     
     def __init__(self, base_dir: str = "output/databases"):
-        # backend 包位于项目根目录下，统一把上一级目录作为项目根目录。
-        self.project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
+        # 使用打包路径适配器获取项目根目录与数据目录
+        self.project_root = get_project_root()
+        # 打包/绿色版下数据目录可能不同于程序目录（由 ZSXQ_DATA_DIR 指定）
+        self.data_dir = get_data_dir()
         self._ensure_config_toml()
 
-        # 确保使用项目根目录的绝对路径
-        self.base_dir = base_dir if os.path.isabs(base_dir) else os.path.join(self.project_root, base_dir)
+        # 确保使用数据目录的绝对路径
+        self.base_dir = base_dir if os.path.isabs(base_dir) else os.path.join(self.data_dir, base_dir)
 
         self._ensure_base_dir()
 
     def _ensure_config_toml(self) -> None:
         """确保 config.toml 存在（不存在则创建默认模板）。"""
-        config_path = os.path.join(self.project_root, "config.toml")
+        config_path = os.path.join(self.data_dir, "config.toml")
         if os.path.exists(config_path):
             return
 
