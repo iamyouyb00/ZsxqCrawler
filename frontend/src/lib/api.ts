@@ -319,6 +319,7 @@ export interface ExportProgress {
   current: number;
   total: number;
   filename?: string;
+  mode?: string;
   error?: string | null;
 }
 
@@ -795,12 +796,27 @@ class ApiClient {
     return this.request('/api/export/all/start', { method: 'POST' });
   }
 
+  async startGroupsExport(groupIds: Array<number | string>): Promise<{ started: boolean; status: string; groups_count?: number }> {
+    return this.request('/api/export/groups/start', {
+      method: 'POST',
+      body: JSON.stringify({ group_ids: groupIds.map(String) }),
+    });
+  }
+
+  async getExportProgress(): Promise<ExportProgress> {
+    return this.request('/api/export/progress');
+  }
+
   async getAllExportProgress(): Promise<ExportProgress> {
-    return this.request('/api/export/all/progress');
+    return this.getExportProgress();
+  }
+
+  getExportDownloadUrl(): string {
+    return `${API_BASE_URL || this.baseUrl}/api/export/download`;
   }
 
   getAllExportDownloadUrl(): string {
-    return `${API_BASE_URL || this.baseUrl}/api/export/all/download`;
+    return this.getExportDownloadUrl();
   }
 
   async previewImportArchive(file: File): Promise<ImportPreview> {

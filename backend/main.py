@@ -195,6 +195,7 @@ import_progress_lock = threading.Lock()
 
 export_state: Dict[str, Any] = {
     "status": "idle",
+    "mode": "",
     "percent": 0,
     "phase": "",
     "message": "",
@@ -1193,7 +1194,8 @@ def _find_group_dirs_under_output(output_dir: str) -> List[Dict[str, str]]:
 
 
 def _build_export_manifest(export_type: str, source_path: str, archive_root: str,
-                           groups: List[Dict[str, str]]) -> Dict[str, Any]:
+                           groups: List[Dict[str, str]],
+                           data_size_bytes: Optional[int] = None) -> Dict[str, Any]:
     exported_at = datetime.now().astimezone().isoformat(timespec="seconds")
     account_meta_map = _load_account_groups_meta_map()
     group_entries = [
@@ -1207,7 +1209,10 @@ def _build_export_manifest(export_type: str, source_path: str, archive_root: str
         "export_type": export_type,
         "exported_at": exported_at,
         "source_root": archive_root,
-        "data_size_bytes": _get_directory_size(source_path),
+        "compression": "internal:zipfile:ZIP_DEFLATED",
+        "data_size_bytes": (
+            int(data_size_bytes) if data_size_bytes is not None else _get_directory_size(source_path)
+        ),
         "groups_count": len(group_entries),
         "groups": group_entries,
     }
@@ -1218,16 +1223,30 @@ def _zip_directory_with_manifest(
     archive_root: str,
     manifest: Dict[str, Any],
     progress_callback=None,
+    allowed_dirs: Optional[List[str]] = None,
 ) -> str:
     temp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
     temp_path = temp.name
     temp.close()
     source_abs = os.path.abspath(source_path)
+    allowed_abs = [os.path.abspath(item) for item in (allowed_dirs or [])]
+
+    def is_allowed(path: str) -> bool:
+        if not allowed_abs:
+            return True
+        candidate = os.path.abspath(path)
+        return any(
+            candidate == item or candidate.startswith(item + os.path.sep)
+            for item in allowed_abs
+        )
 
     total_files = 0
     for root, _dirs, files in os.walk(source_abs):
         for filename in files:
-            rel_file = os.path.relpath(os.path.join(root, filename), source_abs).replace("\\", "/")
+            file_path = os.path.join(root, filename)
+            if not is_allowed(file_path):
+                continue
+            rel_file = os.path.relpath(file_path, source_abs).replace("\\", "/")
             if not _is_ignored_export_import_path(posixpath.join(archive_root, rel_file)):
                 total_files += 1
 
@@ -1235,13 +1254,16 @@ def _zip_directory_with_manifest(
     with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for root, dirs, files in os.walk(source_abs):
+            if allowed_abs:
+                dirs[:] = [item for item in dirs if is_allowed(os.path.join(root, item))]
             dirs.sort()
             files.sort()
             rel_dir = os.path.relpath(root, source_abs)
             zip_dir = archive_root if rel_dir == "." else posixpath.join(archive_root, rel_dir.replace("\\", "/"))
-            if not files and not dirs:
+            visible_files = [item for item in files if is_allowed(os.path.join(root, item))]
+            if not visible_files and not dirs and (not allowed_abs or is_allowed(root)):
                 zf.writestr(zip_dir.rstrip("/") + "/", "")
-            for filename in files:
+            for filename in visible_files:
                 file_path = os.path.join(root, filename)
                 rel_file = os.path.relpath(file_path, source_abs).replace("\\", "/")
                 zip_name = posixpath.join(archive_root, rel_file)
@@ -1932,7 +1954,7 @@ async def export_all_output_folder():
         raise HTTPException(status_code=500, detail=f"导出全部 output 失败: {str(e)}")
 
 
-async def _run_all_export_task() -> None:
+async def _run_export_task(group_ids: Optional[List[str]] = None, mode: str = "all_output") -> None:
     def report(processed: int, total: int) -> None:
         percent = 5 + int(90 * processed / max(total, 1))
         _set_export_state(
@@ -1945,21 +1967,42 @@ async def _run_all_export_task() -> None:
         )
 
     try:
-        _set_export_state(status="running", percent=2, phase="准备导出", current=0, total=0,
-                          message="正在生成导出清单", error=None, zip_path=None)
+        _set_export_state(
+            status="running", percent=2, phase="准备导出", current=0, total=0,
+            message="正在生成导出清单", error=None, zip_path=None, mode=mode,
+        )
         output_dir = _get_output_dir()
         if not os.path.isdir(output_dir):
             raise RuntimeError("output 文件夹不存在")
         archive_root = os.path.relpath(output_dir, data_dir).replace("\\", "/")
         if not _is_safe_zip_path(archive_root) or archive_root.startswith(".."):
             archive_root = "output"
-        groups = _find_group_dirs_under_output(output_dir)
-        manifest = _build_export_manifest("all_output", output_dir, archive_root, groups)
+
+        all_groups = _find_group_dirs_under_output(output_dir)
+        if group_ids is None:
+            groups = all_groups
+            allowed_dirs = None
+        else:
+            requested = {str(item) for item in group_ids}
+            groups = [item for item in all_groups if str(item["group_id"]) in requested]
+            allowed_dirs = [item["path"] for item in groups]
+            selected_size = sum(_get_directory_size(item["path"]) for item in groups)
+        if not groups:
+            raise RuntimeError("所选社群没有可导出的本地数据")
+
+        data_size = None if group_ids is None else selected_size
+        manifest = _build_export_manifest(mode, output_dir, archive_root, groups, data_size)
         _set_export_state(percent=5, phase="生成清单", message=f"共 {len(groups)} 个社群")
         zip_path = await asyncio.to_thread(
-            _zip_directory_with_manifest, output_dir, archive_root, manifest, report
+            _zip_directory_with_manifest,
+            output_dir,
+            archive_root,
+            manifest,
+            report,
+            allowed_dirs,
         )
-        filename = f"zsxq_output_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        prefix = "zsxq_groups" if group_ids is not None else "zsxq_output"
+        filename = f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
         _set_export_state(
             status="ready",
             percent=100,
@@ -1993,10 +2036,42 @@ async def start_all_export():
                 "status": "ready",
                 "filename": export_state.get("filename"),
             }
-    _set_export_state(status="running", percent=0, phase="准备导出", current=0, total=0,
-                      message="任务已启动", error=None, zip_path=None)
-    asyncio.create_task(_run_all_export_task())
+    _set_export_state(status="running", mode="all_output", percent=0, phase="准备导出",
+                      current=0, total=0, message="任务已启动", error=None, zip_path=None)
+    asyncio.create_task(_run_export_task(None, "all_output"))
     return {"started": True, "status": "running"}
+
+
+@app.post("/api/export/groups/start")
+async def start_groups_export(request: Request):
+    """启动所选社群导出任务，立即返回。"""
+    with export_state_lock:
+        if export_state["status"] == "running":
+            return {"started": False, "status": "running"}
+        if export_state["status"] == "ready" and export_state.get("zip_path"):
+            return {"started": False, "status": "ready", "filename": export_state.get("filename")}
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    group_ids = body.get("group_ids")
+    if not isinstance(group_ids, list) or not group_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一个社群")
+    normalized = [str(item) for item in group_ids]
+    if any(not item.isdigit() for item in normalized):
+        raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
+    _set_export_state(status="running", mode="selected_groups", percent=0, phase="准备导出",
+                      current=0, total=len(normalized), message="任务已启动", error=None, zip_path=None)
+    asyncio.create_task(_run_export_task(normalized, "selected_groups"))
+    return {"started": True, "status": "running", "groups_count": len(normalized)}
+
+
+@app.get("/api/export/progress")
+async def get_export_progress():
+    with export_state_lock:
+        data = dict(export_state)
+    data.pop("zip_path", None)
+    return data
 
 
 @app.get("/api/export/all/progress")
@@ -2007,6 +2082,7 @@ async def get_all_export_progress():
     return data
 
 
+@app.get("/api/export/download")
 @app.get("/api/export/all/download")
 async def download_all_export():
     with export_state_lock:
@@ -2019,6 +2095,7 @@ async def download_all_export():
         with export_state_lock:
             export_state.update({
                 "status": "idle",
+                "mode": "",
                 "percent": 0,
                 "phase": "",
                 "message": "",

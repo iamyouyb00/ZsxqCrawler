@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { cn } from '@/lib/utils';
 import SafeImage from './SafeImage';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
+import ExportDialog from './ExportDialog';
 import ImportProgressBar from './ImportProgressBar';
 import ImportStrategyPicker from './ImportStrategyPicker';
 import ImportReportDialog from './ImportReportDialog';
@@ -47,6 +48,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [exportingGroups, setExportingGroups] = useState<Set<number>>(new Set());
   const [exportingAll, setExportingAll] = useState(false);
   const [exportAllProgress, setExportAllProgress] = useState<ExportProgress | null>(null);
+  const [exportDialogOpen, setExportDialogOpen] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
@@ -316,19 +318,22 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     }, 1200);
   };
 
-  const handleExportAll = async () => {
+  const handleStartExport = async (mode: 'groups' | 'all', groupIds: number[]) => {
     if (exportingAll) return;
     setExportingAll(true);
     setExportAllProgress(null);
     try {
-      const started = await apiClient.startAllExport();
+      const started = mode === 'all'
+        ? await apiClient.startAllExport()
+        : await apiClient.startGroupsExport(groupIds);
       toast.info(started.started ? '已开始生成导出包，请稍候' : '导出包已准备好');
       while (true) {
-        const progress = await apiClient.getAllExportProgress();
+        const progress = await apiClient.getExportProgress();
         setExportAllProgress(progress);
         if (progress.status === 'ready') {
-          triggerDownload(apiClient.getAllExportDownloadUrl());
+          triggerDownload(apiClient.getExportDownloadUrl());
           toast.success(`导出完成：${progress.filename || '数据包'}`);
+          setExportDialogOpen(false);
           break;
         }
         if (progress.status === 'error') {
@@ -708,7 +713,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </Button>
               <Button
                 variant="outline"
-                onClick={() => void handleExportAll()}
+                onClick={() => setExportDialogOpen(true)}
                 disabled={exportingAll}
                 className="flex items-center gap-2"
               >
@@ -719,7 +724,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 )}
                 {exportingAll
                   ? `导出中 ${exportAllProgress?.percent ?? 0}%`
-                  : '全部导出'}
+                  : '导出'}
               </Button>
               <AlertDialog>
                 <AlertDialogTrigger asChild>
@@ -937,6 +942,15 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ExportDialog
+        open={exportDialogOpen}
+        onOpenChange={setExportDialogOpen}
+        groups={groups}
+        exporting={exportingAll}
+        progress={exportAllProgress}
+        onStart={(mode, groupIds) => void handleStartExport(mode, groupIds)}
+      />
 
       <ImportReportDialog open={reportDialogOpen} onOpenChange={setReportDialogOpen} />
 
