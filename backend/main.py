@@ -423,6 +423,7 @@ class ScheduleSettingsRequest(BaseModel):
     run_crawl: bool = Field(default=True, description="是否采集")
     run_download: bool = Field(default=True, description="是否下载")
     keep_logs: bool = Field(default=True, description="是否保留每次采集的日志")
+    runs_per_window: int = Field(default=1, ge=1, le=100, description="每个时段采集次数")
 
 
 class ColumnsSettingsRequest(BaseModel):
@@ -2411,6 +2412,7 @@ async def update_schedule_settings(request: ScheduleSettingsRequest):
             run_crawl=request.run_crawl,
             run_download=request.run_download,
             keep_logs=request.keep_logs,
+            runs_per_window=request.runs_per_window,
         )
         if _schedule_manager:
             saved = _schedule_manager.update_settings(settings)
@@ -3172,19 +3174,19 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 )
 
 
-def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> None:
-    """调度器回调：创建后台任务执行一轮定时采集+下载（有活跃任务时跳过避免重叠）。"""
+def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> bool:
+    """调度器回调：创建后台任务执行一轮定时采集+下载。返回是否成功启动（跳过返回 False 供本时段重试）。"""
     active = get_active_task_ids()
     if active:
         log_warning(f"定时任务跳过：已有活跃任务 {', '.join(active)}")
-        return
+        return False
     group_ids = _scheduled_target_groups(settings)
     if not group_ids:
         log_warning("定时任务跳过：没有可处理的本地群组")
-        return
+        return False
     if not settings.run_crawl and not settings.run_download:
         log_warning("定时任务跳过：采集与下载均未启用")
-        return
+        return False
     task_id = create_task(
         "scheduled_cycle",
         f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
@@ -3200,6 +3202,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> None
             window_key,
         )
     )
+    return True
 
 
 def run_single_file_download_task(task_id: str, group_id: str, file_id: int):

@@ -329,6 +329,7 @@ export interface ScheduleSettings {
   run_crawl: boolean;
   run_download: boolean;
   keep_logs: boolean;
+  runs_per_window: number;
 }
 
 export interface ScheduleRunLog {
@@ -346,6 +347,8 @@ export interface ScheduleStatus {
   runs_today: number;
   runs_total: number;
   last_message: string;
+  session_runs: number;
+  session_done: boolean;
   logs: ScheduleRunLog[];
 }
 

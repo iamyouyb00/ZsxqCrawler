@@ -49,6 +49,7 @@ class ScheduleSettings:
     run_crawl: bool = True
     run_download: bool = True
     keep_logs: bool = True
+    runs_per_window: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -78,6 +79,8 @@ class ScheduleStatus:
     runs_today: int = 0
     runs_total: int = 0
     last_message: str = ""
+    session_runs: int = 0
+    session_done: bool = False
     logs: List[RunLog] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -212,6 +215,7 @@ def load_schedule_settings() -> ScheduleSettings:
         run_crawl=as_bool("run_crawl", True),
         run_download=as_bool("run_download", True),
         keep_logs=as_bool("keep_logs", True),
+        runs_per_window=max(1, as_int("runs_per_window", 1)),
     )
 
 
@@ -231,6 +235,7 @@ def save_schedule_settings(settings: ScheduleSettings) -> None:
         f"run_crawl = {'true' if settings.run_crawl else 'false'}",
         f"run_download = {'true' if settings.run_download else 'false'}",
         f"keep_logs = {'true' if settings.keep_logs else 'false'}",
+        f"runs_per_window = {max(1, settings.runs_per_window)}",
         "group_ids = [" + ", ".join(f'"{_escape_toml_string(str(g))}"' for g in settings.group_ids) + "]",
         "",
     ]
@@ -281,6 +286,7 @@ class ScheduleManager:
         self._task: Optional[Any] = None
         self._stop_event: Optional[Any] = None
         self._next_run_by_window: Dict[str, datetime] = {}
+        self._active_session_key: Optional[str] = None
         self._runs_date = datetime.now().date()
 
     def settings(self) -> ScheduleSettings:
@@ -294,6 +300,7 @@ class ScheduleManager:
                 run_crawl=self._settings.run_crawl,
                 run_download=self._settings.run_download,
                 keep_logs=self._settings.keep_logs,
+                runs_per_window=self._settings.runs_per_window,
             )
 
     def status(self) -> ScheduleStatus:
@@ -306,17 +313,23 @@ class ScheduleManager:
                 runs_today=self._status.runs_today,
                 runs_total=self._status.runs_total,
                 last_message=self._status.last_message,
+                session_runs=self._status.session_runs,
+                session_done=self._status.session_done,
                 logs=[RunLog(**asdict(log)) for log in self._status.logs],
             )
 
     def update_settings(self, settings: ScheduleSettings) -> Dict[str, Any]:
         settings.interval_min = max(1, min(settings.interval_min, settings.interval_max))
         settings.interval_max = max(settings.interval_min, settings.interval_max)
+        settings.runs_per_window = max(1, settings.runs_per_window)
         settings.windows = [w.normalized() for w in settings.windows]
         save_schedule_settings(settings)
         with self._lock:
             self._settings = settings
             self._next_run_by_window.clear()
+            self._active_session_key = None
+            self._status.session_runs = 0
+            self._status.session_done = False
             self._status.last_message = "配置已更新"
         return settings.to_dict()
 
@@ -359,6 +372,16 @@ class ScheduleManager:
                     return window
         return None
 
+    def _window_session_key(self, window: TimeWindow, now: datetime) -> str:
+        """时段实例标识：同一时段每天一次；跨午夜时段用其起始日区分。"""
+        start = _parse_hhmm(window.start)
+        end = _parse_hhmm(window.end)
+        day = now.date()
+        if start and end and start > end and now.time() < end:
+            # 处于跨午夜时段的“下半段”（次日凌晨），归属前一天的时段实例
+            day = day - timedelta(days=1)
+        return f"{window.start}-{window.end}@{day.isoformat()}"
+
     def _random_delay(self) -> timedelta:
         minimum = max(1, self._settings.interval_min)
         maximum = max(minimum, self._settings.interval_max)
@@ -382,66 +405,109 @@ class ScheduleManager:
                     pass
 
             try:
-                settings = self.settings()
-                with self._lock:
-                    self._status.running = settings.enabled
-                if not settings.enabled:
-                    with self._lock:
-                        self._status.active_window = None
-                        self._status.next_run_at = None
-                        self._next_run_by_window.clear()
-                    continue
-
-                now = datetime.now()
-                if now.date() != self._runs_date:
-                    with self._lock:
-                        self._runs_date = now.date()
-                        self._status.runs_today = 0
-                        self._status.logs = prune_expired_logs(self._status.logs, now)
-                        self._persist_history_locked()
-
-                window = self._current_window(now)
-                if not window:
-                    with self._lock:
-                        self._status.active_window = None
-                        self._status.next_run_at = None
-                        self._next_run_by_window.clear()
-                    continue
-
-                key = f"{window.start}-{window.end}"
-                should_fire = False
-                with self._lock:
-                    self._status.active_window = key
-                    next_run = self._next_run_by_window.get(key)
-                    if next_run is None:
-                        next_run = now + self._random_delay()
-                        self._next_run_by_window[key] = next_run
-                    elif next_run <= now:
-                        should_fire = True
-                        next_run = now + self._random_delay()
-                        self._next_run_by_window[key] = next_run
-                    self._status.next_run_at = next_run.isoformat(timespec="seconds")
-
-                if should_fire:
-                    await self._fire(settings, key, now)
+                await self._evaluate_once()
             except Exception as exc:
                 self._log(f"定时调度异常: {exc}")
 
         self._log("定时调度器已停止")
 
-    async def _fire(self, settings: ScheduleSettings, window_key: str, now: datetime) -> None:
+    async def _evaluate_once(self) -> None:
+        """执行一次调度评估：时段内按随机等待后采集一次，采集后本时段不再触发。"""
+        settings = self.settings()
         with self._lock:
-            self._status.last_run_at = now.isoformat(timespec="seconds")
-            self._status.last_message = f"触发定时任务（{window_key}）"
+            self._status.running = settings.enabled
+        if not settings.enabled:
+            with self._lock:
+                self._status.active_window = None
+                self._status.next_run_at = None
+                self._status.session_runs = 0
+                self._status.session_done = False
+                self._active_session_key = None
+                self._next_run_by_window.clear()
+            return
+
+        now = datetime.now()
+        if now.date() != self._runs_date:
+            with self._lock:
+                self._runs_date = now.date()
+                self._status.runs_today = 0
+                self._status.logs = prune_expired_logs(self._status.logs, now)
+                self._persist_history_locked()
+
+        window = self._current_window(now)
+        if not window:
+            with self._lock:
+                self._status.active_window = None
+                self._status.next_run_at = None
+                self._status.session_runs = 0
+                self._status.session_done = False
+                self._active_session_key = None
+                self._next_run_by_window.clear()
+            return
+
+        key = f"{window.start}-{window.end}"
+        session_key = self._window_session_key(window, now)
+        should_fire = False
+        with self._lock:
+            self._status.active_window = key
+            # 进入新的时段实例（每天一次，跨午夜按起始日）：复位本时段采集进度
+            if self._active_session_key != session_key:
+                self._active_session_key = session_key
+                self._next_run_by_window.clear()
+                self._status.session_runs = 0
+                self._status.session_done = False
+                self._status.next_run_at = None
+
+            if self._status.session_done:
+                # 本时段已达到配置次数，停止本次采集，等待下一个时段自动复位
+                self._status.next_run_at = None
+                return
+
+            next_run = self._next_run_by_window.get(session_key)
+            if next_run is None:
+                next_run = now + self._random_delay()
+                self._next_run_by_window[session_key] = next_run
+            elif next_run <= now:
+                should_fire = True
+            self._status.next_run_at = None if should_fire else next_run.isoformat(timespec="seconds")
+
+        if should_fire:
+            fired = await self._fire(settings, key, now)
+            with self._lock:
+                if fired:
+                    # 成功启动一次采集：累计本时段次数，未达配置次数则重新随机排期继续
+                    self._status.session_runs += 1
+                    target = max(1, settings.runs_per_window)
+                    if self._status.session_runs >= target:
+                        self._status.session_done = True
+                        self._status.next_run_at = None
+                    else:
+                        self._next_run_by_window.pop(session_key, None)
+                        self._status.next_run_at = None
+                else:
+                    # 跳过（活跃任务）或失败：本时段稍后重试，重新随机排期
+                    self._next_run_by_window.pop(session_key, None)
+
+    async def _fire(self, settings: ScheduleSettings, window_key: str, now: datetime) -> bool:
+        """触发一次采集；返回是否成功启动任务（供调用方决定是否结束本时段）。"""
         self._log(f"⏰ 定时触发：{window_key}，间隔范围 {settings.interval_min}-{settings.interval_max} 分钟")
         try:
             result = self._trigger(settings, window_key)
             if hasattr(result, "__await__"):
-                await result
+                result = await result
+            if result is False:
+                with self._lock:
+                    self._status.last_message = f"本时段跳过：{window_key}（已有活跃任务或无可用群组）"
+                return False
+            with self._lock:
+                self._status.last_run_at = now.isoformat(timespec="seconds")
+                self._status.last_message = f"触发定时任务（{window_key}）"
+            return True
         except Exception as exc:
             with self._lock:
                 self._status.last_message = f"触发失败: {exc}"
             self._log(f"❌ 定时触发失败: {exc}")
+            return False
 
     def mark_run(
         self,

@@ -26,6 +26,7 @@ const DEFAULT_SETTINGS: ScheduleSettings = {
   run_crawl: true,
   run_download: true,
   keep_logs: true,
+  runs_per_window: 1,
 };
 
 export default function SchedulePanel({ groups: groupsProp, embedded = false }: SchedulePanelProps) {
@@ -83,6 +84,10 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
   const handleSave = async () => {
     if (settings.interval_min > settings.interval_max) {
       toast.error('随机间隔最小值不能大于最大值');
+      return;
+    }
+    if (!Number.isInteger(settings.runs_per_window) || settings.runs_per_window < 1 || settings.runs_per_window > 100) {
+      toast.error('每个时段采集次数需为 1-100 的整数');
       return;
     }
     for (const window of settings.windows) {
@@ -151,6 +156,11 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
           <div className="flex flex-wrap gap-3 rounded-lg border border-border bg-muted/30 p-3 text-xs">
             <span>状态：<Badge variant={status?.running ? 'secondary' : 'outline'}>{status?.running ? '运行中' : '已停止'}</Badge></span>
             <span>当前时段：{status?.active_window || '-'}</span>
+            <span>本时段：{status?.active_window
+              ? (status?.session_done
+                  ? `已完成 ${status.session_runs}/${settings.runs_per_window} 次`
+                  : `已采集 ${status?.session_runs ?? 0}/${settings.runs_per_window} 次`)
+              : '-'}</span>
             <span>下次触发：{status?.next_run_at ? new Date(status.next_run_at).toLocaleString('zh-CN') : '-'}</span>
             <span>今日采集：{status?.runs_today ?? 0} 次</span>
             <span>累计采集：{status?.runs_total ?? 0} 次</span>
@@ -161,7 +171,7 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <div className="flex items-center justify-between">
               <div>
                 <Label>每天的时间段</Label>
-                <p className="text-xs text-muted-foreground">仅在以下时间段内触发（支持跨午夜，如 22:00-06:00）</p>
+                <p className="text-xs text-muted-foreground">仅在以下时间段内触发（支持跨午夜，如 22:00-06:00）；每个时段达到配置次数后停止，下次进入自动复位</p>
               </div>
               <Button
                 variant="outline"
@@ -203,7 +213,7 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
 
           <div className="space-y-2">
             <Label>随机触发间隔（分钟）</Label>
-            <p className="text-xs text-muted-foreground">每次触发后，在最小与最大值之间随机取一个分钟数作为下次间隔。</p>
+            <p className="text-xs text-muted-foreground">每次采集前，在最小与最大值之间随机取一个分钟数作为等待时间；本时段达到配置次数后停止，下个时段重新随机。</p>
             <div className="flex items-center gap-3">
               <div className="flex items-center gap-2">
                 <span className="text-sm">最小</span>
@@ -227,6 +237,22 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                   className="w-24"
                 />
               </div>
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <Label>每个时段采集次数</Label>
+            <p className="text-xs text-muted-foreground">进入时段后按上面的随机间隔采集，达到该次数后本时段停止；下个时段自动复位重新采集。</p>
+            <div className="flex items-center gap-2">
+              <Input
+                type="number"
+                min={1}
+                max={100}
+                value={settings.runs_per_window}
+                onChange={(e) => setSettings((prev) => ({ ...prev, runs_per_window: Number(e.target.value) }))}
+                className="w-24"
+              />
+              <span className="text-sm text-muted-foreground">次 / 时段</span>
             </div>
           </div>
 
