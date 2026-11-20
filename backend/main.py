@@ -193,6 +193,22 @@ import_progress: Dict[str, Any] = {
 }
 import_progress_lock = threading.Lock()
 
+export_state: Dict[str, Any] = {
+    "status": "idle",
+    "percent": 0,
+    "phase": "",
+    "message": "",
+    "filename": "",
+    "zip_path": None,
+    "error": None,
+}
+export_state_lock = threading.Lock()
+
+
+def _set_export_state(**kwargs: Any) -> None:
+    with export_state_lock:
+        export_state.update(kwargs)
+
 
 def _set_import_progress(
     percent: int,
@@ -1197,11 +1213,25 @@ def _build_export_manifest(export_type: str, source_path: str, archive_root: str
     }
 
 
-def _zip_directory_with_manifest(source_path: str, archive_root: str, manifest: Dict[str, Any]) -> str:
+def _zip_directory_with_manifest(
+    source_path: str,
+    archive_root: str,
+    manifest: Dict[str, Any],
+    progress_callback=None,
+) -> str:
     temp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
     temp_path = temp.name
     temp.close()
     source_abs = os.path.abspath(source_path)
+
+    total_files = 0
+    for root, _dirs, files in os.walk(source_abs):
+        for filename in files:
+            rel_file = os.path.relpath(os.path.join(root, filename), source_abs).replace("\\", "/")
+            if not _is_ignored_export_import_path(posixpath.join(archive_root, rel_file)):
+                total_files += 1
+
+    processed = 0
     with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
         for root, dirs, files in os.walk(source_abs):
@@ -1218,6 +1248,11 @@ def _zip_directory_with_manifest(source_path: str, archive_root: str, manifest: 
                 if _is_ignored_export_import_path(zip_name):
                     continue
                 zf.write(file_path, zip_name)
+                processed += 1
+                if progress_callback and processed % 5 == 0:
+                    progress_callback(processed, total_files)
+    if progress_callback:
+        progress_callback(processed, total_files)
     return temp_path
 
 
@@ -1895,6 +1930,113 @@ async def export_all_output_folder():
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"导出全部 output 失败: {str(e)}")
+
+
+async def _run_all_export_task() -> None:
+    def report(processed: int, total: int) -> None:
+        percent = 5 + int(90 * processed / max(total, 1))
+        _set_export_state(
+            status="running",
+            percent=percent,
+            phase="压缩文件",
+            current=processed,
+            total=total,
+            message=f"已压缩 {processed}/{total} 个文件",
+        )
+
+    try:
+        _set_export_state(status="running", percent=2, phase="准备导出", current=0, total=0,
+                          message="正在生成导出清单", error=None, zip_path=None)
+        output_dir = _get_output_dir()
+        if not os.path.isdir(output_dir):
+            raise RuntimeError("output 文件夹不存在")
+        archive_root = os.path.relpath(output_dir, data_dir).replace("\\", "/")
+        if not _is_safe_zip_path(archive_root) or archive_root.startswith(".."):
+            archive_root = "output"
+        groups = _find_group_dirs_under_output(output_dir)
+        manifest = _build_export_manifest("all_output", output_dir, archive_root, groups)
+        _set_export_state(percent=5, phase="生成清单", message=f"共 {len(groups)} 个社群")
+        zip_path = await asyncio.to_thread(
+            _zip_directory_with_manifest, output_dir, archive_root, manifest, report
+        )
+        filename = f"zsxq_output_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+        _set_export_state(
+            status="ready",
+            percent=100,
+            phase="导出完成",
+            current=0,
+            total=0,
+            message="导出包已生成，正在下载",
+            filename=filename,
+            zip_path=zip_path,
+            error=None,
+        )
+    except Exception as exc:
+        _set_export_state(
+            status="error",
+            phase="导出失败",
+            message=str(exc),
+            error=str(exc),
+            zip_path=None,
+        )
+
+
+@app.post("/api/export/all/start")
+async def start_all_export():
+    """启动后台全量导出任务，立即返回。"""
+    with export_state_lock:
+        if export_state["status"] == "running":
+            return {"started": False, "status": "running"}
+        if export_state["status"] == "ready" and export_state.get("zip_path"):
+            return {
+                "started": False,
+                "status": "ready",
+                "filename": export_state.get("filename"),
+            }
+    _set_export_state(status="running", percent=0, phase="准备导出", current=0, total=0,
+                      message="任务已启动", error=None, zip_path=None)
+    asyncio.create_task(_run_all_export_task())
+    return {"started": True, "status": "running"}
+
+
+@app.get("/api/export/all/progress")
+async def get_all_export_progress():
+    with export_state_lock:
+        data = dict(export_state)
+    data.pop("zip_path", None)
+    return data
+
+
+@app.get("/api/export/all/download")
+async def download_all_export():
+    with export_state_lock:
+        zip_path = export_state.get("zip_path")
+        filename = export_state.get("filename") or "zsxq_output.zip"
+    if not zip_path or not os.path.exists(zip_path):
+        raise HTTPException(status_code=404, detail="导出包尚未生成或已失效")
+
+    def cleanup() -> None:
+        with export_state_lock:
+            export_state.update({
+                "status": "idle",
+                "percent": 0,
+                "phase": "",
+                "message": "",
+                "filename": "",
+                "zip_path": None,
+                "error": None,
+            })
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
+
+    return FileResponse(
+        zip_path,
+        media_type="application/zip",
+        filename=filename,
+        background=BackgroundTask(cleanup),
+    )
 
 
 @app.post("/api/import/preview")

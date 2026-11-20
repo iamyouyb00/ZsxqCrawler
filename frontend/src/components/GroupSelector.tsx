@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { MessageSquare, Crown, UserCog, RefreshCw, Trash2, Loader2, Download, Upload, HardDrive } from 'lucide-react';
-import { apiClient, Group, GroupStats, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
+import { apiClient, ExportProgress, Group, GroupStats, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
 import { toast } from 'sonner';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
@@ -45,6 +45,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [deletingGroups, setDeletingGroups] = useState<Set<number>>(new Set());
   const [resettingAll, setResettingAll] = useState(false);
   const [exportingGroups, setExportingGroups] = useState<Set<number>>(new Set());
+  const [exportingAll, setExportingAll] = useState(false);
+  const [exportAllProgress, setExportAllProgress] = useState<ExportProgress | null>(null);
   const [importing, setImporting] = useState(false);
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
@@ -314,8 +316,35 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     }, 1200);
   };
 
-  const handleExportAll = () => {
-    triggerDownload(apiClient.getAllExportUrl());
+  const handleExportAll = async () => {
+    if (exportingAll) return;
+    setExportingAll(true);
+    setExportAllProgress(null);
+    try {
+      const started = await apiClient.startAllExport();
+      toast.info(started.started ? '已开始生成导出包，请稍候' : '导出包已准备好');
+      while (true) {
+        const progress = await apiClient.getAllExportProgress();
+        setExportAllProgress(progress);
+        if (progress.status === 'ready') {
+          triggerDownload(apiClient.getAllExportDownloadUrl());
+          toast.success(`导出完成：${progress.filename || '数据包'}`);
+          break;
+        }
+        if (progress.status === 'error') {
+          toast.error(`导出失败：${progress.error || progress.message || '未知错误'}`);
+          break;
+        }
+        if (progress.status === 'idle') {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+      }
+    } catch (err) {
+      toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setExportingAll(false);
+    }
   };
 
   const formatBytes = (bytes?: number) => {
@@ -679,11 +708,18 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </Button>
               <Button
                 variant="outline"
-                onClick={handleExportAll}
+                onClick={() => void handleExportAll()}
+                disabled={exportingAll}
                 className="flex items-center gap-2"
               >
-                <Download className="h-4 w-4" />
-                全部导出
+                {exportingAll ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Download className="h-4 w-4" />
+                )}
+                {exportingAll
+                  ? `导出中 ${exportAllProgress?.percent ?? 0}%`
+                  : '全部导出'}
               </Button>
               <AlertDialog>
                 <AlertDialogTrigger asChild>
@@ -737,6 +773,20 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               <McpPromptDialog />
             </div>
           </div>
+          {exportingAll && (
+            <div className="mt-3 space-y-1.5 rounded-lg border border-border p-3">
+              <div className="flex items-center justify-between text-xs">
+                <span>{exportAllProgress?.phase || '准备导出'}</span>
+                <span className="font-medium">{exportAllProgress?.percent ?? 0}%</span>
+              </div>
+              <Progress value={exportAllProgress?.percent ?? 0} />
+              {exportAllProgress?.message && (
+                <div className="text-[11px] text-muted-foreground truncate">
+                  {exportAllProgress.message}
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* 来源筛选标签：使用细线框 chip 样式替代 Tabs */}

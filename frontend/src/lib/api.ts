@@ -311,6 +311,17 @@ export interface ImportProgress {
   message: string;
 }
 
+export interface ExportProgress {
+  status: 'idle' | 'running' | 'ready' | 'error';
+  percent: number;
+  phase: string;
+  message: string;
+  current: number;
+  total: number;
+  filename?: string;
+  error?: string | null;
+}
+
 export interface ImportReport extends ImportReportSummary {
   finished_at?: string;
   archive?: Record<string, any>;
@@ -778,6 +789,18 @@ class ApiClient {
 
   getAllExportUrl(): string {
     return `${API_BASE_URL || this.baseUrl}/api/export/all`;
+  }
+
+  async startAllExport(): Promise<{ started: boolean; status: string; filename?: string }> {
+    return this.request('/api/export/all/start', { method: 'POST' });
+  }
+
+  async getAllExportProgress(): Promise<ExportProgress> {
+    return this.request('/api/export/all/progress');
+  }
+
+  getAllExportDownloadUrl(): string {
+    return `${API_BASE_URL || this.baseUrl}/api/export/all/download`;
   }
 
   async previewImportArchive(file: File): Promise<ImportPreview> {
