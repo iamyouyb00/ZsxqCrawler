@@ -630,7 +630,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 {exportingGroups.has(group.group_id) ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
-                  <Download className="h-3.5 w-3.5" />
+                  <Upload className="h-3.5 w-3.5" />
                 )}
               </button>
               <AlertDialog>
@@ -716,7 +716,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 {importPreviewing ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Upload className="h-4 w-4" />
+                  <Download className="h-4 w-4" />
                 )}
                 导入
               </Button>
@@ -729,7 +729,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 {exportingAll ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Download className="h-4 w-4" />
+                  <Upload className="h-4 w-4" />
                 )}
                 {exportingAll
                   ? `导出中 ${exportAllProgress?.percent ?? 0}%`

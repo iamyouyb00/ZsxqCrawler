@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
-import { Check, Download } from 'lucide-react';
+import { Check, Upload } from 'lucide-react';
 import { ExportProgress, Group } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -166,7 +166,7 @@ export default function ExportDialog({
             onClick={() => onStart(mode, mode === 'all' ? [] : Array.from(selected))}
             className="flex items-center gap-2"
           >
-            <Download className="h-4 w-4" />
+            <Upload className="h-4 w-4" />
             {exporting ? '导出中...' : '开始导出'}
           </Button>
         </DialogFooter>

@@ -8,7 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Badge } from '@/components/ui/badge';
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { Loader2, Upload } from 'lucide-react';
+import { Loader2, Download } from 'lucide-react';
 import { apiClient, getApiBaseUrl, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
 import ImportProgressBar from './ImportProgressBar';
@@ -181,7 +181,7 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                 {importPreviewing ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
-                  <Upload className="h-4 w-4" />
+                  <Download className="h-4 w-4" />
                 )}
                 {importPreviewing ? '读取清单中...' : '选择 zip 导入'}
               </Button>
