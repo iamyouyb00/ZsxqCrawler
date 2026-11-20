@@ -25,6 +25,10 @@ let API_BASE_URL = resolveApiBaseUrl();
 
 /** 供 SSE、下载链接等非 ApiClient 场景获取当前后端地址 */
 export function getApiBaseUrl(): string {
+  const resolved = resolveApiBaseUrl();
+  if (resolved !== API_BASE_URL) {
+    API_BASE_URL = resolved;
+  }
   return API_BASE_URL;
 }
 
@@ -391,8 +395,8 @@ class ApiClient {
     endpoint: string,
     options: RequestInit = {}
   ): Promise<T> {
-    // 以全局 API_BASE_URL 为准，保证打包环境解析到的端口生效
-    const effectiveBaseUrl = API_BASE_URL || this.baseUrl;
+    // 每次请求都重新解析端口，避免 Electron 注入时机导致缓存到旧的 8208 后端
+    const effectiveBaseUrl = getApiBaseUrl() || this.baseUrl;
     const url = `${effectiveBaseUrl}${endpoint}`;
 
     const response = await fetch(url, {
@@ -540,7 +544,7 @@ class ApiClient {
       fetch_article: fetchArticle ? 'true' : 'false',
       format,
     });
-    return `${API_BASE_URL || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
   }
 
   async deleteSingleTopic(groupId: number | string, topicId: number | string) {
@@ -566,19 +570,19 @@ class ApiClient {
     if (groupId) {
       params.append('group_id', groupId);
     }
-    return `${API_BASE_URL || this.baseUrl}/api/proxy-image?${params.toString()}`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/proxy-image?${params.toString()}`;
   }
 
   // 获取本地缓存图片URL
   getLocalImageUrl(groupId: string, localPath: string): string {
     if (!localPath) return '';
-    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
   }
 
   // 获取本地缓存视频URL
   getLocalVideoUrl(groupId: string, videoFilename: string): string {
     if (!videoFilename) return '';
-    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`;
   }
 
   // 图片缓存管理
@@ -785,11 +789,11 @@ class ApiClient {
   }
 
   getGroupExportUrl(groupId: number | string): string {
-    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/export`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/export`;
   }
 
   getAllExportUrl(): string {
-    return `${API_BASE_URL || this.baseUrl}/api/export/all`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/export/all`;
   }
 
   async startAllExport(): Promise<{ started: boolean; status: string; filename?: string }> {
@@ -812,7 +816,7 @@ class ApiClient {
   }
 
   getExportDownloadUrl(): string {
-    return `${API_BASE_URL || this.baseUrl}/api/export/download`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/export/download`;
   }
 
   getAllExportDownloadUrl(): string {
@@ -842,7 +846,7 @@ class ApiClient {
   }
 
   private async uploadZip<T>(endpoint: string, file: File, extraHeaders: Record<string, string> = {}): Promise<T> {
-    const response = await fetch(`${API_BASE_URL || this.baseUrl}${endpoint}`, {
+    const response = await fetch(`${getApiBaseUrl() || this.baseUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',
@@ -1078,7 +1082,7 @@ class ApiClient {
   ): string {
     const id = String(topicId);
     const params = new URLSearchParams({ format });
-    return `${API_BASE_URL || this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`;
+    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`;
   }
 
   async getColumnTopicFullComments(groupId: number | string, topicId: number | string): Promise<{

@@ -66,7 +66,16 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   useEffect(() => {
     if (!importing) return;
     const poll = () => {
-      apiClient.getImportProgress().then(setImportProgress).catch(() => undefined);
+      apiClient.getImportProgress().then(setImportProgress).catch(() => {
+        setImportProgress({
+          status: 'error',
+          percent: 0,
+          phase: '无法获取导入进度',
+          current: 0,
+          total: 0,
+          message: '请确认连接的是最新后端；可重启应用后重试',
+        });
+      });
     };
     poll();
     const timer = window.setInterval(poll, 300);
