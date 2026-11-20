@@ -2,11 +2,11 @@
 
 import { Crown, FileText, MessageSquare, Users } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
-import { ExportManifestGroup } from '@/lib/api';
+import { ImportPreviewGroup } from '@/lib/api';
 import SafeImage from './SafeImage';
 
 interface ImportGroupPreviewCardProps {
-  group: ExportManifestGroup;
+  group: ImportPreviewGroup;
   conflicted?: boolean;
 }
 
@@ -33,7 +33,13 @@ function formatBytes(bytes?: number) {
   return `${value.toFixed(value >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
 }
 
-function getCount(group: ExportManifestGroup, nestedKey: 'members' | 'topics' | 'files') {
+const STRATEGY_LABELS: Record<string, string> = {
+  skip: '跳过',
+  replace: '替换',
+  merge: '合并',
+};
+
+function getCount(group: ImportPreviewGroup, nestedKey: 'members' | 'topics' | 'files') {
   const statistics = group.statistics || {};
   if (nestedKey === 'members') {
     return statistics.members?.count ?? statistics.members_count ?? group.members_count ?? 0;
@@ -100,6 +106,17 @@ export default function ImportGroupPreviewCard({ group, conflicted = false }: Im
             <span>文件 {filesCount}</span>
           </div>
         </div>
+
+        {group.import_info && (
+          <div className="text-[11px] text-muted-foreground">
+            本地 {group.import_info.local.topics} 话题 / 包内 {group.import_info.incoming.topics} 话题
+            {group.import_info.conflict && (
+              <span className="ml-2">
+                建议：{STRATEGY_LABELS[group.import_info.recommended_strategy] || group.import_info.recommended_strategy}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center gap-1 flex-wrap">
           <Badge variant="outline" className="text-[11px] px-1.5 py-0 h-4 font-normal">

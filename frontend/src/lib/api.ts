@@ -255,10 +255,22 @@ export interface ImportConflict {
   paths: string[];
 }
 
+export type ImportStrategy = 'skip' | 'replace' | 'merge';
+
+export interface ImportGroupInfo {
+  local: { topics: number; files: number; comments: number };
+  incoming: { topics: number; files: number };
+  conflict: boolean;
+  available_strategies: ImportStrategy[];
+  recommended_strategy: ImportStrategy;
+}
+
+export type ImportPreviewGroup = ExportManifestGroup & { import_info?: ImportGroupInfo };
+
 export interface ImportPreview {
   success: boolean;
   manifest: ExportManifest;
-  groups: ExportManifestGroup[];
+  groups: ImportPreviewGroup[];
   conflicts: ImportConflict[];
   can_import: boolean;
 }
@@ -266,8 +278,27 @@ export interface ImportPreview {
 export interface ImportConfirmResult {
   success: boolean;
   message: string;
+  report_id?: string;
+  report_path?: string;
+  summary?: Record<string, number>;
   manifest: ExportManifest;
-  groups: ExportManifestGroup[];
+  groups: ImportPreviewGroup[];
+}
+
+export interface ImportReportSummary {
+  report_id: string;
+  started_at?: string;
+  strategy?: ImportStrategy;
+  success?: boolean;
+  message?: string;
+  summary?: Record<string, number>;
+}
+
+export interface ImportReport extends ImportReportSummary {
+  finished_at?: string;
+  archive?: Record<string, any>;
+  groups?: Array<Record<string, any>>;
+  errors?: string[];
 }
 
 export interface Account {
@@ -736,16 +767,27 @@ class ApiClient {
     return this.uploadZip<ImportPreview>('/api/import/preview', file);
   }
 
-  async confirmImportArchive(file: File): Promise<ImportConfirmResult> {
-    return this.uploadZip<ImportConfirmResult>('/api/import/confirm', file);
+  async confirmImportArchive(file: File, strategy: ImportStrategy = 'skip'): Promise<ImportConfirmResult> {
+    return this.uploadZip<ImportConfirmResult>('/api/import/confirm', file, {
+      'X-Import-Strategy': strategy,
+    });
   }
 
-  private async uploadZip<T>(endpoint: string, file: File): Promise<T> {
+  async listImportReports(): Promise<{ reports: ImportReportSummary[] }> {
+    return this.request('/api/import/reports');
+  }
+
+  async getImportReport(reportId: string): Promise<ImportReport> {
+    return this.request(`/api/import/reports/${encodeURIComponent(reportId)}`);
+  }
+
+  private async uploadZip<T>(endpoint: string, file: File, extraHeaders: Record<string, string> = {}): Promise<T> {
     const response = await fetch(`${API_BASE_URL || this.baseUrl}${endpoint}`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/zip',
         'X-Filename': encodeURIComponent(file.name),
+        ...extraHeaders,
       },
       body: file,
     });

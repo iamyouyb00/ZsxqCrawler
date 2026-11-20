@@ -9,8 +9,10 @@ import { Badge } from '@/components/ui/badge';
 import { AlertDialog, AlertDialogAction, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Loader2, Upload } from 'lucide-react';
-import { apiClient, getApiBaseUrl, ImportPreview } from '@/lib/api';
+import { apiClient, getApiBaseUrl, ImportPreview, ImportStrategy } from '@/lib/api';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
+import ImportStrategyPicker from './ImportStrategyPicker';
+import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
 import { toast } from 'sonner';
 
@@ -26,7 +28,9 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
   const [importing, setImporting] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('skip');
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSaveConfig = async () => {
@@ -87,7 +91,7 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
       setImportPreview(preview);
       setImportDialogOpen(true);
       if (preview.conflicts.length > 0) {
-        toast.warning('导入包中存在已本地存在的社群，请先删除后再导入');
+        toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
       }
     } catch (error) {
       toast.error(`读取导入包失败: ${error instanceof Error ? error.message : '未知错误'}`);
@@ -101,8 +105,8 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
     if (!importFile || importing || !importPreview?.can_import) return;
     setImporting(true);
     try {
-      const result = await apiClient.confirmImportArchive(importFile);
-      toast.success(result.message || '导入成功');
+      const result = await apiClient.confirmImportArchive(importFile, importStrategy);
+      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
       setImportDialogOpen(false);
       setImportFile(null);
       setImportPreview(null);
@@ -159,8 +163,16 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                 )}
                 {importPreviewing ? '读取清单中...' : '选择 zip 导入'}
               </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setReportDialogOpen(true)}
+                className="w-full"
+              >
+                查看导入报告
+              </Button>
               <p className="text-xs text-muted-foreground">
-                导入前会显示导出时间、数据大小和社群列表；如果本地已有同名社群数据，系统会拒绝导入。
+                导入前会显示导出时间、数据大小和社群列表；同 ID 社群可选择跳过、合并或替换。
               </p>
             </CardContent>
           </Card>
@@ -238,7 +250,7 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
             <DialogHeader>
               <DialogTitle>确认导入数据包</DialogTitle>
               <DialogDescription>
-                导入前请确认压缩包中的导出时间、数据大小和社群列表。已存在的社群不会被覆盖。
+                导入前请确认导出时间、数据大小和社群列表。同 ID 社群可选择跳过、合并或替换。
               </DialogDescription>
             </DialogHeader>
             {importPreview && (
@@ -261,20 +273,27 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
                 </div>
 
                 {importPreview.conflicts.length > 0 && (
-                  <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
-                    <div className="text-sm font-medium text-destructive mb-1">存在冲突，无法导入</div>
+                  <div className="rounded-lg border border-amber-500/30 bg-amber-50 p-3">
+                    <div className="text-sm font-medium text-amber-700 mb-1">检测到同 ID 社群</div>
                     <div className="text-xs text-muted-foreground">
-                      以下社群的本地文件夹已存在，请先删除已有本地数据后再导入。
+                      以下社群本地已有数据，可选择跳过、合并或替换。替换前会自动备份。
                     </div>
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       {importPreview.conflicts.map((conflict) => (
-                        <Badge key={conflict.group_id} variant="destructive">
+                        <Badge key={conflict.group_id} variant="outline">
                           ID: {conflict.group_id}
                         </Badge>
                       ))}
                     </div>
                   </div>
                 )}
+
+                <ImportStrategyPicker
+                  value={importStrategy}
+                  onChange={setImportStrategy}
+                  hasConflicts={importPreview.conflicts.length > 0}
+                  disabled={importing}
+                />
 
                 <div className="rounded-lg border border-border">
                   <div className="px-3 py-2 text-sm font-medium border-b border-border">
@@ -369,6 +388,8 @@ export default function ConfigPanel({ onConfigSaved }: ConfigPanelProps) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
+
+        <ImportReportDialog open={reportDialogOpen} onOpenChange={setReportDialogOpen} />
       </div>
     </div>
   );

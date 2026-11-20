@@ -66,6 +66,7 @@ from .image_cache_manager import get_image_cache_manager
 from .accounts_sql_manager import get_accounts_sql_manager
 from .account_info_db import get_account_info_db
 from .zsxq_columns_database import ZSXQColumnsDatabase
+from . import import_merge as import_merge_module
 from .logger_config import (
     bind_context,
     ensure_configured,
@@ -1345,38 +1346,85 @@ def _get_import_conflicts(group_ids: List[str]) -> List[Dict[str, Any]]:
     return conflicts
 
 
+IMPORT_STRATEGIES = ("skip", "replace", "merge")
+
+
+def _get_local_group_statistics(group_id: str) -> Dict[str, int]:
+    """只读取本地统计，不创建目录。"""
+    path_manager = get_db_path_manager()
+    group_dir = os.path.join(path_manager.base_dir, str(group_id))
+    stats = {"topics": 0, "files": 0, "comments": 0}
+    topics_db = os.path.join(group_dir, f"zsxq_topics_{group_id}.db")
+    files_db = os.path.join(group_dir, f"zsxq_files_{group_id}.db")
+    if os.path.exists(topics_db):
+        try:
+            conn = sqlite3.connect(f"file:{topics_db}?mode=ro", uri=True)
+            stats["topics"] = int(conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0])
+            if _table_exists(conn, "comments"):
+                stats["comments"] = int(conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0])
+            conn.close()
+        except Exception:
+            pass
+    if os.path.exists(files_db):
+        try:
+            conn = sqlite3.connect(f"file:{files_db}?mode=ro", uri=True)
+            if _table_exists(conn, "files"):
+                stats["files"] = int(conn.execute("SELECT COUNT(*) FROM files").fetchone()[0])
+            conn.close()
+        except Exception:
+            pass
+    return stats
+
+
+def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+    ).fetchone() is not None
+
+
 def _build_import_preview(archive_bytes: bytes) -> Dict[str, Any]:
     parsed = _parse_import_archive(archive_bytes)
     manifest = _enrich_import_manifest_with_archive_counts(archive_bytes, parsed["manifest"])
     conflicts = _get_import_conflicts(parsed["group_ids"])
+    conflict_ids = {str(item.get("group_id")) for item in conflicts}
+
+    groups: List[Dict[str, Any]] = []
+    for raw_group in manifest.get("groups", []):
+        group = dict(raw_group)
+        group_id = str(group.get("group_id") or "")
+        conflicted = group_id in conflict_ids
+        incoming = {
+            "topics": int(group.get("topics_count") or 0),
+            "files": int(group.get("files_count") or 0),
+        }
+        local = _get_local_group_statistics(group_id)
+        strategies = ["skip", "replace", "merge"] if conflicted else ["replace", "merge"]
+        group["import_info"] = {
+            "local": local,
+            "incoming": incoming,
+            "conflict": conflicted,
+            "available_strategies": strategies,
+            "recommended_strategy": "merge" if conflicted else "replace",
+        }
+        groups.append(group)
+
     return {
         "success": True,
         "manifest": manifest,
-        "groups": manifest.get("groups", []),
+        "groups": groups,
         "conflicts": conflicts,
-        "can_import": len(conflicts) == 0,
+        "can_import": len(groups) > 0,
     }
 
 
-def _extract_import_archive(archive_bytes: bytes) -> Dict[str, Any]:
-    preview = _build_import_preview(archive_bytes)
-    if preview["conflicts"]:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "message": "导入的社群本地数据已存在，请先删除已有本地数据后再导入",
-                "conflicts": preview["conflicts"],
-            },
-        )
-
+def _extract_archive_to_temp(archive_bytes: bytes) -> str:
+    temp_root = tempfile.mkdtemp(prefix="zsxq_import_", dir=data_dir)
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
         for member in zf.infolist():
             name = member.filename
-            if name == "manifest.json":
+            if name == "manifest.json" or _is_ignored_export_import_path(name):
                 continue
-            if _is_ignored_export_import_path(name):
-                continue
-            target = _safe_zip_join(data_dir, name)
+            target = _safe_zip_join(temp_root, name)
             if member.is_dir():
                 os.makedirs(target, exist_ok=True)
                 continue
@@ -1385,25 +1433,177 @@ def _extract_import_archive(archive_bytes: bytes) -> Dict[str, Any]:
             os.makedirs(os.path.dirname(target), exist_ok=True)
             with zf.open(member) as src, open(target, "wb") as dst:
                 shutil.copyfileobj(src, dst)
+    return temp_root
 
-    for group in preview["groups"]:
-        try:
-            group_id = int(str(group.get("group_id")))
-            meta = dict(group)
-            meta.pop("cover_image_data_url", None)
-            if meta.get("cover_url") and not meta.get("background_url"):
-                meta["background_url"] = meta.get("cover_url")
-            _persist_group_meta_local(group_id, meta)
-        except Exception:
-            continue
 
-    scan_local_groups()
-    return {
-        "success": True,
-        "message": f"导入成功，共导入 {len(preview['groups'])} 个社群",
-        "manifest": preview["manifest"],
-        "groups": preview["groups"],
+def _find_extracted_group_dir(temp_root: str, group_id: str) -> Optional[str]:
+    candidates = [
+        os.path.join(temp_root, "output", "databases", group_id),
+        os.path.join(temp_root, "output", group_id),
+        os.path.join(temp_root, group_id),
+    ]
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    for root, dirs, _files in os.walk(temp_root):
+        if group_id in dirs:
+            return os.path.join(root, group_id)
+    return None
+
+
+def _conflict_paths_for(conflicts: List[Dict[str, Any]], group_id: str) -> List[str]:
+    for item in conflicts:
+        if str(item.get("group_id")) == group_id:
+            return list(item.get("paths") or [])
+    return []
+
+
+def _backup_group_dir(group_dir: str, group_id: str, stamp: str) -> Optional[str]:
+    if not os.path.isdir(group_dir):
+        return None
+    backup_root = os.path.join(data_dir, "output", "import_backups", group_id, stamp)
+    os.makedirs(os.path.dirname(backup_root), exist_ok=True)
+    shutil.copytree(group_dir, backup_root, dirs_exist_ok=True)
+    return backup_root
+
+
+def _restore_group_dir(group_dir: str, backup_dir: Optional[str]) -> None:
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return
+    if os.path.isdir(group_dir):
+        shutil.rmtree(group_dir)
+    shutil.copytree(backup_dir, group_dir)
+
+
+def _write_import_report(report: Dict[str, Any]) -> str:
+    reports_dir = os.path.join(data_dir, "output", "logs", "imports")
+    os.makedirs(reports_dir, exist_ok=True)
+    report_id = report["report_id"]
+    path = os.path.join(reports_dir, f"{report_id}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2, default=str)
+    return path
+
+
+def _persist_imported_group_meta(group_id: str, group: Dict[str, Any]) -> None:
+    meta = dict(group)
+    meta.pop("cover_image_data_url", None)
+    meta.pop("import_info", None)
+    if meta.get("cover_url") and not meta.get("background_url"):
+        meta["background_url"] = meta.get("cover_url")
+    path_manager = get_db_path_manager()
+    group_dir = os.path.join(path_manager.base_dir, str(group_id))
+    local_meta = _load_group_meta_from_db(str(group_id), group_dir)
+    if local_meta:
+        merged = dict(meta)
+        merged.update(local_meta)
+        meta = merged
+    try:
+        _persist_group_meta_local(int(group_id), meta)
+    except Exception:
+        pass
+
+
+def _extract_import_archive(archive_bytes: bytes, strategy: str = "skip") -> Dict[str, Any]:
+    if strategy not in IMPORT_STRATEGIES:
+        raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
+
+    preview = _build_import_preview(archive_bytes)
+    conflict_ids = {str(item.get("group_id")) for item in preview["conflicts"]}
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    report: Dict[str, Any] = {
+        "report_id": f"{stamp}-{os.getpid():04x}",
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+        "strategy": strategy,
+        "archive": {
+            "groups_count": len(preview["groups"]),
+            "exported_at": (preview.get("manifest") or {}).get("exported_at"),
+        },
+        "groups": [],
+        "errors": [],
     }
+
+    temp_root = _extract_archive_to_temp(archive_bytes)
+    try:
+        path_manager = get_db_path_manager()
+        action_counts = {"imported": 0, "merged": 0, "replaced": 0, "skipped": 0, "failed": 0}
+
+        for group in preview["groups"]:
+            group_id = str(group.get("group_id") or "")
+            group_report: Dict[str, Any] = {
+                "group_id": group_id,
+                "name": group.get("name"),
+                "action": "skipped",
+            }
+            try:
+                src_group_dir = _find_extracted_group_dir(temp_root, group_id)
+                if not src_group_dir:
+                    raise RuntimeError("导入包中缺少该社群目录")
+
+                target_group_dir = os.path.join(path_manager.base_dir, group_id)
+                conflicted = group_id in conflict_ids
+                backup_dir = None
+
+                if not conflicted:
+                    if os.path.isdir(target_group_dir):
+                        shutil.rmtree(target_group_dir)
+                    shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
+                    group_report["action"] = "imported"
+                elif strategy == "skip":
+                    group_report["action"] = "skipped"
+                    group_report["reason"] = "local_group_exists"
+                else:
+                    backup_dir = _backup_group_dir(target_group_dir, group_id, stamp)
+                    group_report["backup_path"] = backup_dir
+
+                    if strategy == "replace":
+                        for path in _conflict_paths_for(preview["conflicts"], group_id):
+                            if os.path.isdir(path):
+                                shutil.rmtree(path)
+                        shutil.copytree(src_group_dir, target_group_dir, dirs_exist_ok=True)
+                        group_report["action"] = "replaced"
+                    else:
+                        merge_report = import_merge_module.merge_group(
+                            src_group_dir, target_group_dir, group_id
+                        )
+                        group_report.update(merge_report)
+                        if merge_report.get("errors"):
+                            _restore_group_dir(target_group_dir, backup_dir)
+                            group_report["action"] = "failed"
+                            group_report["error"] = "; ".join(merge_report["errors"])
+                        else:
+                            group_report["action"] = "merged"
+
+                if group_report["action"] != "skipped":
+                    _persist_imported_group_meta(group_id, group)
+            except Exception as exc:
+                group_report["action"] = "failed"
+                group_report["error"] = str(exc)
+                report["errors"].append(f"{group_id}: {exc}")
+
+            action_counts[group_report["action"]] = action_counts.get(group_report["action"], 0) + 1
+            report["groups"].append(group_report)
+
+        scan_local_groups()
+        report["finished_at"] = datetime.now().isoformat(timespec="seconds")
+        report["summary"] = action_counts
+        report["success"] = action_counts["failed"] == 0
+        report["message"] = (
+            f"导入完成：新增 {action_counts['imported']} 个，合并 {action_counts['merged']} 个，"
+            f"替换 {action_counts['replaced']} 个，跳过 {action_counts['skipped']} 个"
+        )
+        report_path = _write_import_report(report)
+        return {
+            "success": bool(report["success"]),
+            "message": report["message"],
+            "report_id": report["report_id"],
+            "report_path": os.path.relpath(report_path, data_dir),
+            "manifest": preview["manifest"],
+            "groups": preview["groups"],
+            "summary": action_counts,
+        }
+    finally:
+        shutil.rmtree(temp_root, ignore_errors=True)
 
 
 # API路由定义
@@ -1657,11 +1857,58 @@ async def confirm_import_archive(request: Request):
         archive_bytes = await request.body()
         if not archive_bytes:
             raise HTTPException(status_code=400, detail="请上传 zip 文件")
-        return await asyncio.to_thread(_extract_import_archive, archive_bytes)
+        strategy = request.headers.get("X-Import-Strategy", "skip").strip().lower()
+        if strategy not in IMPORT_STRATEGIES:
+            raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
+        return await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"导入数据失败: {str(e)}")
+
+
+@app.get("/api/import/reports")
+async def list_import_reports():
+    """列出最近的导入报告摘要。"""
+    reports_dir = os.path.join(data_dir, "output", "logs", "imports")
+    if not os.path.isdir(reports_dir):
+        return {"reports": []}
+    reports = []
+    for name in sorted(os.listdir(reports_dir), reverse=True):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(reports_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            reports.append({
+                "report_id": data.get("report_id", name[:-5]),
+                "started_at": data.get("started_at"),
+                "strategy": data.get("strategy"),
+                "success": data.get("success"),
+                "message": data.get("message"),
+                "summary": data.get("summary"),
+            })
+        except Exception:
+            continue
+        if len(reports) >= 50:
+            break
+    return {"reports": reports}
+
+
+@app.get("/api/import/reports/{report_id}")
+async def get_import_report(report_id: str):
+    """读取单个导入报告。"""
+    if os.path.sep in report_id or os.path.altsep and os.path.altsep in report_id:
+        raise HTTPException(status_code=400, detail="非法的报告 ID")
+    path = os.path.join(data_dir, "output", "logs", "imports", f"{report_id}.json")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="导入报告不存在")
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取导入报告失败: {str(e)}")
 
 
 @app.get("/api/config")

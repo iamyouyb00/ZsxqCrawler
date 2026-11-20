@@ -7,13 +7,15 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { MessageSquare, Crown, UserCog, RefreshCw, Trash2, Loader2, Download, Upload, HardDrive } from 'lucide-react';
-import { apiClient, Group, GroupStats, ImportPreview } from '@/lib/api';
+import { apiClient, Group, GroupStats, ImportPreview, ImportStrategy } from '@/lib/api';
 import { toast } from 'sonner';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import SafeImage from './SafeImage';
 import ImportGroupPreviewCard from './ImportGroupPreviewCard';
+import ImportStrategyPicker from './ImportStrategyPicker';
+import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
 import '../styles/group-selector.css';
 
@@ -46,7 +48,9 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [importPreviewing, setImportPreviewing] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('skip');
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+  const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const importInputRef = useRef<HTMLInputElement | null>(null);
   // 当前激活的来源筛选标签
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
@@ -330,7 +334,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
       setImportPreview(preview);
       setImportDialogOpen(true);
       if (preview.conflicts.length > 0) {
-        toast.warning('导入包中存在已本地存在的社群，请先删除后再导入');
+        toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -345,8 +349,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     if (!importFile || importing || !importPreview?.can_import) return;
     setImporting(true);
     try {
-      const result = await apiClient.confirmImportArchive(importFile);
-      toast.success(result.message || '导入成功');
+      const result = await apiClient.confirmImportArchive(importFile, importStrategy);
+      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`);
       setImportDialogOpen(false);
       setImportFile(null);
       setImportPreview(null);
@@ -632,6 +636,14 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </p>
             </div>
             <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => setReportDialogOpen(true)}
+                className="flex items-center gap-2"
+              >
+                导入报告
+              </Button>
               <input
                 ref={importInputRef}
                 type="file"
@@ -775,7 +787,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
           <DialogHeader>
             <DialogTitle>确认导入数据包</DialogTitle>
             <DialogDescription>
-              导入前请确认压缩包中的导出时间、数据大小和社群列表。已存在的社群不会被覆盖。
+              导入前请确认导出时间、数据大小和社群列表。同 ID 社群可选择跳过、合并或替换。
             </DialogDescription>
           </DialogHeader>
           {importPreview && (
@@ -798,20 +810,27 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </div>
 
               {importPreview.conflicts.length > 0 && (
-                <div className="rounded-lg border border-destructive/30 bg-destructive/5 p-3">
-                  <div className="text-sm font-medium text-destructive mb-1">存在冲突，无法导入</div>
+                <div className="rounded-lg border border-amber-500/30 bg-amber-50 p-3">
+                  <div className="text-sm font-medium text-amber-700 mb-1">检测到同 ID 社群</div>
                   <div className="text-xs text-muted-foreground">
-                    以下社群的本地文件夹已存在，请先删除已有本地数据后再导入。
+                    以下社群本地已有数据，可选择跳过、合并或替换。替换前会自动备份。
                   </div>
                   <div className="mt-2 flex flex-wrap gap-1.5">
                     {importPreview.conflicts.map((conflict) => (
-                      <Badge key={conflict.group_id} variant="destructive">
+                      <Badge key={conflict.group_id} variant="outline">
                         ID: {conflict.group_id}
                       </Badge>
                     ))}
                   </div>
                 </div>
               )}
+
+              <ImportStrategyPicker
+                value={importStrategy}
+                onChange={setImportStrategy}
+                hasConflicts={importPreview.conflicts.length > 0}
+                disabled={importing}
+              />
 
               <div className="rounded-lg border border-border">
                 <div className="px-3 py-2 text-sm font-medium border-b border-border">
@@ -853,6 +872,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ImportReportDialog open={reportDialogOpen} onOpenChange={setReportDialogOpen} />
 
       {/* 全屏导航加载遮罩：点击群组卡片后立即显示，给用户即时反馈，
           避免详情页首屏 chunk 下载或后端 /api/groups 请求时出现"无反应"的错觉。 */}
