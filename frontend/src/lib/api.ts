@@ -328,6 +328,14 @@ export interface ScheduleSettings {
   group_ids: string[];
   run_crawl: boolean;
   run_download: boolean;
+  keep_logs: boolean;
+}
+
+export interface ScheduleRunLog {
+  at: string;
+  window: string;
+  result: string;
+  lines: string[];
 }
 
 export interface ScheduleStatus {
@@ -336,7 +344,9 @@ export interface ScheduleStatus {
   next_run_at: string | null;
   last_run_at: string | null;
   runs_today: number;
+  runs_total: number;
   last_message: string;
+  logs: ScheduleRunLog[];
 }
 
 export interface ExportProgress {

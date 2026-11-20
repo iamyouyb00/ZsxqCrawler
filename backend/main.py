@@ -422,6 +422,7 @@ class ScheduleSettingsRequest(BaseModel):
     group_ids: List[str] = Field(default_factory=list, description="要定时的群组ID，空表示全部本地群")
     run_crawl: bool = Field(default=True, description="是否采集")
     run_download: bool = Field(default=True, description="是否下载")
+    keep_logs: bool = Field(default=True, description="是否保留每次采集的日志")
 
 
 class ColumnsSettingsRequest(BaseModel):
@@ -2409,6 +2410,7 @@ async def update_schedule_settings(request: ScheduleSettingsRequest):
             group_ids=[str(gid).strip() for gid in request.group_ids if str(gid).strip()],
             run_crawl=request.run_crawl,
             run_download=request.run_download,
+            keep_logs=request.keep_logs,
         )
         if _schedule_manager:
             saved = _schedule_manager.update_settings(settings)
@@ -3082,41 +3084,50 @@ def _scheduled_target_groups(settings: ScheduleSettings) -> List[str]:
     return [str(gid) for gid in scan_local_groups()]
 
 
-def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool) -> None:
+def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool, window: str = "手动触发") -> None:
     """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。"""
+    run_lines: List[str] = []
+
+    def emit(message: str) -> None:
+        run_lines.append(message)
+        add_task_log(task_id, message)
+
+    completed_groups = 0
+    failed_items = 0
     try:
         update_task(task_id, "running", "定时任务开始执行")
+        emit(f"⏰ 定时任务开始（{window}），共 {len(group_ids)} 个群组")
         for group_id in group_ids:
             if is_task_stopped(task_id):
-                add_task_log(task_id, "🛑 定时任务已停止")
+                emit("🛑 定时任务已停止")
                 return
-            add_task_log(task_id, f"⏰ 定时处理群组 {group_id}")
+            emit(f"⏰ 定时处理群组 {group_id}")
 
             if run_crawl:
                 if is_task_stopped(task_id):
                     return
-                add_task_log(task_id, f"  ├ 采集最新记录 (群组 {group_id})")
+                emit(f"  ├ 采集最新记录 (群组 {group_id})")
                 try:
                     cookie = get_cookie_for_group(group_id)
                     path_manager = get_db_path_manager()
                     db_path = path_manager.get_topics_db_path(group_id)
                     crawler = ZSXQInteractiveCrawler(
                         cookie, group_id, db_path,
-                        lambda message: add_task_log(task_id, f"  [采集] {message}"),
+                        lambda message: emit(f"  [采集] {message}"),
                     )
                     crawler.stop_check_func = lambda: is_task_stopped(task_id)
                     result = crawler.crawl_latest_until_complete()
-                    add_task_log(
-                        task_id,
-                        f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}",
+                    emit(
+                        f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}"
                     )
                 except Exception as exc:
-                    add_task_log(task_id, f"  └ ❌ 采集失败: {exc}")
+                    failed_items += 1
+                    emit(f"  └ ❌ 采集失败: {exc}")
 
             if run_download:
                 if is_task_stopped(task_id):
                     return
-                add_task_log(task_id, f"  ├ 收集并下载文件 (群组 {group_id})")
+                emit(f"  ├ 收集并下载文件 (群组 {group_id})")
                 try:
                     # 先增量收集文件列表，再下载待下载文件
                     cookie = get_cookie_for_group(group_id)
@@ -3125,27 +3136,40 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     path_manager = get_db_path_manager()
                     db_path = path_manager.get_files_db_path(group_id)
                     downloader = ZSXQFileDownloader(cookie, group_id, db_path)
-                    downloader.log_callback = lambda message: add_task_log(task_id, f"  [下载] {message}")
+                    downloader.log_callback = lambda message: emit(f"  [下载] {message}")
                     downloader.stop_check_func = lambda: is_task_stopped(task_id)
                     file_downloader_instances[task_id] = downloader
                     try:
                         downloader.collect_incremental_files()
                         if not is_task_stopped(task_id):
                             result = downloader.download_files_from_database(status_filter='pending')
-                            add_task_log(task_id, f"  └ 下载完成：{result}")
+                            emit(f"  └ 下载完成：{result}")
                     finally:
                         if task_id in file_downloader_instances:
                             del file_downloader_instances[task_id]
                 except Exception as exc:
-                    add_task_log(task_id, f"  └ ❌ 下载失败: {exc}")
+                    failed_items += 1
+                    emit(f"  └ ❌ 下载失败: {exc}")
 
+            completed_groups += 1
+
+        result_summary = f"完成 {completed_groups}/{len(group_ids)} 个群组"
+        if failed_items:
+            result_summary += f"，{failed_items} 项失败"
+        emit(f"✅ 定时任务完成：{result_summary}")
         if _schedule_manager:
-            _schedule_manager.mark_run()
+            _schedule_manager.mark_run(window=window, result=result_summary, lines=run_lines)
         update_task(task_id, "completed", "定时任务完成")
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 定时任务失败: {e}")
             update_task(task_id, "failed", f"定时任务失败: {e}")
+            if _schedule_manager:
+                _schedule_manager.mark_run(
+                    window=window,
+                    result=f"失败: {e}",
+                    lines=run_lines + [f"❌ 定时任务失败: {e}"],
+                )
 
 
 def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> None:
@@ -3173,6 +3197,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> None
             group_ids,
             settings.run_crawl,
             settings.run_download,
+            window_key,
         )
     )
 

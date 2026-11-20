@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } = require("electron");
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
@@ -6,6 +6,7 @@ const http = require("http");
 
 let backendProcess = null;
 let mainWindow = null;
+let tray = null;
 let backendPort = 8208;
 let staticServer = null;
 let staticServerPort = 0;
@@ -170,6 +171,60 @@ function buildApplicationMenu() {
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** 选择可用的托盘图标：静态导出产物优先，兼容开发环境源码目录 */
+function getTrayIconPath() {
+  const candidates = [
+    path.join(__dirname, "../frontend/out/favicon.ico"),
+    path.join(__dirname, "../frontend/src/app/favicon.ico"),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+/** 从系统托盘恢复主窗口，并恢复任务栏图标 */
+function restoreMainWindow() {
+  if (!mainWindow) {
+    void createWindow();
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.setSkipTaskbar(false);
+  mainWindow.focus();
+}
+
+/** 最小化时把主窗口隐藏到系统托盘，并移除任务栏图标 */
+function hideWindowToTray() {
+  if (!mainWindow) return;
+  mainWindow.setSkipTaskbar(true);
+  mainWindow.hide();
+}
+
+/** 创建系统托盘图标与右键菜单（英文，与原生菜单语言保持一致） */
+function createTray() {
+  if (tray) return;
+  try {
+    tray = new Tray(getTrayIconPath());
+    tray.setToolTip("知识星球数据采集器");
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { label: "Show Window", click: () => restoreMainWindow() },
+        { type: "separator" },
+        { label: "Quit", click: () => app.quit() },
+      ])
+    );
+    tray.on("click", () => {
+      if (mainWindow && mainWindow.isVisible()) {
+        hideWindowToTray();
+      } else {
+        restoreMainWindow();
+      }
+    });
+  } catch (e) {
+    console.error(`创建系统托盘失败: ${e.message}`);
+    tray = null;
+  }
 }
 
 function getBackendExecutable() {
@@ -402,7 +457,7 @@ async function createWindow() {
       contextIsolation: true,
       preload: path.join(__dirname, "preload.js"),
     },
-    icon: path.join(__dirname, "../assets/icon.png"),
+    icon: getTrayIconPath(),
     title: "知识星球数据采集器",
   });
 
@@ -420,6 +475,11 @@ async function createWindow() {
     const port = await startStaticServer();
     await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
   }
+
+  mainWindow.on("minimize", (event) => {
+    event.preventDefault();
+    hideWindowToTray();
+  });
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -462,16 +522,13 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    restoreMainWindow();
   });
 
   app.whenReady().then(async () => {
     try {
       buildApplicationMenu();
+      createTray();
       killExistingBackends();
       migrateLegacyData();
       await startBackend();
@@ -490,6 +547,10 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  if (tray) {
+    tray.destroy();
+    tray = null;
+  }
   stopAll();
 });
 
@@ -503,7 +564,9 @@ process.on("exit", () => {
 
 app.on("activate", () => {
   if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow();
+    void createWindow();
+  } else {
+    restoreMainWindow();
   }
 });
 

@@ -6,12 +6,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 import random
 import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, time, timedelta
 from typing import Any, Callable, Dict, List, Optional
+
+# 面板最多展示的采集日志条数（超出后丢弃最旧的，防止文件无限增长）
+MAX_RUN_LOGS = 100
+# 采集日志保留天数，超过该天数的日志自动清理
+LOG_RETENTION_DAYS = 7
 
 try:
     import tomllib
@@ -42,11 +48,25 @@ class ScheduleSettings:
     group_ids: List[str] = field(default_factory=list)
     run_crawl: bool = True
     run_download: bool = True
+    keep_logs: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         data["windows"] = [w.to_dict() for w in self.windows]
         return data
+
+
+@dataclass
+class RunLog:
+    """一次定时采集的记录，与次数一一对应。"""
+
+    at: str
+    window: str = ""
+    result: str = ""
+    lines: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass
@@ -56,10 +76,34 @@ class ScheduleStatus:
     next_run_at: Optional[str] = None
     last_run_at: Optional[str] = None
     runs_today: int = 0
+    runs_total: int = 0
     last_message: str = ""
+    logs: List[RunLog] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["logs"] = [log.to_dict() for log in self.logs]
+        return data
+
+
+def _parse_log_at(value: str) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(value))
+    except (ValueError, TypeError):
+        return None
+
+
+def prune_expired_logs(logs: List[RunLog], now: Optional[datetime] = None) -> List[RunLog]:
+    """丢弃超过保留期的采集日志；时间无法解析的记录按过期处理。"""
+    reference = now or datetime.now()
+    cutoff = reference - timedelta(days=LOG_RETENTION_DAYS)
+    kept: List[RunLog] = []
+    for log in logs:
+        at = _parse_log_at(log.at)
+        if at is None or at.replace(tzinfo=None) < cutoff.replace(tzinfo=None):
+            continue
+        kept.append(log)
+    return kept[-MAX_RUN_LOGS:]
 
 
 def _normalize_hhmm(value: str) -> str:
@@ -92,6 +136,32 @@ def _escape_toml_string(value: str) -> str:
 
 def get_schedule_config_path() -> str:
     return os.path.join(get_data_dir(), "schedule.toml")
+
+
+def get_run_history_path() -> str:
+    return os.path.join(get_data_dir(), "schedule_runs.json")
+
+
+def load_run_history() -> Dict[str, Any]:
+    """读取采集次数与日志；文件不存在或损坏时返回空结构。"""
+    path = get_run_history_path()
+    if not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_run_history(data: Dict[str, Any]) -> None:
+    path = get_run_history_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
 
 
 def load_schedule_settings() -> ScheduleSettings:
@@ -141,6 +211,7 @@ def load_schedule_settings() -> ScheduleSettings:
         group_ids=[str(item).strip() for item in group_ids if str(item).strip()],
         run_crawl=as_bool("run_crawl", True),
         run_download=as_bool("run_download", True),
+        keep_logs=as_bool("keep_logs", True),
     )
 
 
@@ -159,6 +230,7 @@ def save_schedule_settings(settings: ScheduleSettings) -> None:
         f"interval_max = {max_val}",
         f"run_crawl = {'true' if settings.run_crawl else 'false'}",
         f"run_download = {'true' if settings.run_download else 'false'}",
+        f"keep_logs = {'true' if settings.keep_logs else 'false'}",
         "group_ids = [" + ", ".join(f'"{_escape_toml_string(str(g))}"' for g in settings.group_ids) + "]",
         "",
     ]
@@ -183,7 +255,28 @@ class ScheduleManager:
         self._trigger = trigger
         self._log = logger or (lambda message: None)
         self._settings = load_schedule_settings()
-        self._status = ScheduleStatus()
+        # 重启后立即反映持久化的启用状态与采集历史，避免前端在首个调度周期前显示“已停止”
+        history = load_run_history()
+        today = datetime.now().date().isoformat()
+        history_date = str(history.get("date") or "")
+        logs: List[RunLog] = []
+        for item in (history.get("logs") or [])[:MAX_RUN_LOGS]:
+            if isinstance(item, dict):
+                logs.append(
+                    RunLog(
+                        at=str(item.get("at") or ""),
+                        window=str(item.get("window") or ""),
+                        result=str(item.get("result") or ""),
+                        lines=[str(line) for line in (item.get("lines") or [])],
+                    )
+                )
+        logs = prune_expired_logs(logs)
+        self._status = ScheduleStatus(
+            running=self._settings.enabled,
+            runs_today=int(history.get("runs_today", 0)) if history_date == today else 0,
+            runs_total=int(history.get("runs_total", 0)),
+            logs=logs,
+        )
         self._lock = threading.Lock()
         self._task: Optional[Any] = None
         self._stop_event: Optional[Any] = None
@@ -200,11 +293,21 @@ class ScheduleManager:
                 group_ids=list(self._settings.group_ids),
                 run_crawl=self._settings.run_crawl,
                 run_download=self._settings.run_download,
+                keep_logs=self._settings.keep_logs,
             )
 
     def status(self) -> ScheduleStatus:
         with self._lock:
-            return ScheduleStatus(**asdict(self._status))
+            return ScheduleStatus(
+                running=self._status.running,
+                active_window=self._status.active_window,
+                next_run_at=self._status.next_run_at,
+                last_run_at=self._status.last_run_at,
+                runs_today=self._status.runs_today,
+                runs_total=self._status.runs_total,
+                last_message=self._status.last_message,
+                logs=[RunLog(**asdict(log)) for log in self._status.logs],
+            )
 
     def update_settings(self, settings: ScheduleSettings) -> Dict[str, Any]:
         settings.interval_min = max(1, min(settings.interval_min, settings.interval_max))
@@ -222,6 +325,10 @@ class ScheduleManager:
             return
         import asyncio
 
+        # 启动时把清理后的日志写回磁盘，确保一周外的记录被真正删除
+        with self._lock:
+            self._status.logs = prune_expired_logs(self._status.logs)
+            self._persist_history_locked()
         self._stop_event = asyncio.Event()
         self._task = asyncio.create_task(self._loop(), name="schedule-manager")
 
@@ -262,12 +369,17 @@ class ScheduleManager:
 
         assert self._stop_event is not None
         self._log("定时调度器已启动")
+        first_pass = True
         while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=20)
-                break
-            except asyncio.TimeoutError:
-                pass
+            # 重启后先立即评估一次，让状态/时段/下次触发时间无需等待首个 20s 周期
+            if first_pass:
+                first_pass = False
+            else:
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=20)
+                    break
+                except asyncio.TimeoutError:
+                    pass
 
             try:
                 settings = self.settings()
@@ -282,9 +394,11 @@ class ScheduleManager:
 
                 now = datetime.now()
                 if now.date() != self._runs_date:
-                    self._runs_date = now.date()
                     with self._lock:
+                        self._runs_date = now.date()
                         self._status.runs_today = 0
+                        self._status.logs = prune_expired_logs(self._status.logs, now)
+                        self._persist_history_locked()
 
                 window = self._current_window(now)
                 if not window:
@@ -329,6 +443,42 @@ class ScheduleManager:
                 self._status.last_message = f"触发失败: {exc}"
             self._log(f"❌ 定时触发失败: {exc}")
 
-    def mark_run(self) -> None:
+    def mark_run(
+        self,
+        window: str = "",
+        result: str = "",
+        lines: Optional[List[str]] = None,
+    ) -> None:
+        """记录一次采集完成：总/今日次数 +1，开启保留日志时追加一条对应记录。"""
+        now = datetime.now()
         with self._lock:
+            if now.date() != self._runs_date:
+                self._runs_date = now.date()
+                self._status.runs_today = 0
             self._status.runs_today += 1
+            self._status.runs_total += 1
+            if self._settings.keep_logs:
+                self._status.logs.append(
+                    RunLog(
+                        at=now.isoformat(timespec="seconds"),
+                        window=window,
+                        result=result,
+                        lines=list(lines or []),
+                    )
+                )
+                self._status.logs = prune_expired_logs(self._status.logs, now)
+            self._persist_history_locked()
+
+    def _persist_history_locked(self) -> None:
+        """在持有 self._lock 时把次数与日志写入磁盘。"""
+        try:
+            save_run_history(
+                {
+                    "date": self._runs_date.isoformat(),
+                    "runs_today": self._status.runs_today,
+                    "runs_total": self._status.runs_total,
+                    "logs": [log.to_dict() for log in self._status.logs],
+                }
+            )
+        except Exception as exc:
+            self._log(f"保存采集记录失败: {exc}")

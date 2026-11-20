@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS: ScheduleSettings = {
   group_ids: [],
   run_crawl: true,
   run_download: true,
+  keep_logs: true,
 };
 
 export default function SchedulePanel({ groups: groupsProp, embedded = false }: SchedulePanelProps) {
@@ -151,7 +152,8 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <span>状态：<Badge variant={status?.running ? 'secondary' : 'outline'}>{status?.running ? '运行中' : '已停止'}</Badge></span>
             <span>当前时段：{status?.active_window || '-'}</span>
             <span>下次触发：{status?.next_run_at ? new Date(status.next_run_at).toLocaleString('zh-CN') : '-'}</span>
-            <span>今日已触发：{status?.runs_today ?? 0} 次</span>
+            <span>今日采集：{status?.runs_today ?? 0} 次</span>
+            <span>累计采集：{status?.runs_total ?? 0} 次</span>
             {status?.last_run_at && <span>上次触发：{new Date(status.last_run_at).toLocaleString('zh-CN')}</span>}
           </div>
 
@@ -249,7 +251,17 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 />
                 下载文件
               </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={settings.keep_logs}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, keep_logs: e.target.checked }))}
+                  className="h-4 w-4 accent-emerald-600"
+                />
+                保留采集日志
+              </label>
             </div>
+            <p className="text-xs text-muted-foreground">开启后每次采集会记录一条日志并在此打印，次数与日志逐条对应；关闭后不再新增日志。</p>
           </div>
 
           <div className="space-y-2">
@@ -278,6 +290,39 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
               })}
             </div>
           </div>
+
+          {settings.keep_logs && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <Label>采集日志（最近 {status?.logs?.length ?? 0} 条）</Label>
+                <span className="text-xs text-muted-foreground">
+                  今日 {status?.runs_today ?? 0} 次 / 累计 {status?.runs_total ?? 0} 次
+                </span>
+              </div>
+              <div className="max-h-64 space-y-2 overflow-y-auto rounded-lg border border-border bg-muted/30 p-3">
+                {!status?.logs?.length && (
+                  <p className="text-xs text-muted-foreground">暂无采集日志，定时任务执行后会显示在这里。</p>
+                )}
+                {status?.logs?.map((log, index) => (
+                  <div key={`${log.at}-${index}`} className="rounded-md border border-border bg-background/60 p-2 text-xs">
+                    <div className="mb-1 flex flex-wrap items-center gap-2 font-medium">
+                      <span>{log.at ? new Date(log.at).toLocaleString('zh-CN') : '-'}</span>
+                      <Badge variant="outline">{log.window || '-'}</Badge>
+                      <span className="text-muted-foreground">{log.result}</span>
+                    </div>
+                    {log.lines?.length > 0 && (
+                      <pre className="mt-1 max-h-32 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                        {log.lines.join('\n')}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">
+                每完成一次采集记录一条日志，今日/累计次数与日志条数一一对应；日志最多保留最近一周，一周外自动清理。
+              </p>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
             <Button onClick={() => void handleSave()} disabled={saving}>
