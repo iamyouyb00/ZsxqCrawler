@@ -62,6 +62,7 @@ from . import accounts_sql_manager as accounts_sql_module
 from . import account_info_db as account_info_module
 from . import image_cache_manager as image_cache_module
 from .image_cache_manager import get_image_cache_manager
+from . import image_blob_store as image_blob_module
 # 使用SQL账号管理器
 from .accounts_sql_manager import get_accounts_sql_manager
 from .account_info_db import get_account_info_db
@@ -2443,6 +2444,22 @@ async def run_schedule_now():
     return {"task_id": task_id, "message": "定时任务已创建", "success": True}
 
 
+@app.post("/api/schedule/skip-current")
+async def skip_current_schedule_session():
+    """停止当日当前时段的定时采集（下一时段自动恢复）。"""
+    try:
+        if _schedule_manager is None:
+            raise HTTPException(status_code=400, detail="定时调度器未启动")
+        skipped = _schedule_manager.skip_current_session()
+        if not skipped:
+            raise HTTPException(status_code=400, detail="当前不在定时时段内")
+        return {"success": True, "window": skipped, "message": f"已停止本时段采集（{skipped}，当日有效）"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"停止本时段采集失败: {str(e)}")
+
+
 @app.delete("/api/local-data/reset")
 async def reset_all_local_data():
     try:
@@ -2953,6 +2970,7 @@ def run_crawl_historical_task(task_id: str, group_id: str, pages: int, per_page:
             return
 
         add_task_log(task_id, f"✅ 获取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
+        trigger_auto_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", "历史数据爬取完成", result)
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -3154,6 +3172,8 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     emit(f"  └ ❌ 下载失败: {exc}")
 
             completed_groups += 1
+            # 本群组采集完成后触发图片入库（防重由 trigger 内部保证）
+            trigger_auto_image_backfill(group_id, log_callback=emit)
 
         result_summary = f"完成 {completed_groups}/{len(group_ids)} 个群组"
         if failed_items:
@@ -3764,6 +3784,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tas
 
                 add_task_log(task_id, f"🎉 全量爬取完成！")
                 add_task_log(task_id, f"📊 最终统计: 新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}, 总页数: {result.get('pages', 0)}")
+                trigger_auto_image_backfill(group_id, source_task_id=task_id)
                 update_task(task_id, "completed", "全量爬取完成", result)
             except Exception as e:
                 add_task_log(task_id, f"❌ 全量爬取失败: {str(e)}")
@@ -3828,6 +3849,7 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, back
                     return
 
                 add_task_log(task_id, f"✅ 增量爬取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
+                trigger_auto_image_backfill(group_id, source_task_id=task_id)
                 update_task(task_id, "completed", "增量爬取完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
@@ -3899,6 +3921,7 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
                     return
 
                 add_task_log(task_id, f"✅ 获取最新记录完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
+                trigger_auto_image_backfill(group_id, source_task_id=task_id)
                 update_task(task_id, "completed", "获取最新记录完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
@@ -5112,9 +5135,44 @@ async def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"根据标签获取话题失败: {str(e)}")
 
+def _backfill_blob_from_url(url: str, group_id: str, raw: bytes, content_type: str) -> None:
+    """按 URL 把代理获取到的图片回填进数据库（同步，供线程池调用）。"""
+    import sqlite3
+
+    if not group_id or not url or not raw:
+        return
+    try:
+        path_manager = get_db_path_manager()
+        db_paths = [
+            path_manager.get_topics_db_path(group_id),
+            path_manager.get_files_db_path(group_id),
+            path_manager.get_columns_db_path(group_id),
+        ]
+        for db_path in db_paths:
+            if not db_path or not os.path.isfile(db_path):
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(db_path, check_same_thread=False)
+                image_blob_module.migrate_images_columns(conn)
+                ids = image_blob_module.find_image_ids_by_url(conn, url)
+                if ids:
+                    image_blob_module.backfill_from_bytes(
+                        conn, [(image_id, raw, content_type) for image_id in ids]
+                    )
+                    break
+            except sqlite3.Error:
+                continue
+            finally:
+                if conn is not None:
+                    conn.close()
+    except Exception:
+        pass
+
+
 @app.get("/api/proxy-image")
 async def proxy_image(url: str, group_id: str = None):
-    """代理图片请求，支持本地缓存"""
+    """代理图片请求，支持本地缓存；访问过的图片顺带回填数据库 BLOB"""
     try:
         cache_manager = get_image_cache_manager(group_id)
 
@@ -5128,6 +5186,8 @@ async def proxy_image(url: str, group_id: str = None):
                 with open(cached_path, 'rb') as f:
                     content = f.read()
 
+                # 顺带回填数据库（不阻塞响应）
+                asyncio.create_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
                 return Response(
                     content=content,
                     media_type=content_type,
@@ -5147,6 +5207,8 @@ async def proxy_image(url: str, group_id: str = None):
             with open(cached_path, 'rb') as f:
                 content = f.read()
 
+            # 顺带回填数据库（不阻塞响应）
+            asyncio.create_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
             return Response(
                 content=content,
                 media_type=content_type,
@@ -5163,6 +5225,222 @@ async def proxy_image(url: str, group_id: str = None):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"代理图片失败: {str(e)}")
+
+
+@app.get("/api/groups/{group_id}/images/blob/{image_id}")
+async def get_image_blob(group_id: str, image_id: int):
+    """从数据库读取已入库的图片 BLOB。三个库按话题→文件→专栏查找。"""
+    import sqlite3
+
+    try:
+        path_manager = get_db_path_manager()
+        candidates = [
+            path_manager.get_topics_db_path(group_id),
+            path_manager.get_files_db_path(group_id),
+            path_manager.get_columns_db_path(group_id),
+        ]
+        for db_path in candidates:
+            if not db_path or not os.path.isfile(db_path):
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                result = image_blob_module.get_image(conn, image_id)
+                if result:
+                    content, content_type = result
+                    return Response(
+                        content=content,
+                        media_type=content_type,
+                        headers={
+                            "Cache-Control": "public, max-age=604800",
+                            "Access-Control-Allow-Origin": "*",
+                            "X-Image-Source": "DB",
+                        },
+                    )
+            except sqlite3.Error:
+                continue
+            finally:
+                if conn is not None:
+                    conn.close()
+        raise HTTPException(status_code=404, detail="图片未入库")
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取图片数据库失败: {str(e)}")
+
+
+@app.get("/api/groups/{group_id}/images/blob-stats")
+async def get_image_blob_stats(group_id: str):
+    """统计指定群组三个库的图片入库情况（不读取 BLOB 内容）。"""
+    import sqlite3
+
+    try:
+        path_manager = get_db_path_manager()
+        db_paths = {
+            "topics": path_manager.get_topics_db_path(group_id),
+            "files": path_manager.get_files_db_path(group_id),
+            "columns": path_manager.get_columns_db_path(group_id),
+        }
+        result: Dict[str, Any] = {}
+        for name, db_path in db_paths.items():
+            if not db_path or not os.path.isfile(db_path):
+                result[name] = {"total": 0, "stored": 0}
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                result[name] = image_blob_module.get_storage_stats(conn)
+            except sqlite3.Error:
+                result[name] = {"total": 0, "stored": 0}
+            finally:
+                if conn is not None:
+                    conn.close()
+        return result
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"统计图片入库失败: {str(e)}")
+
+
+def run_image_backfill_task(
+    task_id: str,
+    group_id: str,
+    use_local_cache: bool = True,
+    limit: int = 0,
+) -> None:
+    """后台任务：把群组三库中未入库的图片补进数据库 BLOB。"""
+    import sqlite3
+    from pathlib import Path
+
+    processed = 0
+    stored = 0
+    failed = 0
+    try:
+        update_task(task_id, "running", "开始图片入库")
+        path_manager = get_db_path_manager()
+        group_dir = Path(path_manager.get_group_data_dir(group_id))
+        images_dir = group_dir / "images"
+        cache_manager = get_image_cache_manager(group_id)
+        db_paths = [
+            ("topics", path_manager.get_topics_db_path(group_id)),
+            ("files", path_manager.get_files_db_path(group_id)),
+            ("columns", path_manager.get_columns_db_path(group_id)),
+        ]
+
+        BATCH = 50
+        for db_name, db_path in db_paths:
+            if not db_path or not os.path.isfile(db_path):
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(db_path, check_same_thread=False)
+                image_blob_module.migrate_images_columns(conn)
+                while True:
+                    if is_task_stopped(task_id):
+                        add_task_log(task_id, "🛑 图片入库任务已停止")
+                        return
+                    pending = image_blob_module.list_pending_images(conn, limit=BATCH)
+                    if not pending:
+                        break
+                    batch = []
+                    for image_id, url in pending:
+                        if is_task_stopped(task_id):
+                            break
+                        raw = None
+                        content_type = ""
+                        # 优先读本地缓存（按 URL 的 md5 匹配，避免误用失效缓存）
+                        if use_local_cache:
+                            cached = cache_manager.get_cached_path(url)
+                            if cached and cached.exists():
+                                try:
+                                    with open(cached, "rb") as fh:
+                                        raw = fh.read()
+                                    content_type = mimetypes.guess_type(str(cached))[0] or ""
+                                except OSError:
+                                    raw = None
+                        if raw is None:
+                            fetched = image_blob_module.fetch_url(url)
+                            if fetched:
+                                raw, content_type = fetched
+                        if raw:
+                            batch.append((image_id, raw, content_type))
+                        else:
+                            failed += 1
+                        processed += 1
+                        if limit and processed >= limit:
+                            break
+                    if batch:
+                        stats_result = image_blob_module.backfill_from_bytes(conn, batch)
+                        stored += stats_result["stored"]
+                    add_task_log(
+                        task_id,
+                        f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}",
+                    )
+                    if limit and processed >= limit:
+                        break
+            except Exception as exc:
+                add_task_log(task_id, f"❌ [{db_name}] 处理失败: {exc}")
+                failed += 1
+            finally:
+                if conn is not None:
+                    conn.close()
+            if limit and processed >= limit:
+                break
+
+        add_task_log(task_id, f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}")
+        update_task(task_id, "completed", f"图片入库完成：{stored} 张")
+    except Exception as e:
+        if not is_task_stopped(task_id):
+            add_task_log(task_id, f"❌ 图片入库任务失败: {e}")
+            update_task(task_id, "failed", f"图片入库任务失败: {e}")
+
+
+# 图片入库任务防重：每个群组同时最多一个，避免采集频繁触发时堆叠线程
+_auto_backfill_lock = threading.Lock()
+_auto_backfill_active: set = set()
+
+
+def trigger_auto_image_backfill(
+    group_id: str,
+    source_task_id: str = "",
+    log_callback=None,
+    label: str = "采集后自动",
+) -> Optional[str]:
+    """在独立线程触发图片入库；该群已有入库任务在跑时跳过。返回任务ID或None。"""
+    with _auto_backfill_lock:
+        if group_id in _auto_backfill_active:
+            return None
+        _auto_backfill_active.add(group_id)
+
+    def emit(message: str) -> None:
+        if log_callback:
+            log_callback(message)
+        elif source_task_id:
+            add_task_log(source_task_id, message)
+
+    def runner() -> None:
+        try:
+            task_id = create_task("image_backfill", f"图片入库 ({group_id}，{label})")
+            emit(f"🖼️ {label}启动图片入库任务: {task_id}")
+            run_image_backfill_task(task_id, group_id, True, 0)
+        finally:
+            with _auto_backfill_lock:
+                _auto_backfill_active.discard(group_id)
+
+    threading.Thread(target=runner, daemon=True, name=f"image-backfill-{group_id}").start()
+    return "pending"
+
+
+@app.post("/api/groups/{group_id}/images/backfill")
+async def backfill_image_blobs(group_id: str):
+    """启动把群组历史图片补入数据库的后台任务。"""
+    try:
+        started = trigger_auto_image_backfill(group_id, label="手动")
+        if not started:
+            raise HTTPException(status_code=409, detail="该群组已有图片入库任务在运行")
+        return {"message": "图片入库任务已创建"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建图片入库任务失败: {str(e)}")
 
 
 @app.get("/api/cache/images/info/{group_id}")
@@ -6344,6 +6622,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
             if not end_time_param or (last_time_dt_in_page and last_time_dt_in_page < start_dt):
                 break
 
+        trigger_auto_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", "时间区间爬取完成", total_stats)
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -7162,6 +7441,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         
         skipped_info = f", 跳过 {skipped_count} 篇" if skipped_count > 0 else ""
         result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇新文章{skipped_info}, {files_count} 个文件, {videos_count} 个视频"
+        trigger_auto_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", result_msg)
         
     except Exception as e:

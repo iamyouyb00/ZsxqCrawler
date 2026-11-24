@@ -81,6 +81,7 @@ class ScheduleStatus:
     last_message: str = ""
     session_runs: int = 0
     session_done: bool = False
+    session_skipped: bool = False
     logs: List[RunLog] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -276,6 +277,8 @@ class ScheduleManager:
                     )
                 )
         logs = prune_expired_logs(logs)
+        # 已手动停止的时段实例（含日期），重启后仍保持跳过，次日新实例自动失效
+        self._skipped_sessions = set(str(item) for item in (history.get("skipped_sessions") or []))
         self._status = ScheduleStatus(
             running=self._settings.enabled,
             runs_today=int(history.get("runs_today", 0)) if history_date == today else 0,
@@ -315,6 +318,7 @@ class ScheduleManager:
                 last_message=self._status.last_message,
                 session_runs=self._status.session_runs,
                 session_done=self._status.session_done,
+                session_skipped=self._status.session_skipped,
                 logs=[RunLog(**asdict(log)) for log in self._status.logs],
             )
 
@@ -332,6 +336,29 @@ class ScheduleManager:
             self._status.session_done = False
             self._status.last_message = "配置已更新"
         return settings.to_dict()
+
+    def skip_current_session(self) -> Optional[str]:
+        """停止当前时段当日采集（用户手动）。返回被跳过的时段描述，非时段内返回 None。
+
+        跳过的时段实例含日期标识，重启后仍有效，次日新时段自动恢复。
+        """
+        now = datetime.now()
+        window = self._current_window(now)
+        if not window:
+            return None
+        session_key = self._window_session_key(window, now)
+        key = f"{window.start}-{window.end}"
+        with self._lock:
+            self._skipped_sessions.add(session_key)
+            self._active_session_key = session_key
+            self._status.active_window = key
+            self._status.session_skipped = True
+            self._status.session_done = True
+            self._status.next_run_at = None
+            self._status.last_message = f"已停止本时段采集（{key}，当日有效）"
+            self._persist_history_locked()
+        self._log(f"⏹ 手动停止本时段采集：{key}")
+        return key
 
     def start(self) -> None:
         if self._task and not self._task.done():
@@ -432,6 +459,12 @@ class ScheduleManager:
                 self._runs_date = now.date()
                 self._status.runs_today = 0
                 self._status.logs = prune_expired_logs(self._status.logs, now)
+                # 清理过期的跳过标记（跨午夜时段可能归属昨日，故保留今明两日）
+                keep_days = {(now.date() - timedelta(days=1)).isoformat(), now.date().isoformat(), (now.date() + timedelta(days=1)).isoformat()}
+                self._skipped_sessions = {
+                    item for item in self._skipped_sessions
+                    if any(item.endswith(f"@{day}") for day in keep_days)
+                }
                 self._persist_history_locked()
 
         window = self._current_window(now)
@@ -456,7 +489,13 @@ class ScheduleManager:
                 self._next_run_by_window.clear()
                 self._status.session_runs = 0
                 self._status.session_done = False
+                self._status.session_skipped = session_key in self._skipped_sessions
                 self._status.next_run_at = None
+
+            if self._status.session_skipped:
+                # 本时段被手动停止（当日有效），不再采集
+                self._status.next_run_at = None
+                return
 
             if self._status.session_done:
                 # 本时段已达到配置次数，停止本次采集，等待下一个时段自动复位
@@ -544,6 +583,7 @@ class ScheduleManager:
                     "runs_today": self._status.runs_today,
                     "runs_total": self._status.runs_total,
                     "logs": [log.to_dict() for log in self._status.logs],
+                    "skipped_sessions": sorted(self._skipped_sessions),
                 }
             )
         except Exception as exc:

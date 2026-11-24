@@ -18,6 +18,9 @@ import shutil
 import sqlite3
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set
 
+# 导入时不搬运图片二进制列：图片 BLOB 由入库任务按需生成，避免导入包覆盖本地已入库图片
+IMAGE_BLOB_EXCLUDE_COLUMNS = ("image_data", "stored_hash", "stored_size", "compression", "oversized", "stored_at")
+
 
 CURRENT_SCHEMA_VERSION = 2
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
@@ -200,9 +203,16 @@ def _insert_missing(
     table: str,
     keys: Sequence[str],
     extra_where: str = "",
+    exclude_columns: Optional[Sequence[str]] = None,
 ) -> int:
-    """从 src.<table> 插入 main.<table> 中不存在的行。"""
+    """从 src.<table> 插入 main.<table> 中不存在的行。
+
+    exclude_columns 用于排除大 BLOB 列（如 images.image_data），避免整批二进制
+    经 SQL 搬运；图片 BLOB 由专门的入库任务按需生成，不随导入包覆盖。
+    """
     columns = _common_columns(conn, table)
+    excluded = set(exclude_columns or ())
+    columns = [column for column in columns if column not in excluded]
     if not columns or any(key not in columns for key in keys):
         return 0
 
@@ -341,7 +351,9 @@ def merge_topic_db(src_path: str, dst_path: str, group_id: str, report: Dict[str
 
         # 业务主键表按 ID 补缺失。
         report["groups"]["comments"] = _insert_missing(conn, "comments", ["comment_id"])
-        report["groups"]["images"] = _insert_missing(conn, "images", ["image_id"])
+        report["groups"]["images"] = _insert_missing(
+            conn, "images", ["image_id"], exclude_columns=IMAGE_BLOB_EXCLUDE_COLUMNS
+        )
 
         try:
             conn.execute(
@@ -395,11 +407,10 @@ def merge_file_db(
         ):
             report["files"][table] = merge_auto_table(conn, table, AUTO_TABLE_KEYS[table])
 
-        for table, key in (
-            ("comments", "comment_id"),
-            ("images", "image_id"),
-        ):
-            report["files"][table] = _insert_missing(conn, table, [key])
+        report["files"]["comments"] = _insert_missing(conn, "comments", ["comment_id"])
+        report["files"]["images"] = _insert_missing(
+            conn, "images", ["image_id"], exclude_columns=IMAGE_BLOB_EXCLUDE_COLUMNS
+        )
 
         conn.commit()
         report["files_before"] = len(existing_files)
@@ -421,7 +432,9 @@ def merge_columns_db(src_path: str, dst_path: str, report: Dict[str, Any]) -> No
             "column_topics": _insert_missing(conn, "column_topics", ["topic_id", "column_id"]),
             "topic_owners": _insert_missing(conn, "topic_owners", ["topic_id", "owner_type"]),
             "comments": _insert_missing(conn, "comments", ["comment_id"]),
-            "images": _insert_missing(conn, "images", ["image_id"]),
+            "images": _insert_missing(
+                conn, "images", ["image_id"], exclude_columns=IMAGE_BLOB_EXCLUDE_COLUMNS
+            ),
             "files": _insert_missing(conn, "files", ["file_id"]),
             "videos": _insert_missing(conn, "videos", ["video_id"]),
         }

@@ -1,13 +1,18 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from PyInstaller.utils.hooks import collect_all
+
 block_cipher = None
+
+# Pillow 含 C 扩展与资源文件，需整体收集，避免打包后 WebP 压缩失败
+pil_datas, pil_binaries, pil_hiddenimports = collect_all('PIL')
 
 
 a = Analysis(
     ['../main.py'],
     pathex=['..'],
-    binaries=[],
-    datas=[],
+    binaries=pil_binaries,
+    datas=pil_datas,
     hiddenimports=[
         'uvicorn.logging',
         'uvicorn.loops',
@@ -34,6 +39,10 @@ a = Analysis(
         'backend.accounts_sql_manager',
         'backend.account_info_db',
         'backend.image_cache_manager',
+        'backend.image_blob_store',
+        'PIL',
+        'PIL.Image',
+        'PIL.ImageOps',
         'backend.zsxq_columns_database',
         'backend.logger_config',
         'backend.zsxq_retry',
@@ -41,7 +50,7 @@ a = Analysis(
         'backend.zsxq_markdown_exporter',
         'backend.zsxq_file_downloader',
         'backend.packaged_path',
-    ],
+    ] + pil_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

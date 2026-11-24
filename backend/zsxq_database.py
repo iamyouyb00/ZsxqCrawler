@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
+from .image_blob_store import migrate_images_columns
+
 
 class ZSXQDatabase:
     """知识星球数据库管理器"""
@@ -255,7 +257,12 @@ class ZSXQDatabase:
         ''')
 
         self.conn.commit()
-    
+        # 图片 BLOB 入库列迁移（幂等）
+        try:
+            migrate_images_columns(self.conn)
+        except sqlite3.Error:
+            pass
+
     def import_topic_data(self, topic_data: Dict[str, Any]) -> bool:
         """导入话题数据到数据库"""
         try:
@@ -740,11 +747,27 @@ class ZSXQDatabase:
         beijing_tz = timezone(timedelta(hours=8))
         current_time = datetime.now(beijing_tz).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
         
+        # ON CONFLICT DO UPDATE 只更新元数据列，保留已入库的 BLOB（INSERT OR REPLACE 会抹掉 BLOB）
         self.cursor.execute('''
-            INSERT OR REPLACE INTO images 
+            INSERT INTO images 
             (image_id, topic_id, comment_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
              large_url, large_width, large_height, original_url, original_width, original_height, original_size, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(image_id) DO UPDATE SET
+                topic_id=excluded.topic_id,
+                comment_id=excluded.comment_id,
+                type=excluded.type,
+                thumbnail_url=excluded.thumbnail_url,
+                thumbnail_width=excluded.thumbnail_width,
+                thumbnail_height=excluded.thumbnail_height,
+                large_url=excluded.large_url,
+                large_width=excluded.large_width,
+                large_height=excluded.large_height,
+                original_url=excluded.original_url,
+                original_width=excluded.original_width,
+                original_height=excluded.original_height,
+                original_size=excluded.original_size,
+                created_at=excluded.created_at
         ''', (
             image_id,
             topic_id,

@@ -30,15 +30,33 @@ interface ImageGalleryProps {
 const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', size = 'medium', groupId }) => {
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
+  // 记录数据库中没有 BLOB 的图片（旧数据），这些图片回退到代理 URL
+  const [blobFailed, setBlobFailed] = useState<Set<string>>(new Set());
 
   // 如果没有图片，不渲染组件
   if (!images || images.length === 0) {
     return null;
   }
 
+  const imageKey = (image: ImageData) => String(image.image_id ?? '');
+
+  // 优先使用数据库 BLOB URL；无 image_id / 已确认无 BLOB 时回退代理
+  const blobUrlFor = (image: ImageData): string => {
+    if (!groupId || image.image_id === undefined || image.image_id === null) return '';
+    if (blobFailed.has(imageKey(image))) return '';
+    return apiClient.getDbImageUrl(groupId, Number(image.image_id));
+  };
+
+  const proxyUrlFor = (image: ImageData, preferOriginal: boolean): string => {
+    const url = preferOriginal
+      ? (image.original?.url || image.large?.url || image.thumbnail?.url || '')
+      : (image.thumbnail?.url || image.large?.url || image.original?.url || '');
+    return apiClient.getProxyImageUrl(url, groupId);
+  };
+
   // 准备 lightbox 的图片数据
   const lightboxSlides = images.map((image) => ({
-    src: apiClient.getProxyImageUrl(image.original?.url || image.large?.url || image.thumbnail?.url || '', groupId),
+    src: blobUrlFor(image) || proxyUrlFor(image, true),
     alt: '话题图片',
   }));
 
@@ -48,12 +66,9 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
     setLightboxOpen(true);
   };
 
-  // 获取缩略图URL，优先使用thumbnail，然后large，最后original
+  // 获取缩略图URL：优先数据库 BLOB，失败后回退代理（thumbnail → large → original）
   const getThumbnailUrl = (image: ImageData) => {
-    return apiClient.getProxyImageUrl(
-      image.thumbnail?.url || image.large?.url || image.original?.url || '',
-      groupId
-    );
+    return blobUrlFor(image) || proxyUrlFor(image, false);
   };
 
   // 根据size属性获取对应的样式类（固定缩略图盒子尺寸，避免加载时宽度抖动）
@@ -83,14 +98,19 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
               decoding="async"
               onClick={() => handleThumbnailClick(index)}
               onError={(e) => {
-                // 图片加载失败时的处理
                 const target = e.currentTarget;
+                // 数据库 BLOB 不存在（旧数据）：记录并回退到代理 URL
+                if (target.src.includes('/images/blob/')) {
+                  setBlobFailed((prev) => new Set(prev).add(imageKey(image)));
+                  target.src = proxyUrlFor(image, false);
+                  return;
+                }
+                // 代理加载失败：按 thumbnail → large → original 依次尝试
                 if (target.src.includes('thumbnail') && image.large?.url) {
                   target.src = apiClient.getProxyImageUrl(image.large.url, groupId);
                 } else if (target.src.includes('large') && image.original?.url) {
                   target.src = apiClient.getProxyImageUrl(image.original.url, groupId);
                 } else {
-                  // 所有尺寸都失败时，显示占位符
                   target.style.display = 'none';
                 }
               }}

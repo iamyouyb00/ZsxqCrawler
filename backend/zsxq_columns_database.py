@@ -12,6 +12,8 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime
 from urllib.parse import unquote
 
+from .image_blob_store import migrate_images_columns
+
 # Windows 控制台默认 GBK，emoji 日志会导致 UnicodeEncodeError（测试/命令行直跑时尤其明显）
 for _stream in (sys.stdout, sys.stderr):
     if hasattr(_stream, "reconfigure"):
@@ -312,6 +314,11 @@ class ZSXQColumnsDatabase:
         self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_images_comment_id ON images (comment_id)')
 
         self.conn.commit()
+        # 图片 BLOB 入库列迁移（幂等）
+        try:
+            migrate_images_columns(self.conn)
+        except sqlite3.Error:
+            pass
         print(f"✅ 专栏数据库初始化完成: {self.db_path}")
     
     # ==================== 专栏目录操作 ====================

@@ -349,6 +349,7 @@ export interface ScheduleStatus {
   last_message: string;
   session_runs: number;
   session_done: boolean;
+  session_skipped: boolean;
   logs: ScheduleRunLog[];
 }
 
@@ -614,6 +615,21 @@ class ApiClient {
   getLocalImageUrl(groupId: string, localPath: string): string {
     if (!localPath) return '';
     return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
+  }
+
+  // 获取数据库中入库的图片 BLOB URL（image_id 为数据库主键）
+  getDbImageUrl(groupId: string, imageId: number): string {
+    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/blob/${imageId}`;
+  }
+
+  // 图片入库统计
+  async getImageBlobStats(groupId: string): Promise<Record<string, Record<string, number>>> {
+    return this.request(`/api/groups/${groupId}/images/blob-stats`);
+  }
+
+  // 启动历史图片补入库任务
+  async backfillImageBlobs(groupId: string): Promise<{ task_id: string; message: string }> {
+    return this.request(`/api/groups/${groupId}/images/backfill`, { method: 'POST' });
   }
 
   // 获取本地缓存视频URL
@@ -1005,6 +1021,10 @@ class ApiClient {
 
   async runScheduleNow(): Promise<{ task_id: string; message: string; success: boolean }> {
     return this.request('/api/schedule/run-now', { method: 'POST' });
+  }
+
+  async skipCurrentScheduleSession(): Promise<{ success: boolean; window: string; message: string }> {
+    return this.request('/api/schedule/skip-current', { method: 'POST' });
   }
 
   async getCrawlSettings() {

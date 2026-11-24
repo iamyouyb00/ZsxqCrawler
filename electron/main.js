@@ -116,6 +116,17 @@ function buildApplicationMenu() {
             void openLocalDatabaseFolder();
           },
         },
+        ...((process.platform === "win32" || process.platform === "darwin")
+          ? [{
+              type: "checkbox",
+              label: "Auto Start at Login",
+              checked: app.getLoginItemSettings().openAtLogin,
+              click: (item) => {
+                app.setLoginItemSettings({ openAtLogin: item.checked });
+                buildApplicationMenu();
+              },
+            }]
+          : []),
         { type: "separator" },
         { role: "quit", label: "Quit" },
       ],
@@ -586,6 +597,18 @@ ipcMain.handle("get-output-dir", () => {
 
 ipcMain.handle("get-data-dir", () => {
   return getDataDir();
+});
+
+ipcMain.handle("get-auto-launch", () => {
+  if (process.platform !== "win32" && process.platform !== "darwin") return false;
+  return app.getLoginItemSettings().openAtLogin;
+});
+
+ipcMain.handle("set-auto-launch", (_event, enabled) => {
+  if (process.platform !== "win32" && process.platform !== "darwin") return false;
+  app.setLoginItemSettings({ openAtLogin: !!enabled });
+  buildApplicationMenu();
+  return app.getLoginItemSettings().openAtLogin;
 });
 
 ipcMain.handle("select-import-file", async () => {

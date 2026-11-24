@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
-import { Loader2, Play, Plus, Trash2 } from 'lucide-react';
+import { Loader2, Play, Plus, Trash2, Square } from 'lucide-react';
 
 import { apiClient, Group, ScheduleSettings, ScheduleStatus } from '@/lib/api';
 import { Button } from '@/components/ui/button';
@@ -36,6 +36,7 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
+  const [skippingCurrent, setSkippingCurrent] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -122,6 +123,19 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
     }
   };
 
+  const handleSkipCurrent = async () => {
+    setSkippingCurrent(true);
+    try {
+      const result = await apiClient.skipCurrentScheduleSession();
+      toast.success(result.message || '已停止本时段采集');
+      await load();
+    } catch (err) {
+      toast.error(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSkippingCurrent(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="flex items-center justify-center py-12 text-sm text-muted-foreground">
@@ -157,9 +171,11 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <span>状态：<Badge variant={status?.running ? 'secondary' : 'outline'}>{status?.running ? '运行中' : '已停止'}</Badge></span>
             <span>当前时段：{status?.active_window || '-'}</span>
             <span>本时段：{status?.active_window
-              ? (status?.session_done
-                  ? `已完成 ${status.session_runs}/${settings.runs_per_window} 次`
-                  : `已采集 ${status?.session_runs ?? 0}/${settings.runs_per_window} 次`)
+              ? (status?.session_skipped
+                  ? '已停止（当日）'
+                  : status?.session_done
+                    ? `已完成 ${status.session_runs}/${settings.runs_per_window} 次`
+                    : `已采集 ${status?.session_runs ?? 0}/${settings.runs_per_window} 次`)
               : '-'}</span>
             <span>下次触发：{status?.next_run_at ? new Date(status.next_run_at).toLocaleString('zh-CN') : '-'}</span>
             <span>今日采集：{status?.runs_today ?? 0} 次</span>
@@ -358,6 +374,14 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <Button variant="outline" onClick={() => void handleRunNow()} disabled={runningNow}>
               {runningNow ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Play className="mr-1 h-4 w-4" />}
               立即执行一次
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={() => void handleSkipCurrent()}
+              disabled={skippingCurrent || !status?.active_window || status?.session_skipped}
+            >
+              {skippingCurrent ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Square className="mr-1 h-4 w-4" />}
+              停止本时段（当日）
             </Button>
             {status?.last_message && (
               <span className="text-xs text-muted-foreground">最近消息：{status.last_message}</span>

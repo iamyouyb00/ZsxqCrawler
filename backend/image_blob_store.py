@@ -1,0 +1,370 @@
+"""图片 Binary Blob 入库存储。
+
+策略（基于真实数据修正）：
+- 仅当原图字节数 > 3MB 时尝试视觉无损压缩（WebP q90），否则原样入库（小图转 WebP 反而变大）。
+- 压缩源必须是 original_url 下载的原图，不是本地 thumbnail/large 缓存。
+- 动图（GIF/APNG/动画 WebP）跳过压缩，原样入库，避免丢失动画。
+- 压缩后仍 >= 3MB 或压缩失败时原样入库并打 oversized/failed 标记，保证不丢数据。
+
+三库 images 表统一新增列（可空，兼容旧库）：
+    image_data BLOB, content_type TEXT, image_hash TEXT, stored_hash TEXT,
+    original_size INTEGER, stored_size INTEGER, compression TEXT,
+    oversized INTEGER, stored_at TIMESTAMP
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+# 大于该字节数才尝试压缩（3MB）
+COMPRESS_THRESHOLD = 3 * 1024 * 1024
+
+# Pillow 可选导入：未安装时压缩功能不可用，但原样入库仍可工作
+try:
+    from PIL import Image, UnidentifiedImageError
+
+    Image.MAX_IMAGE_PIXELS = 100_000_000  # 放宽但设上限，避免解压炸弹
+    _PIL_AVAILABLE = True
+except ImportError:  # pragma: no cover - 环境缺依赖时降级
+    Image = None  # type: ignore
+    UnidentifiedImageError = Exception  # type: ignore
+    _PIL_AVAILABLE = False
+
+# 新增列定义：列名 -> SQLite 类型
+BLOB_COLUMNS: Dict[str, str] = {
+    "image_data": "BLOB",
+    "content_type": "TEXT",
+    "image_hash": "TEXT",
+    "stored_hash": "TEXT",
+    "original_size": "INTEGER",
+    "stored_size": "INTEGER",
+    "compression": "TEXT",
+    "oversized": "INTEGER DEFAULT 0",
+    "stored_at": "TIMESTAMP",
+}
+
+# 读取图片详情时必须排除的 BLOB 列（防止列表查询把二进制拉进内存）
+BLOB_ONLY_COLUMN = "image_data"
+
+
+@dataclass
+class PreparedImage:
+    """准备好入库的图片数据。"""
+
+    data: bytes
+    content_type: str
+    image_hash: str
+    stored_hash: str
+    original_size: int
+    stored_size: int
+    compression: str
+    oversized: int
+
+    def columns(self) -> Dict[str, Any]:
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        return {
+            "image_data": self.data,
+            "content_type": self.content_type,
+            "image_hash": self.image_hash,
+            "stored_hash": self.stored_hash,
+            "original_size": self.original_size,
+            "stored_size": self.stored_size,
+            "compression": self.compression,
+            "oversized": self.oversized,
+            "stored_at": now,
+        }
+
+
+def is_pil_available() -> bool:
+    return _PIL_AVAILABLE
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def prepare_for_storage(
+    raw: bytes,
+    source_content_type: str = "",
+) -> PreparedImage:
+    """根据大小决定是否压缩，返回最终入库字节与元数据。
+
+    压缩只在原图 > COMPRESS_THRESHOLD 且非动图且能成功转 WebP q90 且结果 < 3MB 时生效。
+    其余情况原样入库。
+    """
+    original_size = len(raw)
+    image_hash = sha256_bytes(raw)
+    content_type = (source_content_type or "").lower() or _guess_content_type(raw)
+
+    if original_size <= COMPRESS_THRESHOLD:
+        return PreparedImage(
+            data=raw,
+            content_type=content_type,
+            image_hash=image_hash,
+            stored_hash=image_hash,
+            original_size=original_size,
+            stored_size=original_size,
+            compression="none",
+            oversized=0,
+        )
+
+    # 大图：尝试视觉无损压缩
+    if not _PIL_AVAILABLE:
+        return PreparedImage(
+            data=raw,
+            content_type=content_type,
+            image_hash=image_hash,
+            stored_hash=image_hash,
+            original_size=original_size,
+            stored_size=original_size,
+            compression="failed",
+            oversized=1,
+        )
+
+    try:
+        image = Image.open(io.BytesIO(raw))
+        frame_count = getattr(image, "n_frames", 1)
+        if frame_count > 1:
+            return PreparedImage(
+                data=raw,
+                content_type=content_type,
+                image_hash=image_hash,
+                stored_hash=image_hash,
+                original_size=original_size,
+                stored_size=original_size,
+                compression="skip_animated",
+                oversized=1,
+            )
+
+        rgb = image.convert("RGB") if image.mode not in ("RGB", "L") else image
+        buffer = io.BytesIO()
+        rgb.save(buffer, format="WEBP", quality=90, method=6)
+        compressed = buffer.getvalue()
+
+        if len(compressed) < COMPRESS_THRESHOLD:
+            return PreparedImage(
+                data=compressed,
+                content_type="image/webp",
+                image_hash=image_hash,
+                stored_hash=sha256_bytes(compressed),
+                original_size=original_size,
+                stored_size=len(compressed),
+                compression="webp_q90",
+                oversized=0,
+            )
+        # 压缩后仍超限：存原图（不存更大的压缩结果）
+        return PreparedImage(
+            data=raw,
+            content_type=content_type,
+            image_hash=image_hash,
+            stored_hash=image_hash,
+            original_size=original_size,
+            stored_size=original_size,
+            compression="oversized",
+            oversized=1,
+        )
+    except Exception:
+        return PreparedImage(
+            data=raw,
+            content_type=content_type,
+            image_hash=image_hash,
+            stored_hash=image_hash,
+            original_size=original_size,
+            stored_size=original_size,
+            compression="failed",
+            oversized=1,
+        )
+
+
+def _guess_content_type(raw: bytes) -> str:
+    """无 Content-Type 时按文件头猜测。"""
+    if raw[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
+
+
+def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> int:
+    """给指定库的 images 表补齐 BLOB 列。返回新增列数。
+
+    幂等：已存在的列跳过。适用于话题库/文件库/专栏库。
+    """
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    added = 0
+    for name, col_type in BLOB_COLUMNS.items():
+        if name in existing:
+            continue
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {col_type}")
+        added += 1
+    if added:
+        conn.commit()
+    return added
+
+
+def is_stored(conn: sqlite3.Connection, image_id: int, table: str = "images") -> bool:
+    """判断图片是否已入库（有 BLOB）。"""
+    try:
+        row = conn.execute(
+            f"SELECT 1 FROM {table} WHERE image_id=? AND image_data IS NOT NULL AND length(image_data)>0",
+            (image_id,),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+
+
+def store_image(
+    conn: sqlite3.Connection,
+    image_id: int,
+    raw: bytes,
+    source_content_type: str = "",
+    table: str = "images",
+) -> bool:
+    """把处理好的图片字节写入指定 image_id。成功返回 True。"""
+    if image_id is None or not raw:
+        return False
+    prepared = prepare_for_storage(raw, source_content_type)
+    values = prepared.columns()
+    assignments = ", ".join(f"{key}=?" for key in values)
+    params = list(values.values()) + [image_id]
+    try:
+        conn.execute(
+            f"UPDATE {table} SET {assignments} WHERE image_id=?",
+            params,
+        )
+        conn.commit()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def get_image(
+    conn: sqlite3.Connection, image_id: int, table: str = "images"
+) -> Optional[Tuple[bytes, str]]:
+    """按 image_id 读取单张图片。只读取必要列。"""
+    try:
+        row = conn.execute(
+            f"SELECT image_data, content_type FROM {table} "
+            f"WHERE image_id=? AND image_data IS NOT NULL",
+            (image_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not row or not row[0]:
+        return None
+    return bytes(row[0]), (row[1] or _guess_content_type(bytes(row[0])))
+
+
+def get_storage_stats(conn: sqlite3.Connection, table: str = "images") -> Dict[str, Any]:
+    """统计图片入库情况（不读取 BLOB 内容）。"""
+    try:
+        row = conn.execute(
+            f"SELECT COUNT(*), "
+            f"SUM(CASE WHEN image_data IS NOT NULL THEN 1 ELSE 0 END), "
+            f"COALESCE(SUM(stored_size),0), COALESCE(SUM(original_size),0), "
+            f"SUM(CASE WHEN compression='webp_q90' THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN oversized=1 THEN 1 ELSE 0 END) "
+            f"FROM {table}"
+        ).fetchone()
+    except sqlite3.Error:
+        return {"total": 0, "stored": 0, "stored_mb": 0, "original_mb": 0, "compressed": 0, "oversized": 0}
+    total, stored, stored_size, original_size, compressed, oversized = row
+    return {
+        "total": total or 0,
+        "stored": stored or 0,
+        "stored_mb": round((stored_size or 0) / 1024 / 1024, 2),
+        "original_mb": round((original_size or 0) / 1024 / 1024, 2),
+        "compressed": compressed or 0,
+        "oversized": oversized or 0,
+    }
+
+
+def list_pending_images(
+    conn: sqlite3.Connection,
+    url_column: str = "original_url",
+    limit: int = 100,
+    table: str = "images",
+) -> List[Tuple[int, str]]:
+    """列出尚未入库且有原图 URL 的图片，供批量补入库使用。"""
+    try:
+        return [
+            (row[0], row[1])
+            for row in conn.execute(
+                f"SELECT image_id, {url_column} FROM {table} "
+                f"WHERE image_data IS NULL AND {url_column} IS NOT NULL AND {url_column} != '' "
+                f"LIMIT ?",
+                (limit,),
+            )
+        ]
+    except sqlite3.Error:
+        return []
+
+
+def find_image_ids_by_url(conn: sqlite3.Connection, url: str, table: str = "images") -> List[int]:
+    """按 URL（original/large/thumbnail 任一）查找尚未入库的图片 ID。"""
+    if not url:
+        return []
+    try:
+        return [
+            row[0]
+            for row in conn.execute(
+                f"SELECT image_id FROM {table} "
+                f"WHERE image_data IS NULL AND "
+                f"(original_url=? OR large_url=? OR thumbnail_url=?)",
+                (url, url, url),
+            )
+        ]
+    except sqlite3.Error:
+        return []
+
+
+def fetch_url(url: str, timeout: int = 30) -> Optional[Tuple[bytes, str]]:
+    """从 original_url 下载原图字节。失败返回 None。"""
+    if not url:
+        return None
+    try:
+        import requests
+
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+            "Referer": "https://wx.zsxq.com/",
+            "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
+        }
+        response = requests.get(url, headers=headers, timeout=timeout)
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+        return response.content, content_type
+    except Exception:
+        return None
+
+
+def backfill_from_bytes(
+    conn: sqlite3.Connection,
+    items: List[Tuple[int, bytes, str]],
+    table: str = "images",
+) -> Dict[str, int]:
+    """批量把 (image_id, 字节, content_type) 入库。返回成功/跳过/失败计数。
+
+    已入库的 image_id 会跳过，避免重复下载/压缩。
+    """
+    result = {"stored": 0, "skipped": 0, "failed": 0}
+    for image_id, raw, content_type in items:
+        if is_stored(conn, image_id, table):
+            result["skipped"] += 1
+            continue
+        if store_image(conn, image_id, raw, content_type, table):
+            result["stored"] += 1
+        else:
+            result["failed"] += 1
+    return result

@@ -1,6 +1,8 @@
 import sqlite3
 from typing import Dict, List, Any, Optional
 
+from .image_blob_store import migrate_images_columns
+
 
 class ZSXQFileDatabase:
     """知识星球文件列表数据库管理工具 - 完全匹配API响应结构"""
@@ -285,6 +287,11 @@ class ZSXQFileDatabase:
         ''')
         
         self.conn.commit()
+        # 图片 BLOB 入库列迁移（幂等）
+        try:
+            migrate_images_columns(self.conn)
+        except sqlite3.Error:
+            pass
         print("✅ 完整数据库表结构创建成功")
     
     def insert_user(self, user_data: Dict[str, Any]) -> Optional[int]:

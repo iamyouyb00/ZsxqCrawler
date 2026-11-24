@@ -245,6 +245,8 @@ function GroupDetailPageContent() {
   const [refreshingTopics, setRefreshingTopics] = useState<Set<string>>(new Set());
   const [deletingTopics, setDeletingTopics] = useState<Set<string>>(new Set());
   const [cacheInfo, setCacheInfo] = useState<any>(null);
+  const [blobStats, setBlobStats] = useState<Record<string, Record<string, number>> | null>(null);
+  const [backfillingBlobs, setBackfillingBlobs] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [fileStatuses, setFileStatuses] = useState<Map<number, FileStatus>>(new Map());
   const [downloadingFiles, setDownloadingFiles] = useState<Set<number>>(new Set());
@@ -1067,6 +1069,26 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
       setCacheInfo(info);
     } catch (error) {
       console.error('加载缓存信息失败:', error);
+    }
+    try {
+      const stats = await apiClient.getImageBlobStats(groupId.toString());
+      setBlobStats(stats);
+    } catch (error) {
+      console.error('加载图片入库统计失败:', error);
+    }
+  };
+
+  // 启动图片入库任务
+  const handleBackfillBlobs = async () => {
+    setBackfillingBlobs(true);
+    try {
+      const result = await apiClient.backfillImageBlobs(groupId.toString());
+      toast.success(result.message || '图片入库任务已创建');
+      setTimeout(() => void loadCacheInfo(), 3000);
+    } catch (error: any) {
+      toast.error(error?.message || '启动图片入库失败');
+    } finally {
+      setBackfillingBlobs(false);
     }
   };
 
@@ -2213,6 +2235,57 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                   >
                     <Archive className="h-4 w-4" />
                     {clearingCache ? '清空中...' : '确认清空'}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+
+            <Dialog>
+              <DialogTrigger asChild>
+                <Button variant="outline" size="sm" className="flex items-center gap-2" onClick={() => void loadCacheInfo()}>
+                  <FileImage className="h-4 w-4" />
+                  图片入库
+                </Button>
+              </DialogTrigger>
+              <DialogContent className="sm:max-w-[480px]">
+                <DialogHeader>
+                  <DialogTitle>图片入库到数据库</DialogTitle>
+                  <DialogDescription>
+                    将图片二进制保存进数据库（大于 3MB 的图会先做视觉无损压缩）。采集完成后会自动入库，也可在此手动补入库。
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="space-y-3 py-4 text-sm">
+                  {blobStats ? (
+                    <div className="rounded-lg border bg-muted/30 p-3 space-y-2">
+                      {(['topics', 'files', 'columns'] as const).map((key) => {
+                        const stat = blobStats[key] || {};
+                        return (
+                          <div key={key} className="flex items-center justify-between">
+                            <span className="font-medium">
+                              {key === 'topics' ? '话题库' : key === 'files' ? '文件库' : '专栏库'}
+                            </span>
+                            <span className="text-muted-foreground">
+                              已入库 {stat.stored ?? 0} / {stat.total ?? 0}
+                              {stat.stored_mb ? ` (${stat.stored_mb}MB)` : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-muted-foreground">加载中...</div>
+                  )}
+                  <p className="text-xs text-muted-foreground">
+                    大图压缩为 WebP q90，压缩后仍超过 3MB 或动图会原样保存；图片列表不会读取二进制，不影响查询性能。
+                  </p>
+                </div>
+                <DialogFooter>
+                  <DialogTrigger asChild>
+                    <Button variant="outline">关闭</Button>
+                  </DialogTrigger>
+                  <Button onClick={() => void handleBackfillBlobs()} disabled={backfillingBlobs} className="flex items-center gap-2">
+                    <FileImage className="h-4 w-4" />
+                    {backfillingBlobs ? '启动中...' : '立即补入库'}
                   </Button>
                 </DialogFooter>
               </DialogContent>
