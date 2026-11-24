@@ -19,6 +19,7 @@ import ImportProgressBar from './ImportProgressBar';
 import ImportStrategyPicker from './ImportStrategyPicker';
 import ImportReportDialog from './ImportReportDialog';
 import McpPromptDialog from './McpPromptDialog';
+import SystemSettingsDialog from './SystemSettingsDialog';
 import SchedulePanel from './SchedulePanel';
 import { Clock } from 'lucide-react';
 import '../styles/group-selector.css';
@@ -343,10 +344,10 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
         : await apiClient.startGroupsExport(groupIds);
       toast.info(started.started ? '已开始生成导出包，请稍候' : '导出包已准备好');
       while (true) {
-        const progress = await apiClient.getExportProgress();
+        const progress = await apiClient.getAllExportProgress();
         setExportAllProgress(progress);
         if (progress.status === 'ready') {
-          triggerDownload(apiClient.getExportDownloadUrl());
+          triggerDownload(apiClient.getAllExportDownloadUrl());
           toast.success(`导出完成：${progress.filename || '数据包'}`);
           setExportDialogOpen(false);
           break;
@@ -849,6 +850,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 <UserCog className="h-4 w-4" />
                 账号管理
               </Button>
+              <SystemSettingsDialog onSaved={() => loadGroups()} />
               <McpPromptDialog />
             </div>
           </div>

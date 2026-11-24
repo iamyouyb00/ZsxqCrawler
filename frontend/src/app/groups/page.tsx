@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2 } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { apiClient, Group, GroupStats, Topic, FileStatus, Account, AccountSelf, GapCandidate } from '@/lib/api';
 import { toast } from 'sonner';
@@ -20,6 +20,7 @@ import { createSafeHtml, createSafeHtmlWithHighlight, extractPlainText } from '@
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
 import SchedulePanel from '@/components/SchedulePanel';
 import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
+import SystemSettingsDialog from '@/components/SystemSettingsDialog';
 import ImageGallery from '@/components/ImageGallery';
 import ModeTip from '@/components/ModeTip';
 
@@ -240,6 +241,12 @@ function GroupDetailPageContent() {
   const [localFileCount, setLocalFileCount] = useState<number>(0);
   const [tags, setTags] = useState<any[]>([]);
   const [selectedTag, setSelectedTag] = useState<number | null>(null);
+  const [selectedTopics, setSelectedTopics] = useState<Set<string>>(new Set());
+  const [printDialogOpen, setPrintDialogOpen] = useState(false);
+  const [pdfMode, setPdfMode] = useState<'selected' | 'first' | 'all'>('selected');
+  const [pdfFirstCount, setPdfFirstCount] = useState(20);
+  const [pdfIncludeComments, setPdfIncludeComments] = useState(true);
+  const [pdfExporting, setPdfExporting] = useState(false);
   const [tagsLoading, setTagsLoading] = useState(false);
   const [fetchingComments, setFetchingComments] = useState<Set<string>>(new Set());
   const [refreshingTopics, setRefreshingTopics] = useState<Set<string>>(new Set());
@@ -347,6 +354,9 @@ const [gapCandidates, setGapCandidates] = useState<GapCandidate[]>([]);
 const [gapCandidatesLoading, setGapCandidatesLoading] = useState<boolean>(false);
 const [selectedGapIndex, setSelectedGapIndex] = useState<number | null>(null);
 const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(false);
+const [pagedCrawlMode, setPagedCrawlMode] = useState<'historical' | 'incremental' | null>(null);
+const [pagedPages, setPagedPages] = useState<number>(10);
+const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   const hasLocalTopics = (groupStats?.topics_count || 0) > 0;
   const allCrawlLabel = hasLocalTopics ? '继续爬取' : '全量爬取';
@@ -360,6 +370,7 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
   const [fetchingSingle, setFetchingSingle] = useState<boolean>(false);
 
   useEffect(() => {
+    setSelectedTopics(new Set());
     loadGroupDetail();
     loadGroupStats();
     loadTopics();
@@ -678,6 +689,140 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
       // 自动切换到日志标签页
       setActiveTab('logs');
 
+      setTimeout(() => {
+        loadGroupStats();
+        loadTopics();
+        loadRecentTasks();
+      }, 2000);
+    } catch (error) {
+      toast.error(`创建任务失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setCrawlLoading(null);
+    }
+  };
+
+  const toggleTopicSelection = (topicId: number | string) => {
+    const id = String(topicId || '');
+    if (!id) return;
+    setSelectedTopics((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectAllCurrentTopics = () => {
+    setSelectedTopics(new Set(topics.map((topic: any) => String(topic.topic_id || '')).filter(Boolean)));
+  };
+
+  const handleExportTopicsPdf = async () => {
+    const topicIds = Array.from(selectedTopics);
+    if (pdfMode === 'selected' && topicIds.length === 0) {
+      toast.error('请先选择要打印的话题');
+      return;
+    }
+    if (pdfMode === 'first' && (!Number.isInteger(pdfFirstCount) || pdfFirstCount < 1 || pdfFirstCount > 5000)) {
+      toast.error('打印数量需在 1 到 5000 之间');
+      return;
+    }
+
+    const payload = {
+      group_id: groupId,
+      mode: pdfMode,
+      topic_ids: pdfMode === 'selected' ? topicIds : undefined,
+      count: pdfMode === 'first' ? pdfFirstCount : undefined,
+      search: searchTerm.trim() || undefined,
+      tag_id: selectedTag ?? undefined,
+      include_comments: pdfIncludeComments,
+    };
+    const rangeLabel = pdfMode === 'selected'
+      ? `已选 ${topicIds.length} 个话题`
+      : pdfMode === 'first'
+        ? `最新 ${pdfFirstCount} 个话题`
+        : '全部话题';
+    const useBackgroundTask = pdfMode === 'all'
+      || (pdfMode === 'first' && pdfFirstCount > 100)
+      || (pdfMode === 'selected' && topicIds.length > 100);
+
+    setPdfExporting(true);
+    try {
+      if (useBackgroundTask) {
+        const created = await apiClient.createTopicsPdfTask(payload);
+        setPrintDialogOpen(false);
+        toast.success(`PDF 导出任务已创建：${rangeLabel}，完成后会自动下载`);
+
+        const loadingToast = toast.loading(`正在后台生成 PDF（任务 ${created.task_id}）`);
+        let attempts = 0;
+        const pollTask = async () => {
+          attempts += 1;
+          try {
+            const task = await apiClient.getTask(created.task_id);
+            if (task.status === 'completed') {
+              toast.dismiss(loadingToast);
+              const link = document.createElement('a');
+              link.href = apiClient.getTopicsPdfDownloadUrl(created.task_id);
+              document.body.appendChild(link);
+              link.click();
+              link.remove();
+              toast.success(`PDF 已生成：${rangeLabel}`);
+              return;
+            }
+            if (task.status === 'failed' || task.status === 'cancelled') {
+              toast.dismiss(loadingToast);
+              toast.error(`生成 PDF 失败: ${task.message || '任务失败或已取消'}`);
+              return;
+            }
+          } catch {
+            // 轮询期间网络短暂异常不中断任务。
+          }
+          if (attempts >= 3600) {
+            toast.dismiss(loadingToast);
+            toast.error('PDF 生成时间过长，请稍后在任务日志中查看结果');
+            return;
+          }
+          setTimeout(() => void pollTask(), 1000);
+        };
+        setTimeout(() => void pollTask(), 1000);
+      } else {
+        const blob = await apiClient.exportTopicsPdf(payload);
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `zsxq_topics_${groupId}_${new Date().toISOString().replace(/[:.]/g, '-')}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        URL.revokeObjectURL(url);
+        toast.success(`已生成 PDF：${rangeLabel}`);
+        setPrintDialogOpen(false);
+      }
+    } catch (error) {
+      toast.error(`生成 PDF 失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setPdfExporting(false);
+    }
+  };
+
+  const handlePagedCrawl = async () => {
+    if (!pagedCrawlMode) return;
+    try {
+      setPagedCrawlMode(null);
+      setCrawlLoading(pagedCrawlMode);
+      const crawlSettings = {
+        crawlIntervalMin,
+        crawlIntervalMax,
+        longSleepIntervalMin: crawlLongSleepIntervalMin,
+        longSleepIntervalMax: crawlLongSleepIntervalMax,
+        pagesPerBatch: Math.max(crawlPagesPerBatch, 5),
+      };
+      const response = pagedCrawlMode === 'historical'
+        ? await apiClient.crawlHistorical(groupId, pagedPages, pagedPerPage, crawlSettings)
+        : await apiClient.crawlIncremental(groupId, pagedPages, pagedPerPage, crawlSettings);
+
+      toast.success(`任务已创建: ${(response as any).task_id}`);
+      setCurrentTaskId((response as any).task_id);
+      setActiveTab('logs');
       setTimeout(() => {
         loadGroupStats();
         loadTopics();
@@ -1427,7 +1572,13 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
   };
 
   // 话题卡片组件
-  const TopicCard = ({ topic, searchTerm, topicDetail }: { topic: any; searchTerm?: string; topicDetail?: any }) => {
+  const TopicCard = ({ topic, searchTerm, topicDetail, selected, onToggleSelected }: {
+    topic: any;
+    searchTerm?: string;
+    topicDetail?: any;
+    selected: boolean;
+    onToggleSelected: (topicId: number | string) => void;
+  }) => {
     const cardRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
 
@@ -1510,6 +1661,15 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
               <div className="flex flex-col items-end gap-1">
                 {/* 徽章和刷新按钮 */}
                 <div className="flex items-center gap-2">
+                  <label className="flex cursor-pointer items-center gap-1 text-xs text-gray-600" title="选择该话题用于打印 PDF">
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={() => onToggleSelected(topic.topic_id)}
+                      className="h-3.5 w-3.5 accent-blue-600"
+                    />
+                    打印
+                  </label>
                   <Badge variant="secondary" className="text-xs">
                     {topic.type}
                   </Badge>
@@ -2160,6 +2320,8 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
             定时采集
           </Button>
 
+          <SystemSettingsDialog onSaved={() => { loadGroupStats(); loadTopics(); }} />
+
           <div className="flex items-center gap-4 flex-1 justify-center max-w-2xl mx-auto">
             {/* 专栏入口按钮 - 仅在有专栏时显示 */}
             {hasColumns && (
@@ -2441,6 +2603,101 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                   </div>
                 ) : (
                   <>
+                    {/* 打印范围选择栏 */}
+                    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
+                      <div className="text-xs text-gray-600">
+                        已选择 <span className="font-semibold text-blue-700">{selectedTopics.size}</span> 个话题
+                        <span className="ml-2 text-gray-400">可打印选中、最新前 N 个或全部话题</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button size="sm" variant="outline" className="h-7 text-xs" onClick={selectAllCurrentTopics}>
+                          全选本页
+                        </Button>
+                        <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setSelectedTopics(new Set())} disabled={selectedTopics.size === 0}>
+                          清空选择
+                        </Button>
+                        <Dialog open={printDialogOpen} onOpenChange={setPrintDialogOpen}>
+                          <DialogTrigger asChild>
+                            <Button size="sm" className="h-7 text-xs">
+                              <Printer className="mr-1 h-3 w-3" />
+                              打印 PDF
+                            </Button>
+                          </DialogTrigger>
+                          <DialogContent className="sm:max-w-[460px]">
+                            <DialogHeader>
+                              <DialogTitle>打印话题为 PDF</DialogTitle>
+                              <DialogDescription>
+                                选择打印范围；当前搜索词与标签筛选会同时生效。
+                              </DialogDescription>
+                            </DialogHeader>
+                            <div className="space-y-3 py-2">
+                              <div className="space-y-2">
+                                {([
+                                  { value: 'selected', label: '打印选中话题', desc: `已选 ${selectedTopics.size} 个` },
+                                  { value: 'first', label: '打印最新前 N 个话题', desc: '按话题时间从新到旧' },
+                                  { value: 'all', label: '打印所有话题', desc: `当前群组约 ${groupStats?.topics_count ?? '全部'} 个` },
+                                ] as const).map((option) => (
+                                  <label key={option.value} className="flex cursor-pointer items-start gap-2 rounded-lg border border-gray-200 p-2 text-sm hover:bg-gray-50">
+                                    <input
+                                      type="radio"
+                                      name="pdf-range"
+                                      checked={pdfMode === option.value}
+                                      onChange={() => setPdfMode(option.value)}
+                                      className="mt-0.5 h-4 w-4 accent-blue-600"
+                                    />
+                                    <span>
+                                      <span className="block font-medium">{option.label}</span>
+                                      <span className="block text-xs text-gray-500">{option.desc}</span>
+                                    </span>
+                                  </label>
+                                ))}
+                              </div>
+
+                              {pdfMode === 'first' && (
+                                <div className="space-y-2">
+                                  <label className="text-xs font-medium text-gray-700" htmlFor="pdf-first-count">打印数量</label>
+                                  <Input
+                                    id="pdf-first-count"
+                                    type="number"
+                                    min={1}
+                                    max={5000}
+                                    value={pdfFirstCount}
+                                    onChange={(e) => setPdfFirstCount(Number(e.target.value) || 1)}
+                                    className="h-8 text-xs"
+                                  />
+                                </div>
+                              )}
+
+                              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                                <input
+                                  type="checkbox"
+                                  checked={pdfIncludeComments}
+                                  onChange={(e) => setPdfIncludeComments(e.target.checked)}
+                                  className="h-4 w-4 accent-blue-600"
+                                />
+                                包含话题下的回答/评论
+                              </label>
+                              <p className="text-xs text-gray-500">
+                                PDF 使用本地已采集的文本内容生成；不包含远程图片与外链文章抓取。全部话题可能耗时较长。
+                              </p>
+                            </div>
+                            <DialogFooter>
+                              <Button variant="outline" onClick={() => setPrintDialogOpen(false)} disabled={pdfExporting}>
+                                取消
+                              </Button>
+                              <Button
+                                onClick={() => void handleExportTopicsPdf()}
+                                disabled={pdfExporting || (pdfMode === 'selected' && selectedTopics.size === 0)}
+                              >
+                                {pdfExporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+                                生成 PDF
+                              </Button>
+                            </DialogFooter>
+                          </DialogContent>
+                        </Dialog>
+                      </div>
+                    </div>
+
                     {/* 使用ScrollArea组件实现美化的滚动条 */}
                     <ScrollArea ref={scrollAreaRef} className="flex-1 w-full">
                       <div className="topic-cards-container space-y-3 pr-4 max-w-full" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
@@ -2451,6 +2708,8 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                               searchTerm={searchTerm}
                               // 这里同样使用字符串形式的 topic_id 作为索引
                               topicDetail={topicDetails.get(String((topic as any).topic_id || ''))}
+                              selected={selectedTopics.has(String((topic as any).topic_id || ''))}
+                              onToggleSelected={toggleTopicSelection}
                             />
                           </div>
                         ))}
@@ -2675,6 +2934,43 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
                             </AlertDialogContent>
                           </AlertDialog>
                         )}
+                      </div>
+
+                      {/* 指定页数采集 */}
+                      <div className="relative border rounded-lg p-3 pr-8 transition-all border-gray-200 hover:bg-gray-50">
+                        <ModeTip>
+                          <div className="space-y-1">
+                            <p className="font-medium text-gray-900">指定页数采集</p>
+                            <p>历史采集：按指定页数向更早的历史话题抓取。</p>
+                            <p>增量采集：按指定页数从当前衔接点向后补齐新话题。</p>
+                          </div>
+                        </ModeTip>
+                        <div className="flex items-center justify-between mb-2">
+                          <div className="flex items-center gap-2">
+                            <BookOpen className="h-3 w-3 text-violet-600" />
+                            <span className="text-xs font-medium text-violet-700">指定页数采集</span>
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs"
+                            disabled={!!crawlLoading}
+                            onClick={() => setPagedCrawlMode('historical')}
+                          >
+                            历史采集
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 text-xs"
+                            disabled={!!crawlLoading}
+                            onClick={() => setPagedCrawlMode('incremental')}
+                          >
+                            增量采集
+                          </Button>
+                        </div>
                       </div>
 
                       {/* 获取最新记录 */}
@@ -3349,6 +3645,51 @@ const [downloadTimeDialogOpen, setDownloadTimeDialogOpen] = useState<boolean>(fa
         pagesPerBatch={crawlPagesPerBatch}
         onSettingsChange={handleCrawlSettingsChange}
       />
+
+      <Dialog open={pagedCrawlMode !== null} onOpenChange={(open) => !open && setPagedCrawlMode(null)}>
+        <DialogContent className="sm:max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle>{pagedCrawlMode === 'historical' ? '历史采集' : '增量采集'}</DialogTitle>
+            <DialogDescription>
+              {pagedCrawlMode === 'historical'
+                ? '从当前历史衔接点继续向更早话题采集。'
+                : '从当前衔接点继续采集更新话题。'}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4 py-2 sm:grid-cols-2">
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-gray-700" htmlFor="detail-paged-pages">采集页数</label>
+              <Input
+                id="detail-paged-pages"
+                type="number"
+                min={1}
+                max={1000}
+                value={pagedPages}
+                onChange={(e) => setPagedPages(Number(e.target.value) || 10)}
+                className="h-8 text-xs"
+              />
+            </div>
+            <div className="space-y-2">
+              <label className="text-xs font-medium text-gray-700" htmlFor="detail-paged-per-page">每页数量</label>
+              <Input
+                id="detail-paged-per-page"
+                type="number"
+                min={1}
+                max={100}
+                value={pagedPerPage}
+                onChange={(e) => setPagedPerPage(Number(e.target.value) || 20)}
+                className="h-8 text-xs"
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPagedCrawlMode(null)}>取消</Button>
+            <Button onClick={() => void handlePagedCrawl()} disabled={!!crawlLoading}>
+              {crawlLoading ? '创建任务中...' : '创建任务'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={scheduleDialogOpen} onOpenChange={setScheduleDialogOpen}>
         <DialogContent className="max-h-[85vh] w-[95vw] max-w-3xl overflow-y-auto">

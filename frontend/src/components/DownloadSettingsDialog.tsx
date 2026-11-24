@@ -12,6 +12,9 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Loader2 } from 'lucide-react';
+import { apiClient } from '@/lib/api';
+import { toast } from 'sonner';
 
 interface DownloadSettingsDialogProps {
   open: boolean;
@@ -47,32 +50,47 @@ export default function DownloadSettingsDialog({
   const [downloadIntervalMax, setDownloadIntervalMax] = useState<number | ''>(30);
   const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(30);
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(60);
+  const [longDelayInterval, setLongDelayInterval] = useState<number>(10);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('fast');
+  const [saving, setSaving] = useState(false);
 
-  // 当对话框打开时，同步当前设置值
+  // 当对话框打开时，从后端加载下载器设置
   useEffect(() => {
-    if (open) {
-      setLocalDownloadInterval(downloadInterval);
-      setLocalLongSleepInterval(longSleepInterval);
-      setLocalFilesPerBatch(filesPerBatch);
+    if (!open) return;
+    setLocalDownloadInterval(downloadInterval);
+    setLocalLongSleepInterval(longSleepInterval);
+    setLocalFilesPerBatch(filesPerBatch);
 
-      // 如果是第一次打开，默认设置为快速配置
-      if (downloadInterval === 1.0 && longSleepInterval === 60.0 && filesPerBatch === 10) {
-        setPreset('fast');
-      }
-    }
+    let cancelled = false;
+    apiClient.getDownloaderSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        setDownloadIntervalMin(settings.download_interval_min);
+        setDownloadIntervalMax(settings.download_interval_max);
+        setLongDelayInterval(settings.long_delay_interval);
+        setLongSleepIntervalMin(settings.long_delay_min);
+        setLongSleepIntervalMax(settings.long_delay_max);
+        setSelectedPreset(null);
+      })
+      .catch((error) => {
+        console.warn('加载后端下载器设置失败，使用当前页面设置:', error);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [open, downloadInterval, longSleepInterval, filesPerBatch]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // 确保所有值都有默认值
-    const finalDownloadIntervalMin = downloadIntervalMin || 15;
-    const finalDownloadIntervalMax = downloadIntervalMax || 30;
-    const finalLongSleepIntervalMin = longSleepIntervalMin || 30;
-    const finalLongSleepIntervalMax = longSleepIntervalMax || 60;
-    const finalFilesPerBatch = localFilesPerBatch || 10;
+    const finalDownloadIntervalMin = Number(downloadIntervalMin || 15);
+    const finalDownloadIntervalMax = Number(downloadIntervalMax || 30);
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 30);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 60);
+    const finalFilesPerBatch = Number(localFilesPerBatch || 10);
 
-    onSettingsChange({
+    const settingsToSend = {
       downloadInterval: useRandomInterval
         ? (finalDownloadIntervalMin + finalDownloadIntervalMax) / 2
         : Math.round((finalDownloadIntervalMin + finalDownloadIntervalMax) / 2),
@@ -84,8 +102,31 @@ export default function DownloadSettingsDialog({
       downloadIntervalMax: useRandomInterval ? finalDownloadIntervalMax : undefined,
       longSleepIntervalMin: useRandomInterval ? finalLongSleepIntervalMin : undefined,
       longSleepIntervalMax: useRandomInterval ? finalLongSleepIntervalMax : undefined,
-    });
+    };
+
+    setSaving(true);
+    let backendSaved = true;
+    try {
+      await apiClient.updateDownloaderSettings({
+        download_interval_min: finalDownloadIntervalMin,
+        download_interval_max: finalDownloadIntervalMax,
+        long_delay_interval: longDelayInterval,
+        long_delay_min: finalLongSleepIntervalMin,
+        long_delay_max: finalLongSleepIntervalMax,
+      });
+    } catch (error) {
+      backendSaved = false;
+      console.warn('更新后端下载器设置失败:', error);
+    }
+
+    onSettingsChange(settingsToSend);
+    if (backendSaved) {
+      toast.success('下载设置已保存到后端');
+    } else {
+      toast.warning('下载设置已应用到本次任务，但后端下载器尚未初始化，未能同步到运行实例');
+    }
     onOpenChange(false);
+    setSaving(false);
   };
 
   const handleCancel = () => {
@@ -284,6 +325,19 @@ export default function DownloadSettingsDialog({
             </p>
           </div>
 
+          <div className="space-y-2">
+            <Label htmlFor="longDelayInterval">长休眠触发间隔（批次）</Label>
+            <Input
+              id="longDelayInterval"
+              type="number"
+              min="1"
+              max="100"
+              value={longDelayInterval}
+              onChange={(e) => setLongDelayInterval(Number(e.target.value) || 10)}
+            />
+            <p className="text-xs text-gray-500">下载多少个批次后触发一次长休眠。</p>
+          </div>
+
           {/* 批次大小 */}
           <div className="space-y-2">
             <Label htmlFor="filesPerBatch">批次大小 (个文件)</Label>
@@ -371,7 +425,8 @@ export default function DownloadSettingsDialog({
           <Button type="button" variant="outline" onClick={handleCancel}>
             取消
           </Button>
-          <Button type="button" onClick={handleSave}>
+          <Button type="button" onClick={() => void handleSave()} disabled={saving}>
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
             保存设置
           </Button>
         </DialogFooter>

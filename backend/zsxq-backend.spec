@@ -7,12 +7,15 @@ block_cipher = None
 # Pillow 含 C 扩展与资源文件，需整体收集，避免打包后 WebP 压缩失败
 pil_datas, pil_binaries, pil_hiddenimports = collect_all('PIL')
 
+# ReportLab 含字体/编码资源与 C 扩展，整体收集以保证打包后中文 PDF 可生成
+reportlab_datas, reportlab_binaries, reportlab_hiddenimports = collect_all('reportlab')
+
 
 a = Analysis(
     ['../main.py'],
     pathex=['..'],
-    binaries=pil_binaries,
-    datas=pil_datas,
+    binaries=pil_binaries + reportlab_binaries,
+    datas=pil_datas + reportlab_datas,
     hiddenimports=[
         'uvicorn.logging',
         'uvicorn.loops',
@@ -48,9 +51,10 @@ a = Analysis(
         'backend.zsxq_retry',
         'backend.zsxq_request_profiles',
         'backend.zsxq_markdown_exporter',
+        'backend.zsxq_pdf_exporter',
         'backend.zsxq_file_downloader',
         'backend.packaged_path',
-    ] + pil_hiddenimports,
+    ] + pil_hiddenimports + reportlab_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

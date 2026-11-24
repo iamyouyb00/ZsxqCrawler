@@ -12,6 +12,9 @@ import {
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { Loader2 } from 'lucide-react';
+import { apiClient } from '@/lib/api';
+import { toast } from 'sonner';
 
 interface CrawlSettingsDialogProps {
   open: boolean;
@@ -49,30 +52,42 @@ export default function CrawlSettingsDialog({
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(300);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('standard');
+  const [saving, setSaving] = useState(false);
 
-  // 当对话框打开时，同步当前设置值
+  // 当对话框打开时，从后端加载已持久化的爬取设置
   useEffect(() => {
-    if (open) {
-      setLocalCrawlInterval(crawlInterval);
-      setLocalLongSleepInterval(longSleepInterval);
-      setLocalPagesPerBatch(pagesPerBatch);
+    if (!open) return;
+    setLocalCrawlInterval(crawlInterval);
+    setLocalLongSleepInterval(longSleepInterval);
+    setLocalPagesPerBatch(pagesPerBatch);
 
-      // 如果是第一次打开，默认设置为标准配置
-      if (crawlInterval === 3.5 && longSleepInterval === 240 && pagesPerBatch === 15) {
-        setPreset('standard');
-      }
-    }
+    let cancelled = false;
+    apiClient.getCrawlSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        setCrawlIntervalMin(settings.crawl_interval_min);
+        setCrawlIntervalMax(settings.crawl_interval_max);
+        setLongSleepIntervalMin(settings.long_sleep_interval_min);
+        setLongSleepIntervalMax(settings.long_sleep_interval_max);
+        setLocalPagesPerBatch(settings.pages_per_batch);
+        setSelectedPreset(null);
+      })
+      .catch((error) => {
+        console.warn('加载后端爬取设置失败，使用当前页面设置:', error);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [open, crawlInterval, longSleepInterval, pagesPerBatch]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // 确保所有值都有默认值
-    const finalCrawlIntervalMin = crawlIntervalMin || 2;
-    const finalCrawlIntervalMax = crawlIntervalMax || 5;
-    const finalLongSleepIntervalMin = longSleepIntervalMin || 180;
-    const finalLongSleepIntervalMax = longSleepIntervalMax || 300;
-    const finalPagesPerBatch = Math.max(localPagesPerBatch || 15, 5); // 确保最小值为5
-
-
+    const finalCrawlIntervalMin = Number(crawlIntervalMin || 2);
+    const finalCrawlIntervalMax = Number(crawlIntervalMax || 5);
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 180);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 300);
+    const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || 15), 5);
 
     const settingsToSend = {
       crawlInterval: useRandomInterval
@@ -88,13 +103,23 @@ export default function CrawlSettingsDialog({
       longSleepIntervalMax: useRandomInterval ? finalLongSleepIntervalMax : undefined,
     };
 
+    setSaving(true);
     try {
+      await apiClient.updateCrawlSettings({
+        crawl_interval_min: finalCrawlIntervalMin,
+        crawl_interval_max: finalCrawlIntervalMax,
+        long_sleep_interval_min: finalLongSleepIntervalMin,
+        long_sleep_interval_max: finalLongSleepIntervalMax,
+        pages_per_batch: finalPagesPerBatch,
+      });
       onSettingsChange(settingsToSend);
+      toast.success('爬取设置已保存到后端');
+      onOpenChange(false);
     } catch (error) {
-      console.error('CrawlSettingsDialog handleSave - onSettingsChange 调用失败:', error);
+      toast.error(`保存爬取设置失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setSaving(false);
     }
-
-    onOpenChange(false);
   };
 
   const handleCancel = () => {
@@ -380,7 +405,8 @@ export default function CrawlSettingsDialog({
           <Button type="button" variant="outline" onClick={handleCancel}>
             取消
           </Button>
-          <Button type="button" onClick={handleSave}>
+          <Button type="button" onClick={() => void handleSave()} disabled={saving}>
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
             保存设置
           </Button>
         </DialogFooter>

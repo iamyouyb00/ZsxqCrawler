@@ -4,6 +4,8 @@ import { useEffect, useState } from 'react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { RotateCcw, Settings } from 'lucide-react';
@@ -40,6 +42,9 @@ export default function CrawlPanel({ onStatsUpdate, selectedGroup }: CrawlPanelP
   const [gapCandidates, setGapCandidates] = useState<GapCandidate[]>([]);
   const [gapCandidatesLoading, setGapCandidatesLoading] = useState(false);
   const [selectedGapIndex, setSelectedGapIndex] = useState<number | null>(null);
+  const [pagedCrawlMode, setPagedCrawlMode] = useState<'historical' | 'incremental' | null>(null);
+  const [pagedPages, setPagedPages] = useState(10);
+  const [pagedPerPage, setPagedPerPage] = useState(20);
 
   const refreshLocalGroupStats = async () => {
     if (!selectedGroup) {
@@ -174,6 +179,38 @@ export default function CrawlPanel({ onStatsUpdate, selectedGroup }: CrawlPanelP
       toast.success(`任务已创建: ${response.task_id}`);
       onStatsUpdate();
       setCrawlLatestOpen(false);
+    } catch (error) {
+      toast.error(`创建任务失败: ${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setLoading(null);
+    }
+  };
+
+  const handlePagedCrawlConfirm = async () => {
+    if (!selectedGroup || !pagedCrawlMode) {
+      toast.error('请先选择一个群组');
+      return;
+    }
+
+    try {
+      setLoading(pagedCrawlMode);
+      const crawlSettings = {
+        crawlIntervalMin,
+        crawlIntervalMax,
+        longSleepIntervalMin,
+        longSleepIntervalMax,
+        pagesPerBatch: Math.max(pagesPerBatch, 5),
+      };
+      const response = pagedCrawlMode === 'historical'
+        ? await apiClient.crawlHistorical(selectedGroup.group_id, pagedPages, pagedPerPage, crawlSettings)
+        : await apiClient.crawlIncremental(selectedGroup.group_id, pagedPages, pagedPerPage, crawlSettings);
+
+      toast.success(`任务已创建: ${response.task_id}`);
+      onStatsUpdate();
+      setPagedCrawlMode(null);
+      setTimeout(() => {
+        refreshLocalGroupStats();
+      }, 2000);
     } catch (error) {
       toast.error(`创建任务失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
@@ -588,7 +625,88 @@ export default function CrawlPanel({ onStatsUpdate, selectedGroup }: CrawlPanelP
           </AlertDialog>
         </CardContent>
       </Card>
+
+      <Card className="relative">
+        <ModeTip>
+          <div className="space-y-1">
+            <p className="font-medium text-gray-900">指定页数采集</p>
+            <p>历史采集：按指定页数向更早的历史话题抓取。</p>
+            <p>增量采集：按指定页数从当前衔接点向后补齐新话题。</p>
+          </div>
+        </ModeTip>
+        <CardHeader className="pr-10">
+          <CardTitle className="flex items-center gap-2">
+            <Badge variant="secondary">🧭</Badge>
+            指定页数采集
+          </CardTitle>
+          <CardDescription>适合只想抓取少量页面的场景</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              variant="outline"
+              onClick={() => setPagedCrawlMode('historical')}
+              disabled={Boolean(loading)}
+            >
+              历史采集
+            </Button>
+            <Button
+              variant="outline"
+              onClick={() => setPagedCrawlMode('incremental')}
+              disabled={Boolean(loading)}
+            >
+              增量采集
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">点击后设置页数与每页数量，再创建后台任务。</p>
+        </CardContent>
+      </Card>
       </div>
+
+      <Dialog open={pagedCrawlMode !== null} onOpenChange={(open) => !open && setPagedCrawlMode(null)}>
+        <DialogContent className="sm:max-w-[420px]">
+          <DialogHeader>
+            <DialogTitle>{pagedCrawlMode === 'historical' ? '历史采集' : '增量采集'}</DialogTitle>
+            <DialogDescription>
+              {pagedCrawlMode === 'historical'
+                ? '从当前历史衔接点继续向更早话题采集。'
+                : '从当前衔接点继续采集更新话题。'}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="grid gap-4 py-2 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label htmlFor="paged-pages">采集页数</Label>
+              <Input
+                id="paged-pages"
+                type="number"
+                min={1}
+                max={1000}
+                value={pagedPages}
+                onChange={(e) => setPagedPages(Number(e.target.value) || 10)}
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="paged-per-page">每页数量</Label>
+              <Input
+                id="paged-per-page"
+                type="number"
+                min={1}
+                max={100}
+                value={pagedPerPage}
+                onChange={(e) => setPagedPerPage(Number(e.target.value) || 20)}
+              />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setPagedCrawlMode(null)}>
+              取消
+            </Button>
+            <Button onClick={() => void handlePagedCrawlConfirm()} disabled={Boolean(loading)}>
+              {loading ? '创建任务中...' : '创建任务'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <CrawlLatestDialog
         open={crawlLatestOpen}

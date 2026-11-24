@@ -35,6 +35,7 @@ win:
 
 nsis:
   oneClick: false
+  include: installer.nsh
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true

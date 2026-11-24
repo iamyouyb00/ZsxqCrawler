@@ -92,10 +92,13 @@ async function openLocalDatabaseFolder() {
     if (error) {
       console.error(`打开本地数据库目录失败: ${error}`);
       dialog.showErrorBox("Open Local Database Folder", error);
+      return null;
     }
+    return target;
   } catch (e) {
     console.error(`打开本地数据库目录失败: ${e.message}`);
     dialog.showErrorBox("Open Local Database Folder", e.message);
+    return null;
   }
 }
 
@@ -597,6 +600,10 @@ ipcMain.handle("get-output-dir", () => {
 
 ipcMain.handle("get-data-dir", () => {
   return getDataDir();
+});
+
+ipcMain.handle("open-local-database-folder", () => {
+  return openLocalDatabaseFolder();
 });
 
 ipcMain.handle("get-auto-launch", () => {

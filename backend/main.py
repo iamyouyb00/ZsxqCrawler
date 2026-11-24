@@ -15,10 +15,11 @@ import sqlite3
 import tempfile
 import threading
 import zipfile
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Literal
 from datetime import datetime
 from contextlib import asynccontextmanager
 import json
+import re
 import requests
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
@@ -97,6 +98,7 @@ from .zsxq_markdown_exporter import (
     write_temp_markdown_file,
     write_temp_topic_archive,
 )
+from .zsxq_pdf_exporter import build_topics_pdf
 from .schedule_manager import (
     ScheduleManager,
     ScheduleSettings,
@@ -376,7 +378,87 @@ def get_cached_local_group_ids(force_refresh: bool = False) -> set:
 
 # Pydantic模型定义
 class ConfigModel(BaseModel):
-    cookie: str = Field(..., description="知识星球Cookie")
+    cookie: Optional[str] = Field(default=None, description="知识星球Cookie；留空表示不修改")
+    group_id: Optional[str] = Field(default=None, description="命令行模式群组ID；留空表示不修改")
+    download_dir: Optional[str] = Field(default=None, description="下载目录")
+    database_path: Optional[str] = Field(default=None, description="自定义数据库路径；空字符串表示恢复自动管理")
+
+
+def _toml_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def _upsert_toml_value(
+    text: str,
+    section: str,
+    key: str,
+    value: Any,
+    *,
+    comment_if_empty: bool = False,
+) -> str:
+    """在保留其它配置与注释的前提下更新一个 TOML 标量字段。"""
+    lines = text.splitlines()
+    section_re = re.compile(r"^\s*\[\s*" + re.escape(section) + r"\s*\]\s*(?:#.*)?$")
+    key_re = re.compile(r"^\s*" + re.escape(key) + r"\s*=")
+    commented_key_re = re.compile(r"^\s*#\s*" + re.escape(key) + r"\s*=")
+    literal = _toml_literal(value)
+    empty_value = value == "" or value is None
+    replacement = f"# {key} = {literal}" if comment_if_empty and empty_value else f"{key} = {literal}"
+
+    section_start = -1
+    for index, line in enumerate(lines):
+        if section_re.match(line):
+            section_start = index
+            break
+
+    if section_start >= 0:
+        section_end = len(lines)
+        for index in range(section_start + 1, len(lines)):
+            if re.match(r"^\s*\[", lines[index]):
+                section_end = index
+                break
+
+        for index in range(section_start + 1, section_end):
+            if key_re.match(lines[index]):
+                lines[index] = replacement
+                return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+        for index in range(section_start + 1, section_end):
+            if commented_key_re.match(lines[index]):
+                lines[index] = replacement
+                return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+        insert_at = section_end
+        while insert_at > section_start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        lines.insert(insert_at, replacement)
+        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
+
+    if lines and lines[-1].strip():
+        lines.append("")
+    lines.append(f"[{section}]")
+    lines.append(replacement)
+    return "\n".join(lines) + "\n"
+
+
+def _get_writable_config_path() -> str:
+    try:
+        from .packaged_path import get_config_path
+        return get_config_path()
+    except ImportError:
+        return os.path.join(project_root, "config.toml")
+
+
+def _read_config_text(config_path: str) -> str:
+    if not os.path.exists(config_path):
+        return "[auth]\n[download]\n[database]\n[crawl]\n"
+    with open(config_path, "r", encoding="utf-8") as f:
+        return f.read()
+
 
 class CrawlHistoricalRequest(BaseModel):
     pages: int = Field(default=10, ge=1, le=1000, description="爬取页数")
@@ -446,6 +528,15 @@ class AccountCreateRequest(BaseModel):
 
 class AssignGroupAccountRequest(BaseModel):
     account_id: str = Field(..., description="账号ID")
+
+class TopicsPdfExportRequest(BaseModel):
+    group_id: str = Field(..., description="群组ID")
+    mode: Literal["selected", "first", "all"] = Field(default="selected", description="打印范围")
+    topic_ids: List[str] = Field(default_factory=list, max_length=5000, description="选中话题ID列表")
+    count: Optional[int] = Field(default=None, ge=1, le=5000, description="打印最新前N个话题")
+    search: Optional[str] = Field(default=None, description="按当前搜索词筛选打印范围")
+    tag_id: Optional[int] = Field(default=None, description="按当前标签筛选打印范围")
+    include_comments: bool = Field(default=True, description="是否包含话题下的回答/评论")
 
 class GroupInfo(BaseModel):
     group_id: int
@@ -2331,52 +2422,63 @@ async def get_import_report(report_id: str):
 async def get_config():
     """获取当前配置"""
     try:
-        config = load_config()
-        auth_config = (config or {}).get('auth', {}) if config else {}
-        cookie = auth_config.get('cookie', '') if auth_config else ''
+        config = load_config() or {}
+        auth_config = config.get('auth', {}) or {}
+        download_config = config.get('download', {}) or {}
+        database_config = config.get('database', {}) or {}
+        cookie = str(auth_config.get('cookie') or '')
+        group_id = str(auth_config.get('group_id') or '')
 
         configured = is_configured()
 
-        # 隐藏敏感信息，仅返回配置状态和下载相关配置
+        # Cookie 保持脱敏；其它可编辑字段返回真实值供设置界面回显。
         return {
             "configured": configured,
             "auth": {
                 "cookie": "***" if cookie and cookie != "your_cookie_here" else "未配置",
+                "group_id": "" if group_id == "your_group_id_here" else group_id,
             },
-            "database": config.get('database', {}) if config else {},
-            "download": config.get('download', {}) if config else {}
+            "database": {"path": str(database_config.get('path') or '')},
+            "download": {"dir": str(download_config.get('dir') or 'downloads')}
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取配置失败: {str(e)}")
 
 @app.post("/api/config")
 async def update_config(config: ConfigModel):
-    """更新配置"""
+    """更新配置（字段级合并，避免覆盖未提交的隐藏配置）"""
+    global crawler_instance
     try:
-        # 创建配置内容
-        config_content = f"""# 知识星球数据采集器配置文件
-# 通过Web界面自动生成
+        config_path = _get_writable_config_path()
+        config_content = _read_config_text(config_path)
 
-[auth]
-# 知识星球登录Cookie
-cookie = {json.dumps(config.cookie or "", ensure_ascii=False)}
+        if config.cookie is not None:
+            cookie = config.cookie.strip()
+            if cookie and cookie not in ("***", "未配置", "your_cookie_here"):
+                config_content = _upsert_toml_value(config_content, "auth", "cookie", cookie)
 
-[download]
-# 下载目录
-dir = "downloads"
-"""
+        if config.group_id is not None:
+            group_id = config.group_id.strip()
+            config_content = _upsert_toml_value(config_content, "auth", "group_id", group_id)
 
-        # 保存配置文件（打包/绿色版写入数据目录，保证可写且重启后仍生效）
-        try:
-            from .packaged_path import get_config_path
-            config_path = get_config_path()
-        except ImportError:
-            config_path = os.path.join(project_root, "config.toml")
+        if config.download_dir is not None:
+            download_dir = config.download_dir.strip() or "downloads"
+            config_content = _upsert_toml_value(config_content, "download", "dir", download_dir)
+
+        if config.database_path is not None:
+            database_path = config.database_path.strip()
+            config_content = _upsert_toml_value(
+                config_content,
+                "database",
+                "path",
+                database_path,
+                comment_if_empty=True,
+            )
+
         with open(config_path, 'w', encoding='utf-8') as f:
             f.write(config_content)
 
         # 重置爬虫实例，强制重新加载配置
-        global crawler_instance
         crawler_instance = None
         clear_account_detect_cache()
 
@@ -4887,6 +4989,198 @@ async def export_topic_markdown(topic_id: str, group_id: str,
         raise HTTPException(status_code=500, detail=f"Export Markdown failed: {str(e)}")
 
 
+def _resolve_pdf_topic_ids(db: ZSXQDatabase, group_id: str, payload: TopicsPdfExportRequest) -> List[str]:
+    if payload.mode == "selected":
+        topic_ids = [str(item).strip() for item in payload.topic_ids if str(item).strip()]
+        if not topic_ids:
+            raise HTTPException(status_code=400, detail="请选择要打印的话题")
+        return topic_ids
+
+    joins: List[str] = []
+    where = ["t.group_id = ?"]
+    params: List[Any] = [group_id]
+
+    if payload.tag_id is not None:
+        joins.append("INNER JOIN topic_tags tt ON t.topic_id = tt.topic_id")
+        where.append("tt.tag_id = ?")
+        params.append(payload.tag_id)
+
+    search = (payload.search or "").strip()
+    if search:
+        joins.extend([
+            "LEFT JOIN questions q ON t.topic_id = q.topic_id",
+            "LEFT JOIN answers a ON t.topic_id = a.topic_id",
+            "LEFT JOIN talks tk ON t.topic_id = tk.topic_id",
+        ])
+        where.append("(t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)")
+        params.extend([f"%{search}%"] * 3)
+
+    sql = (
+        "SELECT DISTINCT t.topic_id FROM topics t "
+        + " ".join(joins)
+        + " WHERE " + " AND ".join(where)
+        + " ORDER BY t.create_time DESC"
+    )
+    if payload.mode == "first":
+        sql += " LIMIT ?"
+        params.append(payload.count or 20)
+
+    return [str(row[0]) for row in db.conn.execute(sql, params).fetchall()]
+
+
+@app.post("/api/topics/export-pdf")
+async def export_topics_pdf(payload: TopicsPdfExportRequest):
+    """将选中、最新前N个或全部话题及其回答/评论导出为单个 PDF。"""
+    group_id = str(payload.group_id).strip()
+    db = _open_local_topics_db(group_id)
+    details: List[Dict[str, Any]] = []
+    seen = set()
+    missing = []
+
+    try:
+        topic_ids = _resolve_pdf_topic_ids(db, group_id, payload)
+        for topic_id in topic_ids:
+            if topic_id in seen:
+                continue
+            seen.add(topic_id)
+            detail = db.get_topic_detail(topic_id)
+            if detail:
+                details.append(detail)
+            else:
+                missing.append(topic_id)
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取话题详情失败: {str(e)}")
+    finally:
+        db.close()
+
+    if missing:
+        log_warning(f"PDF export skipped missing topics: group={group_id}, count={len(missing)}")
+
+    if not details:
+        raise HTTPException(status_code=404, detail="未找到可导出的话题")
+
+    pdf_bytes = await asyncio.to_thread(
+        build_topics_pdf,
+        details,
+        group_id=group_id,
+        include_comments=payload.include_comments,
+        page_break_between_topics=(payload.mode == "selected"),
+    )
+    filename = f"zsxq_topics_{safe_filename(group_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+def run_pdf_export_task(task_id: str, payload_data: Dict[str, Any]) -> None:
+    payload = TopicsPdfExportRequest(**payload_data)
+    group_id = str(payload.group_id).strip()
+    db = _open_local_topics_db(group_id)
+    details: List[Dict[str, Any]] = []
+
+    try:
+        update_task(task_id, "running", "正在解析打印范围...")
+        topic_ids = _resolve_pdf_topic_ids(db, group_id, payload)
+        total = len(topic_ids)
+        add_task_log(task_id, f"打印范围确定：{total} 个话题，包含评论={'是' if payload.include_comments else '否'}")
+        if total == 0:
+            raise RuntimeError("未找到可导出的话题")
+
+        seen = set()
+        for index, topic_id in enumerate(topic_ids, start=1):
+            if is_task_stopped(task_id):
+                return
+            if topic_id in seen:
+                continue
+            seen.add(topic_id)
+            detail = db.get_topic_detail(topic_id)
+            if detail:
+                details.append(detail)
+            if index % 100 == 0 or index == total:
+                add_task_log(task_id, f"读取话题详情：{index}/{total}")
+
+        if not details:
+            raise RuntimeError("未找到可导出的话题详情")
+        if is_task_stopped(task_id):
+            return
+
+        update_task(task_id, "running", f"正在生成 PDF（{len(details)} 个话题）...")
+        pdf_bytes = build_topics_pdf(
+            details,
+            group_id=group_id,
+            include_comments=payload.include_comments,
+            page_break_between_topics=False,
+        )
+
+        export_dir = os.path.join(_get_output_dir(), "exports")
+        os.makedirs(export_dir, exist_ok=True)
+        filename = f"zsxq_topics_{safe_filename(group_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        pdf_path = os.path.join(export_dir, filename)
+        with open(pdf_path, "wb") as f:
+            f.write(pdf_bytes)
+
+        update_task(
+            task_id,
+            "completed",
+            f"PDF 已生成：{len(details)} 个话题",
+            {
+                "pdf_path": pdf_path,
+                "filename": filename,
+                "topics_count": len(details),
+                "size_bytes": len(pdf_bytes),
+            },
+        )
+    except HTTPException as exc:
+        update_task(task_id, "failed", str(exc.detail))
+    except Exception as exc:
+        add_task_log(task_id, f"生成 PDF 失败：{exc}")
+        update_task(task_id, "failed", f"生成 PDF 失败：{exc}")
+    finally:
+        db.close()
+
+
+@app.post("/api/topics/export-pdf-task")
+async def create_topics_pdf_task(payload: TopicsPdfExportRequest):
+    """创建大范围 PDF 导出后台任务，避免前端请求等待超时。"""
+    description = {
+        "selected": f"打印选中话题（{len(payload.topic_ids)} 个）",
+        "first": f"打印最新 {payload.count or 20} 个话题",
+        "all": "打印全部话题",
+    }.get(payload.mode, "打印话题")
+    task_id = create_task("pdf_export", description)
+    asyncio.create_task(asyncio.to_thread(run_pdf_export_task, task_id, payload.model_dump()))
+    return {"task_id": task_id, "message": "PDF 导出任务已创建", "success": True}
+
+
+@app.get("/api/pdf-exports/{task_id}/download")
+async def download_topics_pdf(task_id: str):
+    task = current_tasks.get(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="PDF 导出任务不存在")
+    if task.get("status") != "completed":
+        raise HTTPException(status_code=409, detail="PDF 尚未生成完成")
+
+    result = task.get("result") or {}
+    pdf_path = str(result.get("pdf_path") or "")
+    filename = str(result.get("filename") or "topics.pdf")
+    if not pdf_path or not os.path.isfile(pdf_path):
+        raise HTTPException(status_code=404, detail="PDF 文件不存在或已被清理")
+
+    return FileResponse(
+        pdf_path,
+        media_type="application/pdf",
+        filename=filename,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @app.post("/api/topics/{topic_id}/{group_id}/refresh")
 async def refresh_topic(topic_id: str, group_id: str):
     """实时更新单个话题信息"""
@@ -5539,29 +5833,67 @@ async def get_local_video(group_id: str, video_path: str):
         raise HTTPException(status_code=500, detail=f"获取视频失败: {str(e)}")
 
 
+_DEFAULT_CRAWL_SETTINGS = {
+    "crawl_interval_min": 2.0,
+    "crawl_interval_max": 5.0,
+    "long_sleep_interval_min": 180.0,
+    "long_sleep_interval_max": 300.0,
+    "pages_per_batch": 15,
+}
+
+
 @app.get("/api/settings/crawl")
 async def get_crawl_settings():
-    """获取话题爬取设置"""
+    """获取话题爬取设置（从 config.toml 的 [crawl] 读取）"""
     try:
-        # 返回默认设置
-        return {
-            "crawl_interval_min": 2.0,
-            "crawl_interval_max": 5.0,
-            "long_sleep_interval_min": 180.0,
-            "long_sleep_interval_max": 300.0,
-            "pages_per_batch": 15
-        }
+        config = load_config() or {}
+        stored = config.get("crawl", {}) or {}
+        result: Dict[str, Any] = {}
+        for key, default in _DEFAULT_CRAWL_SETTINGS.items():
+            raw_value = stored.get(key, default)
+            try:
+                result[key] = type(default)(raw_value)
+            except (TypeError, ValueError):
+                result[key] = default
+        return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取爬取设置失败: {str(e)}")
 
 
 @app.post("/api/settings/crawl")
 async def update_crawl_settings(settings: dict):
-    """更新话题爬取设置"""
+    """更新话题爬取设置并持久化到 config.toml 的 [crawl] 段"""
     try:
-        # 这里可以将设置保存到配置文件或数据库
-        # 目前只是返回成功，实际设置通过API参数传递
-        return {"success": True, "message": "爬取设置已更新"}
+        payload = settings or {}
+        values: Dict[str, Any] = {}
+        for key, default in _DEFAULT_CRAWL_SETTINGS.items():
+            raw_value = payload.get(key, default)
+            try:
+                values[key] = type(default)(raw_value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"{key} 不是有效数值")
+
+        if values["crawl_interval_min"] < 0.1 or values["crawl_interval_max"] > 60:
+            raise HTTPException(status_code=400, detail="爬取间隔需在 0.1~60 秒之间")
+        if values["crawl_interval_min"] >= values["crawl_interval_max"]:
+            raise HTTPException(status_code=400, detail="最小爬取间隔必须小于最大爬取间隔")
+        if values["long_sleep_interval_min"] < 60 or values["long_sleep_interval_max"] > 7200:
+            raise HTTPException(status_code=400, detail="长休眠时间需在 60~7200 秒之间")
+        if values["long_sleep_interval_min"] >= values["long_sleep_interval_max"]:
+            raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
+        if values["pages_per_batch"] < 5 or values["pages_per_batch"] > 50:
+            raise HTTPException(status_code=400, detail="每批页数需在 5~50 之间")
+
+        config_path = _get_writable_config_path()
+        config_content = _read_config_text(config_path)
+        for key, value in values.items():
+            config_content = _upsert_toml_value(config_content, "crawl", key, value)
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write(config_content)
+
+        return {"success": True, "message": "爬取设置已更新", "settings": values}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新爬取设置失败: {str(e)}")
 

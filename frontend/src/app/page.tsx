@@ -16,6 +16,7 @@ import ConfigPanel from '@/components/ConfigPanel';
 import GroupSelector from '@/components/GroupSelector';
 import AccountPanel from '@/components/AccountPanel';
 import McpPromptDialog from '@/components/McpPromptDialog';
+import SystemSettingsDialog from '@/components/SystemSettingsDialog';
 
 export default function Home() {
   const [stats, setStats] = useState<DatabaseStats | null>(null);
@@ -101,6 +102,7 @@ export default function Home() {
             </div>
             <div className="flex items-center gap-2">
               <McpPromptDialog />
+              <SystemSettingsDialog onSaved={loadStats} />
               <Button
                 variant="outline"
                 onClick={() => setSelectedGroup(null)}

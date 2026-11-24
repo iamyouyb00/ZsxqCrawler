@@ -77,6 +77,51 @@ export interface DatabaseStats {
   };
 }
 
+export interface AppConfig {
+  configured: boolean;
+  auth: {
+    cookie: string;
+    group_id: string;
+  };
+  database: {
+    path: string;
+  };
+  download: {
+    dir: string;
+  };
+}
+
+export interface AppConfigUpdate {
+  cookie?: string;
+  group_id?: string;
+  download_dir?: string;
+  database_path?: string;
+}
+
+export interface CrawlerRuntimeSettings {
+  min_delay: number;
+  max_delay: number;
+  long_delay_interval: number;
+  timestamp_offset_ms: number;
+  debug_mode: boolean;
+}
+
+export interface DownloaderRuntimeSettings {
+  download_interval_min: number;
+  download_interval_max: number;
+  long_delay_interval: number;
+  long_delay_min: number;
+  long_delay_max: number;
+}
+
+export interface CrawlSettings {
+  crawl_interval_min: number;
+  crawl_interval_max: number;
+  long_sleep_interval_min: number;
+  long_sleep_interval_max: number;
+  pages_per_batch: number;
+}
+
 export interface McpPromptInfo {
   project_root: string;
   script_path: string;
@@ -94,6 +139,16 @@ export interface Topic {
   reading_count: number;
   type: string;
   imported_at?: string;
+}
+
+export interface TopicsPdfExportRequest {
+  group_id: number | string;
+  mode?: 'selected' | 'first' | 'all';
+  topic_ids?: Array<number | string>;
+  count?: number;
+  search?: string;
+  tag_id?: number | null;
+  include_comments?: boolean;
 }
 
 export interface FileItem {
@@ -459,11 +514,11 @@ class ApiClient {
   }
 
   // 配置相关
-  async getConfig() {
+  async getConfig(): Promise<AppConfig> {
     return this.request('/api/config');
   }
 
-  async updateConfig(config: { cookie: string }) {
+  async updateConfig(config: AppConfigUpdate) {
     return this.request('/api/config', {
       method: 'POST',
       body: JSON.stringify(config),
@@ -583,6 +638,36 @@ class ApiClient {
       format,
     });
     return `${getApiBaseUrl() || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
+  }
+
+  async createTopicsPdfTask(payload: TopicsPdfExportRequest): Promise<TaskCreateResponse> {
+    return this.request('/api/topics/export-pdf-task', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  getTopicsPdfDownloadUrl(taskId: string): string {
+    return `${getApiBaseUrl() || this.baseUrl}/api/pdf-exports/${encodeURIComponent(taskId)}/download`;
+  }
+
+  async exportTopicsPdf(payload: TopicsPdfExportRequest): Promise<Blob> {
+    const response = await fetch(`${getApiBaseUrl() || this.baseUrl}/api/topics/export-pdf`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}: ${response.statusText}`;
+      try {
+        const data = await response.json();
+        detail = data?.detail || data?.message || detail;
+      } catch {
+        // 非 JSON 错误响应时保留 HTTP 状态描述。
+      }
+      throw new Error(detail);
+    }
+    return response.blob();
   }
 
   async deleteSingleTopic(groupId: number | string, topicId: number | string) {
@@ -966,34 +1051,22 @@ class ApiClient {
   }
 
   // 设置相关
-  async getCrawlerSettings() {
+  async getCrawlerSettings(): Promise<CrawlerRuntimeSettings> {
     return this.request('/api/settings/crawler');
   }
 
-  async updateCrawlerSettings(settings: {
-    min_delay: number;
-    max_delay: number;
-    long_delay_interval: number;
-    timestamp_offset_ms: number;
-    debug_mode: boolean;
-  }) {
+  async updateCrawlerSettings(settings: CrawlerRuntimeSettings) {
     return this.request('/api/settings/crawler', {
       method: 'POST',
       body: JSON.stringify(settings),
     });
   }
 
-  async getDownloaderSettings() {
+  async getDownloaderSettings(): Promise<DownloaderRuntimeSettings> {
     return this.request('/api/settings/downloader');
   }
 
-  async updateDownloaderSettings(settings: {
-    download_interval_min: number;
-    download_interval_max: number;
-    long_delay_interval: number;
-    long_delay_min: number;
-    long_delay_max: number;
-  }) {
+  async updateDownloaderSettings(settings: DownloaderRuntimeSettings) {
     return this.request('/api/settings/downloader', {
       method: 'POST',
       body: JSON.stringify(settings),
@@ -1027,17 +1100,11 @@ class ApiClient {
     return this.request('/api/schedule/skip-current', { method: 'POST' });
   }
 
-  async getCrawlSettings() {
+  async getCrawlSettings(): Promise<CrawlSettings> {
     return this.request('/api/settings/crawl');
   }
 
-  async updateCrawlSettings(settings: {
-    crawl_interval_min: number;
-    crawl_interval_max: number;
-    long_sleep_interval_min: number;
-    long_sleep_interval_max: number;
-    pages_per_batch: number;
-  }) {
+  async updateCrawlSettings(settings: CrawlSettings) {
     return this.request('/api/settings/crawl', {
       method: 'POST',
       body: JSON.stringify(settings),

@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld("electron", {
   getBackendPort: () => ipcRenderer.invoke("get-backend-port"),
   getOutputDir: () => ipcRenderer.invoke("get-output-dir"),
   getDataDir: () => ipcRenderer.invoke("get-data-dir"),
+  openLocalDatabaseFolder: () => ipcRenderer.invoke("open-local-database-folder"),
   getAutoLaunch: () => ipcRenderer.invoke("get-auto-launch"),
   setAutoLaunch: (enabled) => ipcRenderer.invoke("set-auto-launch", enabled),
   selectDirectory: () => ipcRenderer.invoke("select-directory"),
