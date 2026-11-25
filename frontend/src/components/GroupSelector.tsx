@@ -1,27 +1,17 @@
 'use client';
 
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
-import { MessageSquare, Crown, UserCog, RefreshCw, Trash2, Loader2, Download, Upload, HardDrive } from 'lucide-react';
-import { apiClient, ExportProgress, Group, GroupStats, ImportPreview, ImportProgress, ImportStrategy } from '@/lib/api';
+import { MessageSquare, Crown, RefreshCw, Trash2, Loader2, Upload, HardDrive } from 'lucide-react';
+import { apiClient, Group, GroupStats } from '@/lib/api';
 import { toast } from 'sonner';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { cn } from '@/lib/utils';
 import SafeImage from './SafeImage';
-import ImportGroupPreviewCard from './ImportGroupPreviewCard';
-import ExportDialog from './ExportDialog';
-import ImportProgressBar from './ImportProgressBar';
-import ImportStrategyPicker from './ImportStrategyPicker';
-import ImportReportDialog from './ImportReportDialog';
-import McpPromptDialog from './McpPromptDialog';
-import SystemSettingsDialog from './SystemSettingsDialog';
-import SchedulePanel from './SchedulePanel';
-import { Clock } from 'lucide-react';
 import '../styles/group-selector.css';
 
 interface GroupSelectorProps {
@@ -30,10 +20,6 @@ interface GroupSelectorProps {
 }
 
 type SourceFilter = 'all' | 'account' | 'local';
-type ResetAllResponse = {
-  success?: boolean;
-  message?: string;
-};
 type DeleteGroupResponse = {
   message?: string;
 };
@@ -47,47 +33,11 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [retryCount, setRetryCount] = useState(0);
   const [isRetrying, setIsRetrying] = useState(false);
   const [deletingGroups, setDeletingGroups] = useState<Set<number>>(new Set());
-  const [resettingAll, setResettingAll] = useState(false);
   const [exportingGroups, setExportingGroups] = useState<Set<number>>(new Set());
-  const [exportingAll, setExportingAll] = useState(false);
-  const [exportAllProgress, setExportAllProgress] = useState<ExportProgress | null>(null);
-  const [exportDialogOpen, setExportDialogOpen] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [importPreviewing, setImportPreviewing] = useState(false);
-  const [importFile, setImportFile] = useState<File | null>(null);
-  const [importFilePath, setImportFilePath] = useState<string | null>(null);
-  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
-  const [importStrategy, setImportStrategy] = useState<ImportStrategy>('merge');
-  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
-  const [importDialogOpen, setImportDialogOpen] = useState(false);
-  const [reportDialogOpen, setReportDialogOpen] = useState(false);
-  const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
-  const [reportRefreshKey, setReportRefreshKey] = useState(0);
-  const [importError, setImportError] = useState<string | null>(null);
-  const importInputRef = useRef<HTMLInputElement | null>(null);
   // 当前激活的来源筛选标签
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   // 用户点击某个群组卡片后正在跳转到详情页的群组 id；用于立即显示全屏加载遮罩
   const [navigatingTo, setNavigatingTo] = useState<{ id: number; name: string } | null>(null);
-
-  useEffect(() => {
-    if (!importing) return;
-    const poll = () => {
-      apiClient.getImportProgress().then(setImportProgress).catch(() => {
-        setImportProgress({
-          status: 'error',
-          percent: 0,
-          phase: '无法获取导入进度',
-          current: 0,
-          total: 0,
-          message: '请确认连接的是最新后端；可重启应用后重试',
-        });
-      });
-    };
-    poll();
-    const timer = window.setInterval(poll, 300);
-    return () => window.clearInterval(timer);
-  }, [importing]);
 
   useEffect(() => {
     loadGroups();
@@ -293,28 +243,16 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     }
   };
 
-  const handleDeleteAllLocalData = async () => {
-    if (resettingAll) return;
-    setResettingAll(true);
-    try {
-      const res = await apiClient.deleteAllLocalData() as ResetAllResponse;
-      const success = res.success !== false;
-      const msg = res.message || '已重置为初始状态';
-      if (!success) {
-        throw new Error(msg);
-      }
-      toast.success(msg);
-      setGroups([]);
-      setGroupStats({});
-      window.setTimeout(() => {
-        window.location.href = '/console';
-      }, 800);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      toast.error(`删除全部失败: ${msg}`);
-    } finally {
-      setResettingAll(false);
+  const formatBytes = (bytes?: number) => {
+    if (!bytes || bytes <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    let value = bytes;
+    let index = 0;
+    while (value >= 1024 && index < units.length - 1) {
+      value /= 1024;
+      index += 1;
     }
+    return `${value.toFixed(value >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
   };
 
   const triggerDownload = (url: string) => {
@@ -332,158 +270,6 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
         return s;
       });
     }, 1200);
-  };
-
-  const handleStartExport = async (mode: 'groups' | 'all', groupIds: number[]) => {
-    if (exportingAll) return;
-    setExportingAll(true);
-    setExportAllProgress(null);
-    try {
-      const started = mode === 'all'
-        ? await apiClient.startAllExport()
-        : await apiClient.startGroupsExport(groupIds);
-      toast.info(started.started ? '已开始生成导出包，请稍候' : '导出包已准备好');
-      while (true) {
-        const progress = await apiClient.getAllExportProgress();
-        setExportAllProgress(progress);
-        if (progress.status === 'ready') {
-          triggerDownload(apiClient.getAllExportDownloadUrl());
-          toast.success(`导出完成：${progress.filename || '数据包'}`);
-          setExportDialogOpen(false);
-          break;
-        }
-        if (progress.status === 'error') {
-          toast.error(`导出失败：${progress.error || progress.message || '未知错误'}`);
-          break;
-        }
-        if (progress.status === 'idle') {
-          break;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
-      }
-    } catch (err) {
-      toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setExportingAll(false);
-    }
-  };
-
-  const formatBytes = (bytes?: number) => {
-    if (!bytes || bytes <= 0) return '0 B';
-    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-    let value = bytes;
-    let index = 0;
-    while (value >= 1024 && index < units.length - 1) {
-      value /= 1024;
-      index += 1;
-    }
-    return `${value.toFixed(value >= 10 || index === 0 ? 0 : 1)} ${units[index]}`;
-  };
-
-  const handleImportClick = async () => {
-    const electronApi = (window as any).electron;
-    if (electronApi?.selectImportFile) {
-      try {
-        const filePath = await electronApi.selectImportFile();
-        if (!filePath) return;
-        if (!String(filePath).toLowerCase().endsWith('.zip')) {
-          toast.error('请选择 zip 文件');
-          return;
-        }
-        setImportFilePath(String(filePath));
-        setImportFile(null);
-        setImportPreview(null);
-        setImportError(null);
-        setImportPreviewing(true);
-        try {
-          const preview = await apiClient.previewImportByPath(String(filePath));
-          setImportPreview(preview);
-          setImportDialogOpen(true);
-          const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
-          if (conflicts.length > 0) {
-            toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
-          }
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setImportError(`读取导入包失败：${msg}`);
-          toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
-          setImportFilePath(null);
-        } finally {
-          setImportPreviewing(false);
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setImportError(`选择文件失败：${msg}`);
-        toast.error(`选择文件失败: ${msg}`, { duration: 8000 });
-      }
-      return;
-    }
-    importInputRef.current?.click();
-  };
-
-  const handleImportFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith('.zip')) {
-      toast.error('请选择 zip 文件');
-      return;
-    }
-    setImportFile(file);
-    setImportFilePath(null);
-    setImportPreview(null);
-    setImportError(null);
-    setImportPreviewing(true);
-    try {
-      const preview = await apiClient.previewImportArchive(file);
-      setImportPreview(preview);
-      setImportDialogOpen(true);
-      const conflicts = Array.isArray(preview.conflicts) ? preview.conflicts : [];
-      if (conflicts.length > 0) {
-        toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setImportError(`读取导入包失败：${msg}`);
-      toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
-      setImportFile(null);
-    } finally {
-      setImportPreviewing(false);
-    }
-  };
-
-  const handleConfirmImport = async () => {
-    if ((!importFile && !importFilePath) || importing || !importPreview?.can_import) return;
-    setImporting(true);
-    setImportProgress(null);
-    try {
-      const result = importFilePath
-        ? await apiClient.confirmImportByPath(importFilePath, importStrategy)
-        : await apiClient.confirmImportArchive(importFile!, importStrategy);
-      toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`, { duration: 8000 });
-      setImportDialogOpen(false);
-      setImportFile(null);
-      setImportFilePath(null);
-      setImportPreview(null);
-      setReportRefreshKey((key) => key + 1);
-      setReportDialogOpen(true);
-      await loadGroups(0);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setImportError(`导入失败：${msg}`);
-      toast.error(`导入失败: ${msg}`, { duration: 8000 });
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  const formatDateTime = (dateString?: string) => {
-    if (!dateString) return '';
-    try {
-      return new Date(dateString).toLocaleString('zh-CN');
-    } catch {
-      return dateString;
-    }
   };
 
   const getGradientByType = (type: string) => {
@@ -750,136 +536,12 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               </p>
             </div>
             <div className="flex items-center gap-2">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setReportDialogOpen(true)}
-                className="flex items-center gap-2"
-              >
-                导入报告
-              </Button>
-              <input
-                ref={importInputRef}
-                type="file"
-                accept=".zip,application/zip"
-                className="sr-only"
-                onChange={handleImportFileChange}
-              />
-              <Button
-                variant="outline"
-                onClick={() => void handleImportClick()}
-                disabled={importPreviewing || importing}
-                className="flex items-center gap-2"
-              >
-                {importPreviewing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Download className="h-4 w-4" />
-                )}
-                {importPreviewing ? '读取清单中...' : '导入'}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => setExportDialogOpen(true)}
-                disabled={exportingAll}
-                className="flex items-center gap-2"
-              >
-                {exportingAll ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <Upload className="h-4 w-4" />
-                )}
-                {exportingAll
-                  ? `导出中 ${exportAllProgress?.percent ?? 0}%`
-                  : '导出'}
-              </Button>
-              <AlertDialog>
-                <AlertDialogTrigger asChild>
-                  <Button
-                    variant="destructive"
-                    disabled={resettingAll}
-                    className="flex items-center gap-2"
-                  >
-                    {resettingAll ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Trash2 className="h-4 w-4" />
-                    )}
-                    删除全部
-                  </Button>
-                </AlertDialogTrigger>
-                <AlertDialogContent>
-                  <AlertDialogHeader>
-                    <AlertDialogTitle className="text-destructive">确认删除全部数据并重置应用</AlertDialogTitle>
-                    <AlertDialogDescription>
-                      此操作将删除所有账号、Cookie、配置、社群本地数据库、下载文件与缓存，并删除 config.toml。应用会恢复到接近刚拉取代码的初始状态，操作不可恢复。
-                    </AlertDialogDescription>
-                  </AlertDialogHeader>
-                  <AlertDialogFooter>
-                    <AlertDialogCancel>取消</AlertDialogCancel>
-                    <AlertDialogAction
-                      className="bg-destructive text-white hover:bg-destructive/90 focus-visible:ring-destructive/30"
-                      onClick={handleDeleteAllLocalData}
-                    >
-                      确认删除全部
-                    </AlertDialogAction>
-                  </AlertDialogFooter>
-                </AlertDialogContent>
-              </AlertDialog>
-              <Button
-                variant="outline"
-                onClick={handleRefresh}
-                className="flex items-center gap-2"
-              >
+              <Button variant="outline" onClick={handleRefresh} className="flex items-center gap-2">
                 <RefreshCw className="h-4 w-4" />
                 刷新本地群
               </Button>
-              <Button
-                variant="outline"
-                onClick={() => setScheduleDialogOpen(true)}
-                className="flex items-center gap-2"
-              >
-                <Clock className="h-4 w-4" />
-                定时采集
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => router.push('/accounts')}
-                className="flex items-center gap-2"
-              >
-                <UserCog className="h-4 w-4" />
-                账号管理
-              </Button>
-              <SystemSettingsDialog onSaved={() => loadGroups()} />
-              <McpPromptDialog />
             </div>
           </div>
-          {importError && (
-            <div className="mt-3 flex items-start justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
-              <span className="min-w-0 break-all">{importError}</span>
-              <button
-                type="button"
-                className="shrink-0 text-xs underline"
-                onClick={() => setImportError(null)}
-              >
-                关闭
-              </button>
-            </div>
-          )}
-          {exportingAll && (
-            <div className="mt-3 space-y-1.5 rounded-lg border border-border p-3">
-              <div className="flex items-center justify-between text-xs">
-                <span>{exportAllProgress?.phase || '准备导出'}</span>
-                <span className="font-medium">{exportAllProgress?.percent ?? 0}%</span>
-              </div>
-              <Progress value={exportAllProgress?.percent ?? 0} />
-              {exportAllProgress?.message && (
-                <div className="text-[11px] text-muted-foreground truncate">
-                  {exportAllProgress.message}
-                </div>
-              )}
-            </div>
-          )}
         </div>
 
         {/* 来源筛选标签：使用细线框 chip 样式替代 Tabs */}
@@ -937,124 +599,6 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
           </div>
         )}
       </div>
-
-      <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}>
-        <DialogContent className="sm:max-w-2xl">
-          <DialogHeader>
-            <DialogTitle>确认导入数据包</DialogTitle>
-            <DialogDescription>
-              导入前请确认导出时间、数据大小和社群列表。同 ID 社群可选择跳过、合并或替换。
-            </DialogDescription>
-          </DialogHeader>
-          {importPreview && (
-            <div className="space-y-3">
-              <div className="grid grid-cols-3 gap-2">
-                <div className="rounded-lg border border-border p-2.5">
-                  <div className="text-xs text-muted-foreground mb-1">导出时间</div>
-                  <div className="text-sm font-medium">
-                    {formatDateTime(importPreview.manifest.exported_at) || importPreview.manifest.exported_at}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-border p-2.5">
-                  <div className="text-xs text-muted-foreground mb-1">数据大小</div>
-                  <div className="text-sm font-medium">{formatBytes(importPreview.manifest.data_size_bytes)}</div>
-                </div>
-                <div className="rounded-lg border border-border p-2.5">
-                  <div className="text-xs text-muted-foreground mb-1">社群数量</div>
-                  <div className="text-sm font-medium">{importPreview.manifest.groups_count}</div>
-                </div>
-              </div>
-
-              {importPreview.conflicts.length > 0 && (
-                <div className="rounded-lg border border-amber-500/30 bg-amber-50 p-3">
-                  <div className="text-sm font-medium text-amber-700 mb-1">检测到同 ID 社群</div>
-                  <div className="text-xs text-muted-foreground">
-                    以下社群本地已有数据，可选择跳过、合并或替换。替换前会自动备份。
-                  </div>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    {importPreview.conflicts.map((conflict) => (
-                      <Badge key={conflict.group_id} variant="outline">
-                        ID: {conflict.group_id}
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <ImportStrategyPicker
-                value={importStrategy}
-                onChange={setImportStrategy}
-                hasConflicts={importPreview.conflicts.length > 0}
-                disabled={importing}
-              />
-
-              {importing && <ImportProgressBar progress={importProgress} />}
-
-              <div className="rounded-lg border border-border">
-                <div className="px-3 py-2 text-sm font-medium border-b border-border">
-                  将导入的社群
-                </div>
-                <div className="max-h-72 overflow-y-auto p-2.5">
-                  <div className="grid grid-cols-1 gap-2">
-                  {importPreview.groups.map((group) => (
-                    <ImportGroupPreviewCard
-                      key={group.group_id}
-                      group={group}
-                      conflicted={importPreview.conflicts.some((conflict) => conflict.group_id === group.group_id)}
-                    />
-                  ))}
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setImportDialogOpen(false);
-                setImportFile(null);
-                setImportPreview(null);
-              }}
-              disabled={importing}
-            >
-              取消
-            </Button>
-            <Button
-              onClick={handleConfirmImport}
-              disabled={importing || !importPreview?.can_import}
-            >
-              {importing && <Loader2 className="h-4 w-4 animate-spin" />}
-              确认导入
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-
-      <ExportDialog
-        open={exportDialogOpen}
-        onOpenChange={setExportDialogOpen}
-        groups={groups}
-        exporting={exportingAll}
-        progress={exportAllProgress}
-        onStart={(mode, groupIds) => void handleStartExport(mode, groupIds)}
-      />
-
-      <ImportReportDialog
-        open={reportDialogOpen}
-        onOpenChange={setReportDialogOpen}
-        refreshKey={reportRefreshKey}
-      />
-
-      <Dialog open={scheduleDialogOpen} onOpenChange={setScheduleDialogOpen}>
-        <DialogContent className="max-h-[85vh] w-[95vw] max-w-3xl overflow-y-auto">
-          <DialogHeader>
-            <DialogTitle>定时采集 + 下载</DialogTitle>
-            <DialogDescription>在每天的多个时间段内按随机间隔自动采集并下载数据。</DialogDescription>
-          </DialogHeader>
-          <SchedulePanel groups={groups} embedded />
-        </DialogContent>
-      </Dialog>
 
       {/* 全屏导航加载遮罩：点击群组卡片后立即显示，给用户即时反馈，
           避免详情页首屏 chunk 下载或后端 /api/groups 请求时出现"无反应"的错觉。 */}

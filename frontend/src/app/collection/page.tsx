@@ -7,7 +7,9 @@ import { toast } from 'sonner';
 import { ArrowRight, CalendarClock, History, Loader2, RefreshCw, Timer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import ProductShell from '@/components/ProductShell';
+import SchedulePanel from '@/components/SchedulePanel';
 import TaskPanel from '@/components/TaskPanel';
 import { apiClient, Group } from '@/lib/api';
 
@@ -31,6 +33,7 @@ export default function CollectionPage() {
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [loadingGroups, setLoadingGroups] = useState(true);
   const [runningMode, setRunningMode] = useState<CrawlMode | null>(null);
+  const [scheduleOpen, setScheduleOpen] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -137,10 +140,10 @@ export default function CollectionPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-sm text-muted-foreground">
-                在社群管理中选择社群进入详情页后，可设置每个时段采集次数、保留日志，并可停止当日当前时段。
+                按群组设置每天多个时段的自动采集与下载、每时段采集次数，并可停止当日当前时段。
               </p>
-              <Button asChild variant="outline" className="w-full">
-                <Link href="/groups"><Timer className="mr-2 h-4 w-4" />前往社群管理配置</Link>
+              <Button variant="outline" className="w-full" onClick={() => setScheduleOpen(true)}>
+                <Timer className="mr-2 h-4 w-4" />配置定时任务
               </Button>
               <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
                 提示：任务日志中的“最新话题时间未推进”代表采集完成但本地数据没有变新，需要重点排查。
@@ -149,6 +152,16 @@ export default function CollectionPage() {
           </Card>
         </div>
       </div>
+
+      <Dialog open={scheduleOpen} onOpenChange={setScheduleOpen}>
+        <DialogContent className="max-h-[85vh] w-[95vw] max-w-3xl overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>定时采集 + 下载</DialogTitle>
+            <DialogDescription>在每天的多个时间段内按随机间隔自动采集并下载数据。</DialogDescription>
+          </DialogHeader>
+          <SchedulePanel groups={groups} embedded />
+        </DialogContent>
+      </Dialog>
     </ProductShell>
   );
 }
