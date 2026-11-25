@@ -2648,7 +2648,8 @@ async def run_schedule_now():
     task_id = create_task("scheduled_cycle", "手动触发生成定时采集+下载")
     asyncio.create_task(
         asyncio.to_thread(
-            run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl, settings.run_download
+            run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
+            settings.run_download, "手动触发", False,
         )
     )
     return {"task_id": task_id, "message": "定时任务已创建", "success": True}
@@ -3314,8 +3315,12 @@ def _scheduled_target_groups(settings: ScheduleSettings) -> List[str]:
     return [str(gid) for gid in scan_local_groups()]
 
 
-def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool, window: str = "手动触发") -> None:
-    """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。"""
+def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool,
+                             window: str = "手动触发", report_to_schedule: bool = True) -> None:
+    """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。
+
+    report_to_schedule=False 用于手动触发，避免污染定时时段的成功次数与排期。
+    """
     run_lines: List[str] = []
 
     def emit(message: str) -> None:
@@ -3339,7 +3344,10 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 emit(f"  ├ 采集最新记录 (群组 {group_id})")
                 capture_topic_time_baseline(task_id, group_id)
                 try:
-                    cookie = get_cookie_for_group(group_id)
+                    # 定时任务触发时强制刷新账号检测，避免使用启动时 DNS 故障留下的失效 Cookie 映射
+                    cookie = get_cookie_for_group(group_id, force_refresh=True)
+                    if not cookie or cookie == "your_cookie_here":
+                        raise ValueError("未找到可用 Cookie，请在系统设置或账号管理中更新")
                     path_manager = get_db_path_manager()
                     db_path = path_manager.get_topics_db_path(group_id)
                     crawler = ZSXQInteractiveCrawler(
@@ -3348,10 +3356,19 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     )
                     crawler.stop_check_func = lambda: is_task_stopped(task_id)
                     result = crawler.crawl_latest_until_complete()
-                    emit(
-                        f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}"
-                    )
-                    check_topic_time_progress(task_id, group_id)
+                    if getattr(crawler, "auth_failed", False):
+                        # 认证失败：清掉失效映射缓存，让本时段下一次触发重新检测账号
+                        clear_account_detect_cache()
+                        failed_items += 1
+                        emit(f"  └ ❌ {crawler.auth_error or 'Cookie 认证失败'}，本轮采集中止")
+                    elif (result or {}).get("errors", 0):
+                        failed_items += 1
+                        emit(f"  └ ❌ 采集出现 {result['errors']} 项错误，本轮视为失败")
+                    else:
+                        emit(
+                            f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}"
+                        )
+                        check_topic_time_progress(task_id, group_id)
                 except Exception as exc:
                     failed_items += 1
                     emit(f"  └ ❌ 采集失败: {exc}")
@@ -3390,19 +3407,22 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
         result_summary = f"完成 {completed_groups}/{len(group_ids)} 个群组"
         if failed_items:
             result_summary += f"，{failed_items} 项失败"
-        emit(f"✅ 定时任务完成：{result_summary}")
-        if _schedule_manager:
-            _schedule_manager.mark_run(window=window, result=result_summary, lines=run_lines)
-        update_task(task_id, "completed", "定时任务完成")
+            emit(f"❌ 定时任务失败：{result_summary}")
+            if _schedule_manager and report_to_schedule:
+                _schedule_manager.report_run_result(False, window, result_summary, run_lines)
+            update_task(task_id, "failed", f"定时任务失败：{result_summary}")
+        else:
+            emit(f"✅ 定时任务完成：{result_summary}")
+            if _schedule_manager and report_to_schedule:
+                _schedule_manager.report_run_result(True, window, result_summary, run_lines)
+            update_task(task_id, "completed", "定时任务完成")
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 定时任务失败: {e}")
             update_task(task_id, "failed", f"定时任务失败: {e}")
-            if _schedule_manager:
-                _schedule_manager.mark_run(
-                    window=window,
-                    result=f"失败: {e}",
-                    lines=run_lines + [f"❌ 定时任务失败: {e}"],
+            if _schedule_manager and report_to_schedule:
+                _schedule_manager.report_run_result(
+                    False, window, f"失败: {e}", run_lines + [f"❌ 定时任务失败: {e}"]
                 )
 
 
@@ -6813,14 +6833,22 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
             # 忽略单个账号失败
             continue
 
-    cache["group_to_account"] = group_to_account
-    cache["cookie_by_account"] = cookie_by_account
-    cache["built_at"] = now
+    # 全部账号检测都失败时不要缓存空映射：否则 300 秒内所有定时任务都会
+    # 命中这份空结果并回退到可能已失效的 config Cookie（DNS 短暂故障场景）。
+    if group_to_account:
+        cache["group_to_account"] = group_to_account
+        cache["cookie_by_account"] = cookie_by_account
+        cache["built_at"] = now
+    else:
+        log_warning("账号群组检测未获取到任何结果，本次不写入缓存，下次触发将重新检测")
     return group_to_account
 
-def get_cookie_for_group(group_id: str) -> str:
-    """根据自动匹配结果选择用于该群组的Cookie，失败则回退到config.toml"""
-    mapping = build_account_group_detection(force_refresh=False)
+def get_cookie_for_group(group_id: str, force_refresh: bool = False) -> str:
+    """根据自动匹配结果选择用于该群组的Cookie，失败则回退到config.toml。
+
+    定时采集传入 force_refresh=True，避免命中启动时网络故障留下的旧映射。
+    """
+    mapping = build_account_group_detection(force_refresh=force_refresh)
     summary = mapping.get(str(group_id))
     cookie = None
     if summary:

@@ -41,6 +41,8 @@ class ZSXQInteractiveCrawler:
         self.log_callback = log_callback  # 日志回调函数
         self.stop_flag = False  # 停止标志
         self.stop_check_func = None  # 停止检查函数
+        self.auth_failed = False  # 认证失败标志：401/403 属于永久性失败，不再重试
+        self.auth_error: Optional[str] = None  # 认证失败原因
 
         # 使用路径管理器获取数据库路径
         path_manager = get_db_path_manager()
@@ -130,6 +132,19 @@ class ZSXQInteractiveCrawler:
             self.stop_flag = True  # 同步本地标志
             return True
         return False
+
+    def mark_auth_failed(self, reason: str):
+        """标记认证失败（401/403）：此类错误重试无意义，应立即中止任务。"""
+        self.auth_failed = True
+        self.auth_error = reason
+        self.log(f"   🚨 {reason}，任务将中止（不再重试）")
+
+    def abort_on_auth_failure(self, stats: Dict[str, int]) -> bool:
+        """若已认证失败则记录日志并返回 True，调用方应立即 return stats。"""
+        if not self.auth_failed:
+            return False
+        self.log(f"🛑 {self.auth_error or 'Cookie 认证失败'}，采集任务中止")
+        return True
 
     def _interruptible_sleep(self, duration: float):
         """可中断的睡眠，每0.1秒检查一次停止标志"""
@@ -598,6 +613,11 @@ class ZSXQInteractiveCrawler:
                             # 设置过期标志，让调用方知道这是过期错误
                             return {"expired": True, "code": error_code, "message": error_message}
 
+                        # 接口层认证失败同样属于永久性错误，立即中止
+                        if error_code in (401, 403):
+                            self.mark_auth_failed(f"接口返回认证失败（code={error_code}）：{error_message}，请更新 Cookie")
+                            return None
+
                         if should_retry_api_code(error_code, retry, max_retries):
                             wait_time = retry_wait_seconds(retry)
                             self.log(f"   ⚠️ 命中全局重试错误码 {error_code}，等待{wait_time}秒后重试 (第{retry+1}/{max_retries}次)")
@@ -617,14 +637,19 @@ class ZSXQInteractiveCrawler:
                         return None
                 else:
                     self.log(f"   ❌ HTTP错误: {response.status_code}")
-                    self.log(f"   📄 响应内容: {response.text}")
+                    self.log(f"   📄 响应内容: {response.text[:300]}")
                     self.log(f"   📋 响应头: {dict(response.headers)}")
+                    if response.status_code in (401, 403):
+                        # 认证失败属于永久性错误，重试无意义，立即标记并中止任务
+                        reason = (
+                            "Cookie 已过期或无效（HTTP 401），请在系统设置中更新 Cookie"
+                            if response.status_code == 401
+                            else "访问被拒绝（HTTP 403），Cookie 可能已失效"
+                        )
+                        self.mark_auth_failed(reason)
+                        return None
                     if response.status_code == 429:
                         self.log("   🚨 触发频率限制，建议增加延迟时间")
-                    elif response.status_code == 403:
-                        self.log("   🚨 访问被拒绝，可能需要更新Cookie或反检测策略")
-                    elif response.status_code == 401:
-                        self.log("   🚨 认证失败，请检查Cookie是否过期")
                     return None
 
             except requests.exceptions.Timeout as e:
@@ -804,6 +829,9 @@ class ZSXQInteractiveCrawler:
                     self.check_page_long_delay()  # 页面成功处理后进行长休眠检查
                     break
                 else:
+                    # 认证失败是永久性错误，立即中止，不再重试
+                    if self.abort_on_auth_failure(total_stats):
+                        return total_stats
                     # 失败，增加重试计数和错误计数
                     retry_count += 1
                     total_stats['errors'] += 1
@@ -1013,6 +1041,9 @@ class ZSXQInteractiveCrawler:
                     page_success = True
                     break
                 else:
+                    # 认证失败是永久性错误，立即中止，不再重试
+                    if self.abort_on_auth_failure(total_stats):
+                        return total_stats
                     # 失败，增加重试计数和错误计数
                     retry_count += 1
                     total_stats['errors'] += 1
@@ -1177,6 +1208,9 @@ class ZSXQInteractiveCrawler:
                     self.check_page_long_delay()  # 页面成功处理后进行长休眠检查
                     break
                 else:
+                    # 认证失败是永久性错误，立即中止，不再重试
+                    if self.abort_on_auth_failure(total_stats):
+                        return total_stats
                     # 失败，增加重试计数和错误计数
                     retry_count += 1
                     total_stats['errors'] += 1
@@ -1389,6 +1423,9 @@ class ZSXQInteractiveCrawler:
                     page_success = True
                     break
                 else:
+                    # 认证失败是永久性错误，立即中止，不再重试
+                    if self.abort_on_auth_failure(total_stats):
+                        return total_stats
                     # 失败，增加重试计数和错误计数
                     retry_count += 1
                     total_stats['errors'] += 1
@@ -1413,6 +1450,9 @@ class ZSXQInteractiveCrawler:
             if not page_success:
                 # 如果任务已停止，不再打印信息
                 if self.is_stopped():
+                    break
+                if self.auth_failed:
+                    self.log(f"🛑 {self.auth_error or 'Cookie 认证失败'}，采集任务中止")
                     break
                 self.log(f"   🚫 页面 {current_page} 达到最大重试次数，停止获取")
                 break
