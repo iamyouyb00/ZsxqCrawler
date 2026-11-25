@@ -9,9 +9,46 @@ import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { apiClient, Group, Task } from '@/lib/api';
+import { getTaskProgressView, getTaskStatusLabel, getTaskTypeLabel, type TaskProgressView } from '@/lib/task-utils';
+import IndeterminateProgress from '@/components/IndeterminateProgress';
 import TaskHistoryDialog from '@/components/TaskHistoryDialog';
 
-export default function TaskPanel() {
+interface TaskPanelProps {
+  /** 变更该值可立即刷新任务列表（如刚创建了任务） */
+  refreshSignal?: number;
+}
+
+function TaskProgressBar({ progress, compact = false }: { progress: TaskProgressView; compact?: boolean }) {
+  const indeterminate = progress.percent === null;
+  const label = progress.detail || (indeterminate ? '任务执行中，暂无总量信息' : '准备中');
+
+  if (compact) {
+    return (
+      <div className="w-28 space-y-0.5">
+        {indeterminate ? (
+          <IndeterminateProgress className="h-1.5" />
+        ) : (
+          <Progress value={progress.percent ?? 0} className="h-1.5" />
+        )}
+        <span className="block truncate text-[10px] text-muted-foreground">
+          {indeterminate ? label : `${label ? `${label} · ` : ''}${progress.percent}%`}
+        </span>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-1">
+      {indeterminate ? <IndeterminateProgress /> : <Progress value={progress.percent ?? 0} className="w-full" />}
+      <div className="flex items-center justify-between text-xs text-muted-foreground">
+        <span>{label}</span>
+        <span className="font-medium text-foreground">{indeterminate ? '进行中' : `${progress.percent}%`}</span>
+      </div>
+    </div>
+  );
+}
+
+export default function TaskPanel({ refreshSignal }: TaskPanelProps) {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [groups, setGroups] = useState<Group[]>([]);
   const [loading, setLoading] = useState(false);
@@ -29,6 +66,12 @@ export default function TaskPanel() {
     const interval = setInterval(() => loadTasks(false), 3000);
     return () => clearInterval(interval);
   }, [autoRefresh]);
+
+  // 外部创建任务后立即刷新，无需等待下一次轮询
+  useEffect(() => {
+    if (!refreshSignal) return;
+    void loadTasks(false);
+  }, [refreshSignal]);
 
   const loadTasks = async (showLoading: boolean = true) => {
     try {
@@ -66,49 +109,18 @@ export default function TaskPanel() {
   };
 
   const getStatusBadge = (status: string) => {
+    const label = getTaskStatusLabel(status);
     switch (status) {
-      case 'pending':
-        return <Badge variant="secondary">⏳ 等待中</Badge>;
       case 'running':
-        return <Badge className="bg-blue-100 text-blue-800">🔄 运行中</Badge>;
+        return <Badge className="bg-blue-100 text-blue-800">{label}</Badge>;
       case 'paused':
-        return <Badge className="bg-amber-100 text-amber-800">⏸️ 已暂停</Badge>;
+        return <Badge className="bg-amber-100 text-amber-800">{label}</Badge>;
       case 'completed':
-        return <Badge className="bg-green-100 text-green-800">✅ 已完成</Badge>;
+        return <Badge className="bg-green-100 text-green-800">{label}</Badge>;
       case 'failed':
-        return <Badge className="bg-red-100 text-red-800">❌ 失败</Badge>;
-      case 'cancelled':
-        return <Badge variant="secondary">⏹ 已停止</Badge>;
+        return <Badge className="bg-red-100 text-red-800">{label}</Badge>;
       default:
-        return <Badge variant="secondary">{status}</Badge>;
-    }
-  };
-
-  const getTaskTypeLabel = (type: string) => {
-    switch (type) {
-      case 'crawl_latest':
-      case 'crawl_latest_until_complete':
-        return '🆕 获取最新记录';
-      case 'crawl_historical':
-        return '📚 增量爬取历史';
-      case 'crawl_all':
-        return '🔄 全量爬取';
-      case 'crawl_incremental':
-        return '📚 增量采集';
-      case 'crawl_time_range':
-        return '🗓️ 按时间区间爬取';
-      case 'collect_files':
-        return '📋 收集文件列表';
-      case 'download_files':
-        return '⬇️ 下载文件';
-      case 'scheduled_cycle':
-        return '⏰ 定时采集+下载';
-      case 'image_backfill':
-        return '🖼️ 图片入库';
-      case 'pdf_export':
-        return '📄 PDF 导出';
-      default:
-        return type;
+        return <Badge variant="secondary">{label}</Badge>;
     }
   };
 
@@ -267,7 +279,11 @@ export default function TaskPanel() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {tasks.map((task) => (
+                {tasks.map((task) => {
+                  const progress = getTaskProgressView(task);
+                  const showProgress =
+                    task.status === 'running' || task.status === 'pending' || task.status === 'paused';
+                  return (
                   <TableRow key={task.task_id}>
                     <TableCell>
                       <div className="font-medium">{getTaskTypeLabel(task.type)}</div>
@@ -276,7 +292,12 @@ export default function TaskPanel() {
                     <TableCell className="max-w-40">
                       <div className="truncate" title={task.group_id || ''}>{getGroupLabel(task)}</div>
                     </TableCell>
-                    <TableCell>{getStatusBadge(task.status)}</TableCell>
+                    <TableCell>
+                      <div className="space-y-1">
+                        {getStatusBadge(task.status)}
+                        {showProgress && <TaskProgressBar progress={progress} compact />}
+                      </div>
+                    </TableCell>
                     <TableCell className="max-w-md">
                       <div className="truncate" title={task.message}>{task.message}</div>
                     </TableCell>
@@ -295,7 +316,8 @@ export default function TaskPanel() {
                     </TableCell>
                     <TableCell>{renderActionIcons(task)}</TableCell>
                   </TableRow>
-                ))}
+                  );
+                })}
               </TableBody>
             </Table>
           )}
@@ -315,7 +337,7 @@ export default function TaskPanel() {
                   <span className="font-medium">{getTaskTypeLabel(task.type)} · {getGroupLabel(task)}</span>
                   <Badge className="bg-blue-100 text-blue-800">运行中</Badge>
                 </div>
-                <Progress value={undefined} className="w-full" />
+                <TaskProgressBar progress={getTaskProgressView(task)} />
                 <p className="text-sm text-muted-foreground">{task.message}</p>
               </div>
             ))}

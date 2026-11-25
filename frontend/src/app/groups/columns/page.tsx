@@ -78,6 +78,32 @@ function ColumnsPageContent() {
     selectedTopicIdRef.current = selectedTopic?.topic_id ?? null;
   }, [selectedTopic]);
 
+  // 记住每个社群上次阅读的专栏与文章（重新进入页面时自动恢复）
+  const selectionStorageKey = `zsxq.columns.selection.${groupId}`;
+  const readSavedSelection = useCallback((): { columnId?: string; topicId?: string } | null => {
+    if (typeof window === 'undefined' || !groupId) return null;
+    try {
+      const raw = window.localStorage.getItem(selectionStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }, [groupId, selectionStorageKey]);
+
+  const saveSelection = useCallback((columnId: string | number, topicId?: string | number) => {
+    if (typeof window === 'undefined' || !groupId) return;
+    try {
+      window.localStorage.setItem(selectionStorageKey, JSON.stringify({
+        columnId: String(columnId),
+        topicId: topicId === undefined ? undefined : String(topicId),
+      }));
+    } catch {
+      // 隐私模式等写入失败场景可忽略
+    }
+  }, [groupId, selectionStorageKey]);
+
   // 处理拖拽调整宽度
   const handleMouseDown = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -169,11 +195,15 @@ function ColumnsPageContent() {
         ? nextTopics.some((topic) => topic.topic_id === currentTopicId && topic.has_detail)
         : false;
 
-      // 如果当前没有可展示的文章详情，则自然选中第一篇已采集详情的文章。
+      // 没有可展示的文章时，优先恢复上次阅读的文章，否则选中第一篇已采集详情的文章
       if (!stillSelected) {
-        const firstTopicWithDetail = nextTopics.find((topic) => topic.has_detail);
-        if (firstTopicWithDetail) {
-          await loadTopicDetail(firstTopicWithDetail.topic_id, { silent });
+        const saved = readSavedSelection();
+        const preferredTopic = saved?.topicId && String(columnId) === saved.columnId
+          ? nextTopics.find((topic) => String(topic.topic_id) === saved.topicId && topic.has_detail)
+          : undefined;
+        const topicToLoad = preferredTopic || nextTopics.find((topic) => topic.has_detail);
+        if (topicToLoad) {
+          await loadTopicDetail(topicToLoad.topic_id, { silent });
         } else {
           setSelectedTopic(null);
         }
@@ -189,7 +219,7 @@ function ColumnsPageContent() {
         setTopicsLoading(false);
       }
     }
-  }, [groupId, loadTopicDetail]);
+  }, [groupId, loadTopicDetail, readSavedSelection]);
 
   // 加载专栏目录。自动刷新时静默更新左侧目录与中间文章列表。
   const loadColumns = useCallback(async (
@@ -221,9 +251,13 @@ function ColumnsPageContent() {
       }
 
       const currentColumnId = selectedColumnIdRef.current;
-      const preferredColumn = preserveSelection && currentColumnId
-        ? nextColumns.find((column) => column.column_id === currentColumnId)
-        : undefined;
+      const saved = readSavedSelection();
+      const preferredColumn = (preserveSelection && currentColumnId
+        ? nextColumns.find((column) => String(column.column_id) === currentColumnId)
+        : undefined)
+        || (saved?.columnId
+          ? nextColumns.find((column) => String(column.column_id) === saved.columnId)
+          : undefined);
       const columnToLoad = preferredColumn || nextColumns[0];
 
       setSelectedColumn((previous) => (
@@ -247,7 +281,7 @@ function ColumnsPageContent() {
         setLoading(false);
       }
     }
-  }, [groupId, loadColumnTopics]);
+  }, [groupId, loadColumnTopics, readSavedSelection]);
 
   // 获取完整评论
   const handleFetchMoreComments = async () => {
@@ -333,12 +367,14 @@ function ColumnsPageContent() {
   // 选择专栏
   const handleSelectColumn = async (column: ColumnInfo) => {
     setSelectedColumn(column);
+    saveSelection(column.column_id);
     await loadColumnTopics(column.column_id);
   };
 
   // 选择文章
   const handleSelectTopic = async (topic: ColumnTopic) => {
     if (topic.has_detail) {
+      if (selectedColumn) saveSelection(selectedColumn.column_id, topic.topic_id);
       await loadTopicDetail(topic.topic_id);
     } else {
       toast.info('该文章尚未采集详情，请先采集专栏内容');

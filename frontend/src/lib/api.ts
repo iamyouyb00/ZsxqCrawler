@@ -39,13 +39,25 @@ export interface ApiResponse<T = any> {
   error?: string;
 }
 
+export interface TaskProgress {
+  /** 百分比；后端无法确定总量（如无限爬取）时为 null */
+  percent?: number | null;
+  current?: number | null;
+  total?: number | null;
+  /** 进度单位：页 / 个文件 */
+  unit?: string | null;
+}
+
 export interface Task {
   task_id: string;
   type: string;
   status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   message: string;
   group_id?: string | null;
+  /** 多群任务（如定时采集）包含的社群 ID 列表 */
+  group_ids?: string[] | null;
   result?: any;
+  progress?: TaskProgress | null;
   created_at: string;
   updated_at: string;
   started_at?: string | null;
@@ -489,6 +501,39 @@ export interface GapCandidatesResponse {
   gaps: GapCandidate[];
 }
 
+/**
+ * 把后端错误响应转成可读文案：FastAPI 的 detail 可能是字符串、
+ * 校验错误数组（[{loc, msg}]）或对象；直接 new Error(对象) 只会得到 "[object Object]"。
+ */
+function formatApiErrorMessage(payload: any, fallback: string): string {
+  const detail = payload?.detail ?? payload?.message ?? payload?.error;
+  if (detail === undefined || detail === null || detail === '') return fallback;
+  if (typeof detail === 'string') return detail;
+
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item: any) => {
+      if (typeof item === 'string') return item;
+      const loc = Array.isArray(item?.loc)
+        ? item.loc.filter((part: any) => part !== 'body').join('.')
+        : '';
+      const msg = item?.msg || item?.message;
+      if (!msg) {
+        try { return JSON.stringify(item); } catch { return ''; }
+      }
+      return loc ? `${loc}: ${msg}` : String(msg);
+    }).filter(Boolean);
+    return messages.length > 0 ? messages.join('；') : fallback;
+  }
+
+  if (typeof detail === 'object') {
+    const msg = detail.message || detail.msg || detail.error;
+    if (typeof msg === 'string' && msg) return msg;
+    try { return JSON.stringify(detail); } catch { return fallback; }
+  }
+
+  return String(detail);
+}
+
 // API客户端类
 class ApiClient {
   private baseUrl: string;
@@ -515,7 +560,7 @@ class ApiClient {
 
     if (!response.ok) {
       const errorData = await response.json().catch(() => ({}));
-      throw new Error(errorData.detail || `HTTP ${response.status}: ${response.statusText}`);
+      throw new Error(formatApiErrorMessage(errorData, `HTTP ${response.status}: ${response.statusText}`));
     }
 
     return response.json();
@@ -731,7 +776,7 @@ class ApiClient {
       let detail = `HTTP ${response.status}: ${response.statusText}`;
       try {
         const data = await response.json();
-        detail = data?.detail || data?.message || detail;
+        detail = formatApiErrorMessage(data, detail);
       } catch {
         // 非 JSON 错误响应时保留 HTTP 状态描述。
       }

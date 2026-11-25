@@ -18,12 +18,18 @@ export default function DataPage() {
 
   useEffect(() => {
     loadGroups();
-    apiClient.getExportProgress().then(setProgress).catch(() => undefined);
+    const loadProgress = () => {
+      apiClient.getExportProgress().then(setProgress).catch(() => undefined);
+    };
+    loadProgress();
+    // 导出由 DataOperations 中触发，状态卡片需轮询才能实时反映进度
+    const progressTimer = window.setInterval(loadProgress, 3000);
 
     const electronApi = (window as any).electron;
     if (typeof electronApi?.getDataDir === 'function') {
       electronApi.getDataDir().then((dir: string) => setDataDir(dir || '')).catch(() => undefined);
     }
+    return () => window.clearInterval(progressTimer);
   }, [loadGroups]);
 
   const openDatabaseFolder = async () => {

@@ -13,6 +13,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -377,6 +378,65 @@ def log_task_event(
     )
     with _task_log_path(task_id or "unknown").open("a", encoding="utf-8") as file_obj:
         file_obj.write(line)
+
+
+_TASK_LOG_LINE_RE = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}) \| "
+    r"(?P<level>[A-Z]+)\s* \| task=(?P<task>\S+) group=(?P<group>\S+) type=(?P<type>\S+) \| (?P<message>.*)$"
+)
+
+
+def list_task_log_files(days: int = 7, limit: int = 500) -> list[tuple[str, Path, float]]:
+    """列出最近 N 天的单任务日志文件：(task_id, 路径, 修改时间)，按时间倒序。"""
+    ensure_configured()
+    cutoff = time.time() - max(days, 1) * 86400
+    items: list[tuple[str, Path, float]] = []
+    for path in LOG_ROOT.glob("*/*/tasks/*.log"):
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            items.append((path.stem, path, mtime))
+    items.sort(key=lambda item: item[2], reverse=True)
+    return items[:limit]
+
+
+def read_task_log_file(task_id: str, days: int = 7) -> list[dict[str, str]]:
+    """读取某个任务已落盘的日志，返回解析后的结构化条目。"""
+    ensure_configured()
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", task_id)
+    cutoff = time.time() - max(days, 1) * 86400
+    paths = [
+        path for _, path, mtime in list_task_log_files(days=days, limit=2000)
+        if path.stem == safe_id and mtime >= cutoff
+    ]
+    entries: list[dict[str, str]] = []
+    for path in paths:
+        try:
+            with path.open("r", encoding="utf-8") as file_obj:
+                for raw in file_obj:
+                    line = raw.rstrip("\n")
+                    match = _TASK_LOG_LINE_RE.match(line)
+                    if match:
+                        entries.append({
+                            "timestamp": match.group("timestamp"),
+                            "level": match.group("level"),
+                            "group_id": match.group("group"),
+                            "task_type": match.group("type"),
+                            "message": match.group("message"),
+                        })
+                    else:
+                        entries.append({
+                            "timestamp": "",
+                            "level": "INFO",
+                            "group_id": "-",
+                            "task_type": "-",
+                            "message": line,
+                        })
+        except OSError:
+            continue
+    return entries
 
 
 def log_debug(message: str, **kwargs: Any) -> None:

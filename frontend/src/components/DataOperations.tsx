@@ -167,6 +167,18 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
     if ((!importFile && !importFilePath) || importing || !importPreview?.can_import) return;
     setImporting(true);
     setImportProgress(null);
+    // 后端导入进度是独立状态，需主动轮询才能 drive ImportProgressBar
+    const pollTimer = window.setInterval(async () => {
+      try {
+        const progress = await apiClient.getImportProgress();
+        setImportProgress(progress);
+        if (progress.status === 'success' || progress.status === 'error') {
+          window.clearInterval(pollTimer);
+        }
+      } catch {
+        // 轮询期间短暂网络异常不中断导入
+      }
+    }, 500);
     try {
       const result = importFilePath
         ? await apiClient.confirmImportByPath(importFilePath, importStrategy)
@@ -183,6 +195,7 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
       setImportError(`导入失败：${msg}`);
       toast.error(`导入失败: ${msg}`, { duration: 8000 });
     } finally {
+      window.clearInterval(pollTimer);
       setImporting(false);
     }
   };

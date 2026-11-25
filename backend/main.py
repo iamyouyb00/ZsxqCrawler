@@ -25,7 +25,7 @@ import requests
 from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from starlette.background import BackgroundTask
 import uvicorn
 import mimetypes
@@ -75,9 +75,11 @@ from .logger_config import (
     log_debug,
     log_error,
     log_exception,
+    list_task_log_files,
     log_info,
     log_task_event,
     log_warning,
+    read_task_log_file,
 )
 from .zsxq_retry import (
     GLOBAL_API_MAX_RETRIES,
@@ -218,6 +220,8 @@ current_tasks: Dict[str, Dict[str, Any]] = {}
 task_counter = 0
 task_state_lock = threading.Lock()
 task_logs: Dict[str, List[str]] = {}  # 存储任务日志
+# 从磁盘恢复的历史任务元数据（current_tasks 里没有这些任务，避免误显示为运行中）
+task_log_metadata: Dict[str, Dict[str, Any]] = {}
 
 import_progress: Dict[str, Any] = {
     "status": "idle",
@@ -549,6 +553,14 @@ class TopicsPdfExportRequest(BaseModel):
     tag_id: Optional[int] = Field(default=None, description="按当前标签筛选打印范围")
     include_comments: bool = Field(default=True, description="是否包含话题下的回答/评论")
 
+    @field_validator("group_id", mode="before")
+    @classmethod
+    def _normalize_group_id(cls, value: Any) -> Any:
+        """前端可能以 JSON 数字传入社群 ID，统一转成字符串（Pydantic v2 不再隐式 int→str）。"""
+        if value is None:
+            return value
+        return str(value).strip()
+
 class GroupInfo(BaseModel):
     group_id: int
     name: str
@@ -664,6 +676,7 @@ def create_task(task_type: str, description: str, group_id: Optional[str] = None
             "message": description,
             "group_id": str(group_id) if group_id else None,
             "result": None,
+            "progress": None,
             "created_at": datetime.now(),
             "updated_at": datetime.now(),
             "started_at": None
@@ -680,8 +693,92 @@ def create_task(task_type: str, description: str, group_id: Optional[str] = None
 
     return task_id
 
-def add_task_log(task_id: str, log_message: str):
-    """添加任务日志"""
+# 采集/下载日志中的进度特征：页面 3/10、检查页面 3、下载器 【3/10】/【第3个文件】
+_PROGRESS_PAGE_RE = re.compile(r"页面\s*(\d+)\s*/\s*(\d+)")
+_PROGRESS_DOWNLOAD_RE = re.compile(r"【\s*(\d+)\s*/\s*(\d+)\s*】")
+_PROGRESS_DOWNLOAD_SEQUENTIAL_RE = re.compile(r"【第\s*(\d+)\s*个文件】")
+_PROGRESS_PAGE_ONLY_RE = re.compile(r"(?:检查)?页面\s*(\d+)")
+
+
+def set_task_progress(
+    task_id: str,
+    *,
+    percent: Optional[float] = None,
+    current: Optional[int] = None,
+    total: Optional[int] = None,
+    unit: str = "",
+) -> None:
+    """显式设置任务进度（用于按阶段/群组分摊进度的任务，如多群定时任务）。"""
+    task = current_tasks.get(task_id)
+    if not task:
+        return
+    task["progress"] = {
+        "percent": percent,
+        "current": current,
+        "total": total,
+        "unit": unit,
+    }
+
+
+def _update_task_progress_from_log(task_id: str, log_message: str) -> None:
+    """从任务日志中解析进度并写入 current_tasks，供前端渲染真实进度条。
+
+    爬虫按 `页面 3/10`、`检查页面 3`（无限爬取无总量）输出，
+    下载器按 `【3/10】`、`【第3个文件】` 输出；无法确定总量时 percent 为 None。
+    多群定时任务有自己的按群进度，跳过页面级解析以免进度倒退。
+    """
+    task = current_tasks.get(task_id)
+    if not task or task.get("status") in ("completed", "failed", "cancelled"):
+        return
+    # 多群定时任务由 run_scheduled_cycle_task 按“已完成群组数”上报，避免每群从页面 1 重新计数
+    if task.get("type") == "scheduled_cycle":
+        return
+
+    message = str(log_message)
+    current: Optional[int] = None
+    total: Optional[int] = None
+    unit = ""
+
+    match = _PROGRESS_PAGE_RE.search(message)
+    if match:
+        current, total, unit = int(match.group(1)), int(match.group(2)), "页"
+    else:
+        match = _PROGRESS_DOWNLOAD_RE.search(message)
+        if match:
+            current, total, unit = int(match.group(1)), int(match.group(2)), "个文件"
+        else:
+            match = _PROGRESS_DOWNLOAD_SEQUENTIAL_RE.search(message)
+            if match:
+                current, unit = int(match.group(1)), "个文件"
+            else:
+                match = _PROGRESS_PAGE_ONLY_RE.search(message)
+                if match:
+                    current, unit = int(match.group(1)), "页"
+
+    if current is None or current <= 0:
+        return
+
+    previous = task.get("progress") or {}
+    # 重试/无限爬取日志不带总量时沿用已知总量，避免进度条回退成不确定态
+    if total is None and previous.get("total") and previous.get("unit") == unit:
+        total = int(previous["total"])
+
+    # 同一阶段内进度只允许前进；单位变化（如采集页→下载文件）视为新阶段，允许重新计数
+    previous_current = previous.get("current")
+    if previous_current is not None and previous.get("unit") == unit and current < int(previous_current):
+        return
+
+    percent = round(min(100.0, current * 100.0 / total), 1) if total and total > 0 else None
+    task["progress"] = {
+        "percent": percent,
+        "current": current,
+        "total": total,
+        "unit": unit,
+    }
+
+
+def add_task_log(task_id: str, log_message: str, group_id: Optional[str] = None):
+    """添加任务日志；group_id 用于覆盖落盘归属（多群任务按当前处理的群记录）。"""
     if task_id not in task_logs:
         task_logs[task_id] = []
 
@@ -690,13 +787,15 @@ def add_task_log(task_id: str, log_message: str):
     task_logs[task_id].append(formatted_log)
 
     task_info = current_tasks.get(task_id, {})
+    _update_task_progress_from_log(task_id, log_message)
+
     log_level = _infer_task_log_level(log_message)
     try:
         log_task_event(
             task_id,
             log_message,
             level=log_level,
-            group_id=task_info.get("group_id"),
+            group_id=group_id if group_id is not None else task_info.get("group_id"),
             task_type=task_info.get("type"),
         )
     except Exception as exc:
@@ -705,6 +804,54 @@ def add_task_log(task_id: str, log_message: str):
 
     # 广播日志到所有SSE连接
     broadcast_log(task_id, formatted_log)
+
+
+def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
+    """启动时从磁盘恢复最近任务日志，避免重启后历史日志与历史入口全部为空。"""
+    restored = 0
+    try:
+        for task_id, _path, mtime in list_task_log_files(days=days, limit=limit):
+            if task_logs.get(task_id):
+                continue
+            entries = read_task_log_file(task_id, days=days)
+            if not entries:
+                continue
+
+            task_logs[task_id] = []
+            for entry in entries:
+                ts = entry.get("timestamp", "")
+                short_ts = ts[11:19] if len(ts) >= 19 else datetime.fromtimestamp(mtime).strftime("%H:%M:%S")
+                task_logs[task_id].append(f"[{short_ts}] {entry['message']}")
+
+            metadata = next(
+                (entry for entry in entries if entry.get("group_id") not in (None, "", "-")),
+                None,
+            ) or entries[0]
+            created_at = datetime.fromtimestamp(mtime)
+            for entry in entries:
+                raw_ts = entry.get("timestamp", "")
+                if len(raw_ts) >= 19:
+                    try:
+                        created_at = datetime.strptime(raw_ts[:19], "%Y-%m-%d %H:%M:%S")
+                        break
+                    except ValueError:
+                        continue
+            task_log_metadata[task_id] = {
+                "task_id": task_id,
+                "type": metadata.get("task_type") if metadata.get("task_type") != "-" else None,
+                "group_id": metadata.get("group_id") if metadata.get("group_id") != "-" else None,
+                "status": "unknown",
+                "created_at": created_at,
+                "message": f"历史任务日志（{len(entries)} 条）",
+            }
+            restored += 1
+    except Exception as exc:
+        log_warning(f"恢复历史任务日志失败: {exc}")
+    if restored:
+        log_info(f"已从磁盘恢复 {restored} 个任务的历史日志")
+
+
+_restore_task_logs_from_disk()
 
 
 def _infer_task_log_level(log_message: str) -> str:
@@ -756,24 +903,41 @@ def build_stealth_headers(cookie: str) -> Dict[str, str]:
     }
     return headers
 
-def update_task(task_id: str, status: str, message: str, result: Optional[Dict[str, Any]] = None):
-    """更新任务状态"""
+# 区分“未传 result”与“显式传 None”：状态变更不应清空已产出结果
+_TASK_RESULT_UNSET = object()
+
+
+def update_task(
+    task_id: str,
+    status: str,
+    message: str,
+    result: Any = _TASK_RESULT_UNSET,
+):
+    """更新任务状态；不传 result 时保留已有结果，避免暂停/停止/继续清空结果。"""
     if task_id in current_tasks:
         task = current_tasks[task_id]
         now = datetime.now()
-        updates = {
+        updates: Dict[str, Any] = {
             "status": status,
             "message": message,
-            "result": result,
-            "updated_at": now
+            "updated_at": now,
         }
+        if result is not _TASK_RESULT_UNSET:
+            updates["result"] = result
         # 首次进入 running 时记录真实开始时间（只记一次）
         if status == "running" and not task.get("started_at"):
             updates["started_at"] = now
+
         task.update(updates)
 
-        # 添加状态变更日志
+        # 状态日志先落盘，再把完成态进度收尾为 100%，避免被后续日志解析覆盖
         add_task_log(task_id, f"状态更新: {message}")
+        if status == "completed":
+            progress = dict(task.get("progress") or {})
+            progress["percent"] = 100.0
+            if progress.get("total"):
+                progress["current"] = progress["total"]
+            task["progress"] = progress
 
 
 def _get_latest_topic_time(group_id: str) -> Optional[str]:
@@ -2703,8 +2867,9 @@ async def run_schedule_now():
         raise HTTPException(status_code=400, detail="没有可处理的本地群组")
     task_id = create_task(
         "scheduled_cycle", "手动触发生成定时采集+下载",
-        ",".join(str(g) for g in group_ids) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
+        str(group_ids[0]) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
     )
+    current_tasks[task_id]["group_ids"] = [str(gid) for gid in group_ids]
     asyncio.create_task(
         asyncio.to_thread(
             run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
@@ -3398,17 +3563,21 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
     report_to_schedule=False 用于手动触发，避免污染定时时段的成功次数与排期。
     """
     run_lines: List[str] = []
+    current_group: Optional[str] = None
 
     def emit(message: str) -> None:
         run_lines.append(message)
-        add_task_log(task_id, message)
+        # 多群任务共用 task_id，日志按当前处理的群组落盘，便于社群任务日志按群筛选
+        add_task_log(task_id, message, group_id=current_group)
 
     completed_groups = 0
     failed_items = 0
     try:
         update_task(task_id, "running", "定时任务开始执行")
+        set_task_progress(task_id, percent=0.0, current=0, total=len(group_ids), unit="个群组")
         emit(f"⏰ 定时任务开始（{window}），共 {len(group_ids)} 个群组")
         for group_id in group_ids:
+            current_group = str(group_id)
             if is_task_stopped(task_id):
                 emit("🛑 定时任务已停止")
                 return
@@ -3477,6 +3646,13 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     emit(f"  └ ❌ 下载失败: {exc}")
 
             completed_groups += 1
+            set_task_progress(
+                task_id,
+                percent=round(completed_groups * 100.0 / max(len(group_ids), 1), 1),
+                current=completed_groups,
+                total=len(group_ids),
+                unit="个群组",
+            )
             # 本群组采集完成后触发图片入库（防重由 trigger 内部保证）
             trigger_auto_image_backfill(group_id, log_callback=emit)
 
@@ -3520,6 +3696,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> bool
         f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
         str(group_ids[0]) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
     )
+    current_tasks[task_id]["group_ids"] = [str(gid) for gid in group_ids]
     log_info(f"⏰ 创建定时任务 {task_id}：采集={settings.run_crawl} 下载={settings.run_download}")
     asyncio.create_task(
         asyncio.to_thread(
@@ -6602,13 +6779,15 @@ async def get_task_log_history():
     for task_id, logs in task_logs.items():
         if not logs:
             continue
-        task = current_tasks.get(task_id, {})
+        # 重启后 current_tasks 为空，使用从磁盘恢复的元数据
+        task = current_tasks.get(task_id) or task_log_metadata.get(task_id) or {}
         items.append({
             "task_id": task_id,
             "type": task.get("type"),
             "message": task.get("message"),
             "status": task.get("status"),
             "group_id": task.get("group_id"),
+            "group_ids": task.get("group_ids"),
             "created_at": task.get("created_at"),
             "started_at": task.get("started_at"),
             "log_count": len(logs),
@@ -6632,6 +6811,7 @@ async def clear_task_log_history():
         for task_id in removable:
             cleared_logs += len(task_logs.get(task_id, []))
             task_logs.pop(task_id, None)
+            task_log_metadata.pop(task_id, None)
             # 同时清理关联的停止标志/暂停事件，避免内存泄漏
             task_stop_flags.pop(task_id, None)
             task_pause_events.pop(task_id, None)
@@ -6640,13 +6820,21 @@ async def clear_task_log_history():
 
 @app.get("/api/tasks/{task_id}/logs")
 async def get_task_logs(task_id: str):
-    """获取任务日志（含历史任务）"""
-    if task_id not in task_logs:
-        raise HTTPException(status_code=404, detail="任务不存在或无日志")
+    """获取任务日志（含历史任务；内存中无记录时按磁盘日志兜底）"""
+    logs = task_logs.get(task_id)
+    if not logs:
+        entries = read_task_log_file(task_id)
+        if not entries:
+            raise HTTPException(status_code=404, detail="任务不存在或无日志")
+        logs = []
+        for entry in entries:
+            ts = entry.get("timestamp", "")
+            short_ts = ts[11:19] if len(ts) >= 19 else ""
+            logs.append(f"[{short_ts}] {entry['message']}" if short_ts else entry["message"])
 
     return {
         "task_id": task_id,
-        "logs": task_logs[task_id]
+        "logs": logs
     }
 
 @app.get("/api/tasks/{task_id}/stream")
@@ -6667,12 +6855,20 @@ async def stream_task_logs(task_id: str):
             task = current_tasks[task_id]
             yield f"data: {json.dumps({'type': 'status', 'status': task['status'], 'message': task['message']})}\n\n"
 
+        # 历史任务（无活动记录）或任务被清除后，日志已发完，直接结束流，避免无限心跳
+        if task_id not in current_tasks:
+            return
+
         # 记录当前日志数量，用于检测新日志
         last_log_count = len(task_logs.get(task_id, []))
 
         # 保持连接活跃
         try:
             while True:
+                # 任务被清除（如重置本地数据）后不再有新日志，立即结束流
+                if task_id not in current_tasks:
+                    break
+
                 # 检查是否有新日志
                 current_log_count = len(task_logs.get(task_id, []))
                 if current_log_count > last_log_count:
@@ -6683,12 +6879,11 @@ async def stream_task_logs(task_id: str):
                     last_log_count = current_log_count
 
                 # 检查任务状态变化
-                if task_id in current_tasks:
-                    task = current_tasks[task_id]
-                    yield f"data: {json.dumps({'type': 'status', 'status': task['status'], 'message': task['message']})}\n\n"
+                task = current_tasks[task_id]
+                yield f"data: {json.dumps({'type': 'status', 'status': task['status'], 'message': task['message']})}\n\n"
 
-                    if task['status'] in ['completed', 'failed', 'cancelled']:
-                        break
+                if task['status'] in ['completed', 'failed', 'cancelled']:
+                    break
 
                 # 发送心跳
                 yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
@@ -7552,28 +7747,10 @@ async def export_column_topic_markdown(group_id: str, topic_id: str, format: str
 @app.post("/api/groups/{group_id}/columns/fetch")
 async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest, background_tasks: BackgroundTasks):
     """采集群组的所有专栏内容（后台任务）"""
-    global task_counter
-
     try:
-        with task_state_lock:
-            task_counter += 1
-            task_id = f"columns_{group_id}_{task_counter}"
+        # 复用统一任务创建逻辑，保证字段结构与 progress/stop/pause 初始化一致
+        task_id = create_task("columns_fetch", "正在采集专栏内容...", group_id)
 
-            # 创建任务记录
-            current_tasks[task_id] = {
-                "task_id": task_id,
-                "type": "columns_fetch",
-                "group_id": group_id,
-                "status": "running",
-                "message": "正在采集专栏内容...",
-                "created_at": datetime.now().isoformat(),
-                "updated_at": datetime.now().isoformat(),
-                "started_at": datetime.now().isoformat(),
-                "result": None
-            }
-            task_logs[task_id] = []
-            task_stop_flags[task_id] = False
-        
         # 添加到后台任务
         background_tasks.add_task(
             _fetch_columns_task,
@@ -7614,6 +7791,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         cache_images = download_images
         incremental_mode = settings.incrementalMode if settings.incrementalMode is not None else False
         
+        update_task(task_id, "running", "开始采集专栏内容...")
         add_task_log(task_id, f"📚 开始采集群组 {group_id} 的专栏内容")
         add_task_log(task_id, "=" * 50)
         add_task_log(task_id, "⚙️ 采集配置:")

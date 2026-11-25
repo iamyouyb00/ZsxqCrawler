@@ -7,6 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { X, Minimize2, Maximize2, Terminal, MessageSquare, Square, AlertTriangle } from 'lucide-react';
 import { getApiBaseUrl } from '@/lib/api';
+import { getTaskStatusLabel } from '@/lib/task-utils';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -144,20 +145,7 @@ export default function TaskLogViewer({
     }
   };
 
-  const getStatusText = (status: string) => {
-    switch (status) {
-      case 'completed':
-        return '已完成';
-      case 'running':
-        return '运行中';
-      case 'failed':
-        return '失败';
-      case 'pending':
-        return '等待中';
-      default:
-        return status;
-    }
-  };
+  const getStatusText = (status: string) => getTaskStatusLabel(status);
 
   // 日志解析函数
   const getLogType = (log: string): string => {

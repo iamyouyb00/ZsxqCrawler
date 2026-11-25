@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Progress } from '@/components/ui/progress';
+import IndeterminateProgress from './IndeterminateProgress';
 import { MessageSquare, Crown, RefreshCw, Trash2, Loader2, Upload, HardDrive } from 'lucide-react';
 import { apiClient, Group, GroupStats } from '@/lib/api';
 import { toast } from 'sonner';
@@ -297,7 +297,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   if (loading || isRetrying) {
     return (
       <div className="flex min-h-[50vh] flex-col items-center justify-center gap-3 text-center">
-        <Progress value={undefined} className="w-56" />
+        <div className="w-56"><IndeterminateProgress /></div>
         <p className="text-sm text-muted-foreground">
           {isRetrying ? `正在重试... (第${retryCount}次)` : '正在加载群组列表...'}
         </p>

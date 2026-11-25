@@ -12,7 +12,8 @@ import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
 import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { apiClient, Group, GroupStats, Topic, FileStatus, Account, AccountSelf, GapCandidate } from '@/lib/api';
+import { apiClient, Group, GroupStats, Topic, FileStatus, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
+import { getTaskStatusLabel, getTaskTypeLabel } from '@/lib/task-utils';
 import { toast } from 'sonner';
 import SafeImage from '@/components/SafeImage';
 import TaskLogViewer from '@/components/TaskLogViewer';
@@ -231,6 +232,8 @@ function GroupDetailPageContent() {
   const [crawlLoading, setCrawlLoading] = useState<string | null>(null);
   const [fileLoading, setFileLoading] = useState<string | null>(null);
   const [recentTasks, setRecentTasks] = useState<any[]>([]);
+  // 当前群组的全部任务（含采集中心创建的任务），用于任务日志页选择与自动关联
+  const [groupTasks, setGroupTasks] = useState<Task[]>([]);
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
   const [activeMode, setActiveMode] = useState<'crawl' | 'download'>('crawl');
   const [activeTab, setActiveTab] = useState('topics');
@@ -376,6 +379,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   useEffect(() => {
     setSelectedTopics(new Set());
+    setCurrentTaskId(null);
     loadGroupDetail();
     loadGroupStats();
     loadTopics();
@@ -559,12 +563,41 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   const loadRecentTasks = async () => {
     try {
       const tasks = await apiClient.getTasks();
-      // 只显示最近的5个任务
-      setRecentTasks(tasks.slice(0, 5));
+      const groupKey = String(groupId);
+      // 采集中心与社群详情共用同一任务队列；多群定时任务用 group_ids 记录全部归属
+      const mine = tasks
+        .filter((task) => {
+          const ids = String(task.group_id || '').split(/[\s,，、]+/).filter(Boolean);
+          if (ids.includes(groupKey)) return true;
+          return Array.isArray(task.group_ids)
+            && task.group_ids.map(String).includes(groupKey);
+        })
+        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+      // 统计页“最近任务”只展示当前群组最近 5 条
+      setRecentTasks(mine.slice(0, 5));
+      setGroupTasks(mine);
     } catch (err) {
       console.error('加载任务列表失败:', err);
     }
   };
+
+  // 进入任务日志页时自动关联当前群组最新的活跃任务（包括采集中心创建的任务）
+  useEffect(() => {
+    if (activeTab !== 'logs' || currentTaskId || groupTasks.length === 0) return;
+    const activeTask = groupTasks.find(
+      (task) => task.status === 'running' || task.status === 'pending' || task.status === 'paused'
+    );
+    setCurrentTaskId((activeTask || groupTasks[0]).task_id);
+  }, [activeTab, currentTaskId, groupTasks]);
+
+  // 停留在任务日志页时轮询，及时同步其他页面（如采集中心）新建的任务
+  useEffect(() => {
+    if (activeTab !== 'logs') return;
+    void loadRecentTasks();
+    const timer = setInterval(() => { void loadRecentTasks(); }, 5000);
+    return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, groupId]);
 
   const loadGroupInfo = async () => {
     try {
@@ -733,7 +766,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
 
     const payload = {
-      group_id: groupId,
+      // 后端字段为字符串；社群 ID 超过 JS 安全整数范围，避免精度问题也统一按字符串传
+      group_id: String(groupId),
       mode: pdfMode,
       topic_ids: pdfMode === 'selected' ? topicIds : undefined,
       count: pdfMode === 'first' ? pdfFirstCount : undefined,
@@ -2874,6 +2908,43 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
             {/* 任务日志区域 */}
             <TabsContent value="logs" className="flex-1 flex flex-col min-h-0">
+              {/* 本群任务选择：与采集中心共用任务队列，采集中心创建的任务会出现在这里 */}
+              <div className="mb-2 flex flex-shrink-0 items-center gap-2 overflow-x-auto pb-1">
+                <span className="flex-shrink-0 text-xs text-gray-500">本群任务</span>
+                {groupTasks.length === 0 ? (
+                  <span className="text-xs text-gray-400">暂无任务记录</span>
+                ) : (
+                  groupTasks.slice(0, 10).map((task) => {
+                    const selected = currentTaskId === task.task_id;
+                    return (
+                      <button
+                        key={task.task_id}
+                        type="button"
+                        onClick={() => setCurrentTaskId(task.task_id)}
+                        title={task.message}
+                        className={`flex-shrink-0 rounded-md border px-2 py-1 text-left text-xs transition-colors ${
+                          selected
+                            ? 'border-blue-400 bg-blue-50 text-blue-700'
+                            : 'border-gray-200 bg-white text-gray-600 hover:bg-gray-50'
+                        }`}
+                      >
+                        <div className="font-medium">{getTaskTypeLabel(task.type)}</div>
+                        <div className="text-[10px]">
+                          {getTaskStatusLabel(task.status)} · {formatDateTime(task.created_at)}
+                        </div>
+                      </button>
+                    );
+                  })
+                )}
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="ml-auto h-6 flex-shrink-0 text-xs"
+                  onClick={() => void loadRecentTasks()}
+                >
+                  刷新
+                </Button>
+              </div>
               <div className="flex-1 min-h-0">
                 <div className="h-full bg-gradient-to-br from-slate-50 to-gray-100 rounded-lg border border-gray-200 overflow-hidden">
                   <TaskLogViewer

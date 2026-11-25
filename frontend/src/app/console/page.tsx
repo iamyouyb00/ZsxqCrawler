@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import ProductShell from '@/components/ProductShell';
 import { apiClient, DatabaseStats, Group, GroupStats, Task } from '@/lib/api';
+import { getTaskStatusLabel } from '@/lib/task-utils';
 
 function formatDate(value?: string) {
   if (!value) return '暂无数据';
@@ -48,15 +49,13 @@ export default function ConsolePage() {
     const load = async () => {
       setLoading(true);
       try {
-        const [dbStats, groupResult, taskList] = await Promise.all([
+        const [dbStats, groupResult] = await Promise.all([
           apiClient.getDatabaseStats(),
           apiClient.getGroups(),
-          apiClient.getTasks(),
         ]);
         if (cancelled) return;
         setStats(dbStats);
         setGroups(groupResult.groups || []);
-        setTasks(taskList.slice(0, 8));
 
         const topGroups = (groupResult.groups || []).slice(0, 8);
         const entries = await Promise.all(topGroups.map(async (group) => {
@@ -76,6 +75,25 @@ export default function ConsolePage() {
     };
     void load();
     return () => { cancelled = true; };
+  }, []);
+
+  // 任务列表与告警单独轮询，避免采集中心新建任务后概览页长期停留在旧数据
+  useEffect(() => {
+    let cancelled = false;
+    const loadTasks = async () => {
+      try {
+        const list = await apiClient.getTasks();
+        if (!cancelled) {
+          setTasks([...list].sort((a, b) =>
+            new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+        }
+      } catch {
+        // 轮询期间短暂网络异常保留上次数据
+      }
+    };
+    void loadTasks();
+    const timer = window.setInterval(() => { void loadTasks(); }, 5000);
+    return () => { cancelled = true; window.clearInterval(timer); };
   }, []);
 
   const topicCount = stats?.topic_database?.timestamp_info?.total_topics ?? 0;
@@ -99,7 +117,7 @@ export default function ConsolePage() {
             <StatCard icon={Users} label="社群数量" value={groups.length} hint="来自账号与本地数据" />
             <StatCard icon={Layers3} label="本地话题" value={topicCount} hint="所有本地话题库合计" />
             <StatCard icon={Database} label="最新话题时间" value={formatDate(newestTopicTime)} hint="当前本地数据库最新时间" />
-            <StatCard icon={Activity} label="近期任务" value={tasks.length} hint={`其中 ${warnings.length} 条存在数据未推进提醒`} />
+            <StatCard icon={Activity} label="近期任务" value={Math.min(tasks.length, 8)} hint={`其中 ${warnings.length} 条存在数据未推进提醒`} />
           </div>
 
           {warnings.length > 0 && (
@@ -160,12 +178,12 @@ export default function ConsolePage() {
               </CardHeader>
               <CardContent className="space-y-2">
                 {tasks.length === 0 && <p className="text-sm text-muted-foreground">暂无任务记录</p>}
-                {tasks.map((task) => (
+                {tasks.slice(0, 8).map((task) => (
                   <div key={task.task_id} className="rounded-lg border p-3 text-sm">
                     <div className="flex items-center justify-between gap-2">
                       <span className="truncate font-medium">{task.message}</span>
                       <Badge variant={task.status === 'completed' ? 'default' : task.status === 'failed' ? 'destructive' : 'secondary'}>
-                        {task.status}
+                        {getTaskStatusLabel(task.status)}
                       </Badge>
                     </div>
                     <div className="mt-1 text-xs text-muted-foreground">

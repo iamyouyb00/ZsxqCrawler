@@ -216,3 +216,13 @@
     vertical-align: middle !important;
   }
 }
+
+/* 任务进度条不确定态（总量未知，如无限历史爬取） */
+@keyframes task-progress-slide {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}

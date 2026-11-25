@@ -15,6 +15,9 @@ import { apiClient, Group } from '@/lib/api';
 
 type CrawlMode = 'historical' | 'incremental' | 'latest' | 'range';
 
+/** 记住用户上次选择的社群，刷新/重新进入采集中心后继续沿用 */
+const LAST_GROUP_STORAGE_KEY = 'zsxq.collection.lastGroupId';
+
 const QUICK_ACTIONS: Array<{
   mode: CrawlMode;
   title: string;
@@ -34,6 +37,7 @@ export default function CollectionPage() {
   const [loadingGroups, setLoadingGroups] = useState(true);
   const [runningMode, setRunningMode] = useState<CrawlMode | null>(null);
   const [scheduleOpen, setScheduleOpen] = useState(false);
+  const [taskRefreshSignal, setTaskRefreshSignal] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -42,12 +46,27 @@ export default function CollectionPage() {
         if (cancelled) return;
         const list = res?.groups || [];
         setGroups(list);
-        if (list.length > 0) setSelectedGroupId(String(list[0].group_id));
+        if (list.length === 0) return;
+        const stored = typeof window !== 'undefined'
+          ? window.localStorage.getItem(LAST_GROUP_STORAGE_KEY)
+          : null;
+        const storedExists = stored !== null && list.some((group) => String(group.group_id) === stored);
+        setSelectedGroupId(storedExists ? String(stored) : String(list[0].group_id));
       })
       .catch(() => { if (!cancelled) setGroups([]); })
       .finally(() => { if (!cancelled) setLoadingGroups(false); });
     return () => { cancelled = true; };
   }, []);
+
+  const handleSelectGroup = (value: string) => {
+    setSelectedGroupId(value);
+    if (!value || typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(LAST_GROUP_STORAGE_KEY, value);
+    } catch {
+      // 隐私模式等写入失败场景可忽略，仅退化为默认选中第一个社群
+    }
+  };
 
   const runQuickCrawl = async (mode: CrawlMode) => {
     if (!selectedGroupId) {
@@ -65,6 +84,7 @@ export default function CollectionPage() {
               ? await apiClient.crawlLatestUntilComplete(selectedGroupId)
               : await apiClient.crawlByTimeRange(selectedGroupId, { lastDays: 7, perPage: 20 });
       toast.success(`已创建采集任务：${(task as { task_id?: string })?.task_id || ''}`);
+      setTaskRefreshSignal((prev) => prev + 1);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       toast.error(`创建任务失败：${msg}`);
@@ -88,7 +108,7 @@ export default function CollectionPage() {
                 id="quick-group"
                 className="h-9 min-w-64 rounded-md border border-input bg-background px-3 text-sm"
                 value={selectedGroupId}
-                onChange={(e) => setSelectedGroupId(e.target.value)}
+                onChange={(e) => handleSelectGroup(e.target.value)}
                 disabled={loadingGroups}
               >
                 {loadingGroups && <option value="">加载中…</option>}
@@ -130,7 +150,7 @@ export default function CollectionPage() {
               <CardTitle className="flex items-center gap-2"><History className="h-4 w-4" />任务中心</CardTitle>
               <CardDescription>任务结果中会显示采集后最新话题时间与数据未推进警告。</CardDescription>
             </CardHeader>
-            <CardContent><TaskPanel /></CardContent>
+            <CardContent><TaskPanel refreshSignal={taskRefreshSignal} /></CardContent>
           </Card>
 
           <Card>
