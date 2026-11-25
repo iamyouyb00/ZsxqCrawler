@@ -1149,64 +1149,45 @@ class ZSXQFileDownloader:
                         data['resp_data']['files'] = filtered_files
                         files = filtered_files
 
-                # 如果是按时间排序且非强制刷新模式，检查本页文件是否有新于数据库的
+                # 按时间排序时判断翻页收敛点。注意：不再把已存在文件从响应里剔除，
+                # 而是让 import_file_response 对整页数据做 upsert，这样文件名/大小/
+                # 下载次数以及随响应返回的话题正文、评论、图片变化都能刷新。
                 should_stop_after_insert = False
                 if sort == "by_create_time" and not force_refresh and db_latest_time:
-                    # 筛选出新于数据库的文件
-                    newer_files = [
-                        file_info for file_info in files
-                        if file_info.get('file', {}).get('create_time', '') > db_latest_time
-                    ]
-
-                    newer_count = len(newer_files)
+                    newer_count = 0
+                    for file_info in files:
+                        create_time = file_info.get('file', {}).get('create_time', '')
+                        if create_time > db_latest_time:
+                            newer_count += 1
                     older_count = len(files) - newer_count
 
-                    self.log(f"   📊 时间分析: 新于数据库{newer_count}个, 旧于或等于数据库{older_count}个")
+                    self.log(f"   📊 时间分析: 新于数据库{newer_count}个, 旧于或等于数据库{older_count}个（旧文件仍会刷新元数据）")
 
-                    # 如果整页文件都不新于数据库最新时间，说明后面的都是旧数据，停止收集
+                    # 本页没有新文件：说明后续都是旧数据，刷新本页后停止翻页
                     if newer_count == 0:
-                        self.log(f"   ✅ 本页全部文件均已存在于数据库（时间不晚于数据库最新），停止收集")
-                        self.log(f"   💡 提示: 如需强制重新收集，请传入 force_refresh=True 参数")
-                        break
-
-                    # 如果有旧数据，只保留新数据，并标记插入后停止
-                    if older_count > 0:
-                        self.log(f"   🔄 过滤掉{older_count}个旧数据，只插入{newer_count}个新数据")
-                        data['resp_data']['files'] = newer_files
-                        files = newer_files
+                        should_stop_after_insert = True
+                        self.log("   ✅ 本页无新于数据库的文件，刷新本页后停止收集")
+                    elif older_count > 0:
+                        self.log(f"   🔄 本页含{older_count}个旧文件，将一并刷新后停止")
                         should_stop_after_insert = True
 
                 if existing_file_ids and not force_refresh:
-                    new_files_by_id = []
                     existing_count = 0
-
                     for file_info in files:
                         file_id = file_info.get('file', {}).get('file_id')
-                        if not file_id:
-                            continue
                         if file_id in existing_file_ids:
                             existing_count += 1
-                        else:
-                            new_files_by_id.append(file_info)
 
+                    new_count = len(files) - existing_count
                     self.log(
-                        f"   📊 去重分析: 新文件{len(new_files_by_id)}个, "
-                        f"已存在{existing_count}个"
+                        f"   📊 去重分析: 新文件{new_count}个, 已存在{existing_count}个（已存在文件仍会刷新元数据）"
                     )
 
-                    if not new_files_by_id:
-                        if has_time_range:
-                            self.log("   ✅ 当前页文件均已存在，继续检查时间范围内后续页面")
-                            files = []
-                            data['resp_data']['files'] = []
-                        else:
-                            self.log("   ✅ 当前页文件均已存在，停止收集")
-                            break
-
-                    if len(new_files_by_id) < len(files):
-                        self.log(f"   🔄 过滤掉{existing_count}个已存在文件，只导入{len(new_files_by_id)}个新文件")
-                        data['resp_data']['files'] = new_files_by_id
-                        files = new_files_by_id
+                    # 整页都是已存在文件：不再提前 break，让 import_file_response 刷新；
+                    # 时间范围内继续翻页，非时间范围则在刷新本页后停止（由 db_latest_time 分支保证）
+                    if new_count == 0 and not has_time_range and not db_latest_time:
+                        should_stop_after_insert = True
+                        self.log("   ✅ 当前页文件均已存在，刷新本页后停止收集")
 
                 # 使用完整数据库导入整个API响应
                 try:

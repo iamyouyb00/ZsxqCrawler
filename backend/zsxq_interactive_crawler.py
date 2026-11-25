@@ -1167,14 +1167,18 @@ class ZSXQInteractiveCrawler:
                     
                     self.log(f"   📊 获取到 {len(topics)} 个话题，其中 {new_topics_count} 个为新话题")
                     
-                    # 如果没有新话题且当前页话题数少于预期，可能已到达历史底部
-                    if new_topics_count == 0 and len(topics) < per_page:
-                        self.log(f"   📭 无新话题且数据量不足，可能已达历史底部")
-                        return total_stats
-                    
+                    # 无新话题且数据量不足时仍先刷新本页已有话题的内容，
+                    # 再判断是否到达历史底部（避免正文/评论/图片变化不同步）
+                    reached_bottom = new_topics_count == 0 and len(topics) < per_page
+                    if reached_bottom:
+                        self.log(f"   📭 无新话题且数据量不足，可能已达历史底部；先刷新本页内容")
+
                     # 存储数据
                     page_stats = self.store_batch_data(data)
                     self.log(f"   💾 页面存储: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
+
+                    if reached_bottom:
+                        return total_stats
                     
                     # 累计统计
                     total_stats['new_topics'] += page_stats['new_topics']

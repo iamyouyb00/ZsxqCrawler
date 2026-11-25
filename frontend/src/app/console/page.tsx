@@ -168,7 +168,9 @@ export default function ConsolePage() {
                         {task.status}
                       </Badge>
                     </div>
-                    <div className="mt-1 text-xs text-muted-foreground">{formatDate(task.created_at)}</div>
+                    <div className="mt-1 text-xs text-muted-foreground">
+                      开始时间：{formatDate(task.started_at || task.created_at)}
+                    </div>
                     {task.result?.latest_topic_time_after && (
                       <div className="mt-1 text-xs">最新话题：{formatDate(task.result.latest_topic_time_after)}</div>
                     )}

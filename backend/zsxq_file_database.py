@@ -2,6 +2,7 @@ import sqlite3
 from typing import Dict, List, Any, Optional
 
 from .image_blob_store import migrate_images_columns
+from .db_unique_index import apply_unique_index_migrations
 
 
 class ZSXQFileDatabase:
@@ -292,6 +293,16 @@ class ZSXQFileDatabase:
             migrate_images_columns(self.conn)
         except sqlite3.Error:
             pass
+        # 唯一索引迁移：清理历史重复行，使 INSERT OR IGNORE/REPLACE 真正生效
+        try:
+            apply_unique_index_migrations(
+                self.conn,
+                ("talks", "topic_files", "latest_likes", "like_emojis",
+                 "user_liked_emojis", "topic_columns", "solutions", "solution_files",
+                 "file_topic_relations"),
+            )
+        except sqlite3.Error:
+            pass
         print("✅ 完整数据库表结构创建成功")
     
     def insert_user(self, user_data: Dict[str, Any]) -> Optional[int]:
@@ -416,8 +427,10 @@ class ZSXQFileDatabase:
         owner = talk_data.get('owner', {})
         owner_id = self.insert_user(owner)
         
+        # 先按 topic_id 清理旧行再插入，确保正文编辑能同步，且不留重复行
+        self.cursor.execute('DELETE FROM talks WHERE topic_id = ?', (topic_id,))
         self.cursor.execute('''
-        INSERT OR IGNORE INTO talks (topic_id, owner_user_id, text)
+        INSERT INTO talks (topic_id, owner_user_id, text)
         VALUES (?, ?, ?)
         ''', (topic_id, owner_id, talk_data.get('text', '')))
     

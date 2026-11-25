@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
 from .image_blob_store import migrate_images_columns
+from .db_unique_index import apply_unique_index_migrations
 
 
 class ZSXQDatabase:
@@ -272,6 +273,15 @@ class ZSXQDatabase:
         # 图片 BLOB 入库列迁移（幂等）
         try:
             migrate_images_columns(self.conn)
+        except sqlite3.Error:
+            pass
+        # 唯一索引迁移：清理历史重复行，使 INSERT OR IGNORE/REPLACE 真正生效
+        try:
+            apply_unique_index_migrations(
+                self.conn,
+                ("talks", "articles", "likes", "like_emojis", "user_liked_emojis",
+                 "questions", "answers", "topic_files"),
+            )
         except sqlite3.Error:
             pass
 

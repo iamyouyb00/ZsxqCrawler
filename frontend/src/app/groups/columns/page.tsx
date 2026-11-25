@@ -294,7 +294,7 @@ function ColumnsPageContent() {
       const result = await apiClient.fetchGroupColumns(groupId, settings);
       if (result.success) {
         setCurrentTaskId(result.task_id);
-        toast.success(incrementalMode ? '增量采集任务已启动（跳过已存在）' : '全量采集任务已启动');
+        toast.success(incrementalMode ? '增量采集任务已启动（刷新已存在内容）' : '全量采集任务已启动');
       } else {
         setFetchingColumns(false);
         toast.error(result.message || '启动专栏采集失败');
@@ -1208,7 +1208,7 @@ function ColumnsPageContent() {
                     <div>
                       <span className="text-sm font-medium text-foreground">增量采集模式</span>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        开启后将跳过已采集的文章，只获取新内容（推荐）
+                        开启后刷新已采集文章的内容（正文/评论/统计），并跳过已下载的文件与视频（推荐）
                       </p>
                     </div>
                   </label>

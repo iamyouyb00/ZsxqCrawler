@@ -604,19 +604,37 @@ class ZSXQColumnsDatabase:
         if not file_data or not file_data.get('file_id'):
             return
         
-        self.cursor.execute('''
-            INSERT OR REPLACE INTO files 
-            (file_id, topic_id, name, hash, size, duration, download_count, create_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            file_data.get('file_id'),
+        file_id = file_data.get('file_id')
+        values = (
+            file_id,
             topic_id,
             file_data.get('name', ''),
             file_data.get('hash'),
             file_data.get('size'),
             file_data.get('duration'),
             file_data.get('download_count', 0),
-            file_data.get('create_time')
+            file_data.get('create_time'),
+        )
+        # INSERT OR IGNORE 保留已下载状态/本地路径，仅刷新元数据列；
+        # 不用 INSERT OR REPLACE（会重置 download_status/local_path/download_time）
+        self.cursor.execute('''
+            INSERT OR IGNORE INTO files 
+            (file_id, topic_id, name, hash, size, duration, download_count, create_time)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ''', values)
+        self.cursor.execute('''
+            UPDATE files SET
+                topic_id=?, name=?, hash=?, size=?, duration=?, download_count=?, create_time=?
+            WHERE file_id=?
+        ''', (
+            topic_id,
+            file_data.get('name', ''),
+            file_data.get('hash'),
+            file_data.get('size'),
+            file_data.get('duration'),
+            file_data.get('download_count', 0),
+            file_data.get('create_time'),
+            file_id,
         ))
     
     def _insert_video(self, topic_id: int, video_data: Dict[str, Any]):
@@ -626,18 +644,24 @@ class ZSXQColumnsDatabase:
         
         cover = video_data.get('cover', {})
         
+        video_id = video_data.get('video_id')
+        cover_url = cover.get('url')
+        # INSERT OR IGNORE 保留已下载状态/本地路径/封面缓存，仅刷新元数据列
         self.cursor.execute('''
-            INSERT OR REPLACE INTO videos 
+            INSERT OR IGNORE INTO videos 
             (video_id, topic_id, size, duration, cover_url, cover_width, cover_height)
             VALUES (?, ?, ?, ?, ?, ?, ?)
         ''', (
-            video_data.get('video_id'),
-            topic_id,
-            video_data.get('size'),
-            video_data.get('duration'),
-            cover.get('url'),
-            cover.get('width'),
-            cover.get('height')
+            video_id, topic_id, video_data.get('size'), video_data.get('duration'),
+            cover_url, cover.get('width'), cover.get('height')
+        ))
+        self.cursor.execute('''
+            UPDATE videos SET
+                topic_id=?, size=?, duration=?, cover_url=?, cover_width=?, cover_height=?
+            WHERE video_id=?
+        ''', (
+            topic_id, video_data.get('size'), video_data.get('duration'),
+            cover_url, cover.get('width'), cover.get('height'), video_id
         ))
     
     def _insert_comment(self, topic_id: int, comment_data: Dict[str, Any]):

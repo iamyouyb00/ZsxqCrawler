@@ -665,7 +665,8 @@ def create_task(task_type: str, description: str, group_id: Optional[str] = None
             "group_id": str(group_id) if group_id else None,
             "result": None,
             "created_at": datetime.now(),
-            "updated_at": datetime.now()
+            "updated_at": datetime.now(),
+            "started_at": None
         }
 
         # 初始化任务日志、停止标志与暂停事件
@@ -758,12 +759,18 @@ def build_stealth_headers(cookie: str) -> Dict[str, str]:
 def update_task(task_id: str, status: str, message: str, result: Optional[Dict[str, Any]] = None):
     """更新任务状态"""
     if task_id in current_tasks:
-        current_tasks[task_id].update({
+        task = current_tasks[task_id]
+        now = datetime.now()
+        updates = {
             "status": status,
             "message": message,
             "result": result,
-            "updated_at": datetime.now()
-        })
+            "updated_at": now
+        }
+        # 首次进入 running 时记录真实开始时间（只记一次）
+        if status == "running" and not task.get("started_at"):
+            updates["started_at"] = now
+        task.update(updates)
 
         # 添加状态变更日志
         add_task_log(task_id, f"状态更新: {message}")
@@ -5839,15 +5846,21 @@ def run_image_backfill_task(
             try:
                 conn = sqlite3.connect(db_path, check_same_thread=False)
                 image_blob_module.migrate_images_columns(conn)
+                # 用 image_id 游标推进：即使某批图片持续失败也不会被反复选中，
+                # 保证任务一定能遍历完当前库并正常结束、释放群锁。
+                after_image_id = 0
                 while True:
                     if is_task_stopped(task_id):
                         add_task_log(task_id, "🛑 图片入库任务已停止")
                         return
-                    pending = image_blob_module.list_pending_images(conn, limit=BATCH)
+                    pending = image_blob_module.list_pending_images(
+                        conn, limit=BATCH, after_image_id=after_image_id
+                    )
                     if not pending:
                         break
                     batch = []
                     for image_id, url in pending:
+                        after_image_id = max(after_image_id, image_id)
                         if is_task_stopped(task_id):
                             break
                         raw = None
@@ -5855,18 +5868,21 @@ def run_image_backfill_task(
                         # 优先读本地缓存（按 URL 的 md5 匹配，避免误用失效缓存）
                         if use_local_cache:
                             cached = cache_manager.get_cached_path(url)
-                            if cached and cached.exists():
+                            if cached and cached.exists() and cached.stat().st_size > 0:
                                 try:
                                     with open(cached, "rb") as fh:
-                                        raw = fh.read()
-                                    content_type = mimetypes.guess_type(str(cached))[0] or ""
+                                        candidate = fh.read()
+                                    # 校验缓存内容确实是图片，拒绝 0 字节/HTML 缓存
+                                    if image_blob_module.looks_like_image(candidate):
+                                        raw = candidate
+                                        content_type = mimetypes.guess_type(str(cached))[0] or ""
                                 except OSError:
                                     raw = None
                         if raw is None:
                             fetched = image_blob_module.fetch_url(url)
                             if fetched:
                                 raw, content_type = fetched
-                        if raw:
+                        if raw and image_blob_module.looks_like_image(raw):
                             batch.append((image_id, raw, content_type))
                         else:
                             failed += 1
@@ -5931,7 +5947,13 @@ def trigger_auto_image_backfill(
             with _auto_backfill_lock:
                 _auto_backfill_active.discard(group_id)
 
-    threading.Thread(target=runner, daemon=True, name=f"image-backfill-{group_id}").start()
+    try:
+        threading.Thread(target=runner, daemon=True, name=f"image-backfill-{group_id}").start()
+    except Exception:
+        # 线程创建失败时释放群锁，避免该群后续永远无法触发入库
+        with _auto_backfill_lock:
+            _auto_backfill_active.discard(group_id)
+        raise
     return "pending"
 
 
@@ -6573,11 +6595,54 @@ async def delete_group_topics(group_id: int):
                 pass
         raise HTTPException(status_code=500, detail=f"删除话题数据失败: {str(e)}")
 
+@app.get("/api/task-logs/history")
+async def get_task_log_history():
+    """列出所有有日志的任务（含历史任务），按创建时间倒序，供查看历史日志。"""
+    items = []
+    for task_id, logs in task_logs.items():
+        if not logs:
+            continue
+        task = current_tasks.get(task_id, {})
+        items.append({
+            "task_id": task_id,
+            "type": task.get("type"),
+            "message": task.get("message"),
+            "status": task.get("status"),
+            "group_id": task.get("group_id"),
+            "created_at": task.get("created_at"),
+            "started_at": task.get("started_at"),
+            "log_count": len(logs),
+        })
+    items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return {"tasks": items}
+
+
+@app.delete("/api/task-logs/history")
+async def clear_task_log_history():
+    """清除历史任务日志：只清除已完成/失败/停止任务的日志，保留运行中/等待中任务的日志。"""
+    with task_state_lock:
+        removable = [
+            task_id for task_id, logs in task_logs.items()
+            if (current_tasks.get(task_id, {}).get("status") in
+                ("completed", "failed", "cancelled", "paused"))
+            or task_id not in current_tasks
+        ]
+        cleared_tasks = len(removable)
+        cleared_logs = 0
+        for task_id in removable:
+            cleared_logs += len(task_logs.get(task_id, []))
+            task_logs.pop(task_id, None)
+            # 同时清理关联的停止标志/暂停事件，避免内存泄漏
+            task_stop_flags.pop(task_id, None)
+            task_pause_events.pop(task_id, None)
+    return {"cleared_tasks": cleared_tasks, "cleared_logs": cleared_logs}
+
+
 @app.get("/api/tasks/{task_id}/logs")
 async def get_task_logs(task_id: str):
-    """获取任务日志"""
+    """获取任务日志（含历史任务）"""
     if task_id not in task_logs:
-        raise HTTPException(status_code=404, detail="任务不存在")
+        raise HTTPException(status_code=404, detail="任务不存在或无日志")
 
     return {
         "task_id": task_id,
@@ -7503,6 +7568,7 @@ async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest, ba
                 "message": "正在采集专栏内容...",
                 "created_at": datetime.now().isoformat(),
                 "updated_at": datetime.now().isoformat(),
+                "started_at": datetime.now().isoformat(),
                 "result": None
             }
             task_logs[task_id] = []
@@ -7557,7 +7623,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, f"   📥 下载文件: {'是' if download_files else '否'}")
         add_task_log(task_id, f"   🎬 下载视频: {'是' if download_videos else '否'}")
         add_task_log(task_id, f"   🖼️ 下载图片: {'是' if download_images else '否'}")
-        add_task_log(task_id, f"   🔄 增量模式: {'是（跳过已存在）' if incremental_mode else '否（全量采集）'}")
+        add_task_log(task_id, f"   🔄 增量模式: {'是（刷新已存在内容，跳过已下载文件/视频）' if incremental_mode else '否（全量采集）'}")
         add_task_log(task_id, "=" * 50)
         
         cookie = get_cookie_for_group(group_id)
@@ -7574,7 +7640,6 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         files_count = 0
         images_count = 0
         videos_count = 0
-        skipped_count = 0  # 增量模式跳过的文章数
         files_skipped = 0  # 跳过的文件数（已存在）
         videos_skipped = 0  # 跳过的视频数（已存在）
         request_count = 0  # 请求计数器，用于触发长休眠
@@ -7764,13 +7829,12 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 db.insert_column_topic(column_id, int(group_id), topic)
                 topics_count += 1
                 
-                # 增量模式：检查文章详情是否已存在
+                # 增量模式：已存在的文章仍获取详情刷新内容（正文/统计/评论/图片），
+                # 但下方下载阶段会跳过已存在的文件/视频，保留增量模式的效率优势。
                 if incremental_mode and db.topic_detail_exists(topic_id):
-                    add_task_log(task_id, f"   📄 [{topic_idx}/{len(topics_list)}] {topic_title}... ⏭️ 跳过（已存在）")
-                    skipped_count += 1
-                    continue
-                
-                add_task_log(task_id, f"   📄 [{topic_idx}/{len(topics_list)}] {topic_title}...")
+                    add_task_log(task_id, f"   📄 [{topic_idx}/{len(topics_list)}] {topic_title}... ♻️ 已存在，刷新内容")
+                else:
+                    add_task_log(task_id, f"   📄 [{topic_idx}/{len(topics_list)}] {topic_title}...")
                 
                 # 获取文章详情（带重试机制）
                 max_retries = GLOBAL_API_MAX_RETRIES
@@ -7979,9 +8043,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, f"📊 统计:")
         add_task_log(task_id, f"   📁 专栏目录: {columns_count} 个")
         add_task_log(task_id, f"   📝 文章列表: {topics_count} 篇")
-        add_task_log(task_id, f"   📄 文章详情: {details_count} 篇（新增）")
-        if skipped_count > 0:
-            add_task_log(task_id, f"   ⏭️ 跳过已存在文章: {skipped_count} 篇")
+        add_task_log(task_id, f"   📄 文章详情: {details_count} 篇（含刷新已存在）")
         add_task_log(task_id, f"   📥 下载文件: {files_count} 个" + (f" (跳过 {files_skipped} 个已存在)" if files_skipped > 0 else ""))
         add_task_log(task_id, f"   🎬 下载视频: {videos_count} 个" + (f" (跳过 {videos_skipped} 个已存在)" if videos_skipped > 0 else ""))
         add_task_log(task_id, f"   🖼️ 下载图片: {images_count} 张")
@@ -7992,8 +8054,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                           details_count=details_count, files_count=files_count, status='completed')
         db.close()
         
-        skipped_info = f", 跳过 {skipped_count} 篇" if skipped_count > 0 else ""
-        result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇新文章{skipped_info}, {files_count} 个文件, {videos_count} 个视频"
+        result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇文章（含刷新）, {files_count} 个文件, {videos_count} 个视频"
         trigger_auto_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", result_msg)
         

@@ -48,6 +48,7 @@ export interface Task {
   result?: any;
   created_at: string;
   updated_at: string;
+  started_at?: string | null;
 }
 
 export interface TaskCreateResponse {
@@ -596,6 +597,27 @@ class ApiClient {
     return this.request(`/api/tasks/${taskId}/resume`, {
       method: 'POST',
     });
+  }
+
+  async getTaskLogHistory(): Promise<{ tasks: Array<{
+    task_id: string;
+    type?: string;
+    message?: string;
+    status?: string;
+    group_id?: string | null;
+    created_at?: string;
+    started_at?: string;
+    log_count: number;
+  }> }> {
+    return this.request('/api/task-logs/history');
+  }
+
+  async getTaskLogs(taskId: string): Promise<{ task_id: string; logs: string[] }> {
+    return this.request(`/api/tasks/${taskId}/logs`);
+  }
+
+  async clearHistoricalTaskLogs(): Promise<{ cleared_tasks: number; cleared_logs: number }> {
+    return this.request('/api/task-logs/history', { method: 'DELETE' });
   }
 
   // 爬取相关

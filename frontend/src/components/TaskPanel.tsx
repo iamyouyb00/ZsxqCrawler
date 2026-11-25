@@ -2,13 +2,14 @@
 
 import { useState, useEffect } from 'react';
 import { toast } from 'sonner';
-import { Loader2, Pause, Play, Square } from 'lucide-react';
+import { History, Loader2, Pause, Play, Square } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Progress } from '@/components/ui/progress';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { apiClient, Group, Task } from '@/lib/api';
+import TaskHistoryDialog from '@/components/TaskHistoryDialog';
 
 export default function TaskPanel() {
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -16,6 +17,7 @@ export default function TaskPanel() {
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [actionTaskId, setActionTaskId] = useState<string | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   useEffect(() => {
     loadTasks();
@@ -235,6 +237,9 @@ export default function TaskPanel() {
               <CardDescription>查看任务所属社群、执行状态、结果与操作</CardDescription>
             </div>
             <div className="flex gap-2">
+              <Button variant="outline" size="sm" onClick={() => setHistoryOpen(true)}>
+                <History className="h-4 w-4 mr-1" />历史日志
+              </Button>
               <Button variant="outline" size="sm" onClick={() => setAutoRefresh(!autoRefresh)}>
                 {autoRefresh ? '🔄 自动刷新' : '⏸️ 手动刷新'}
               </Button>
@@ -317,6 +322,8 @@ export default function TaskPanel() {
           </CardContent>
         </Card>
       )}
+
+      <TaskHistoryDialog open={historyOpen} onOpenChange={setHistoryOpen} />
     </div>
   );
 }

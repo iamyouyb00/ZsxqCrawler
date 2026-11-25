@@ -191,7 +191,18 @@ def _guess_content_type(raw: bytes) -> str:
         return "image/gif"
     if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
         return "image/webp"
+    if raw[:8] == b"\x89\x50\x4e\x47":
+        return "image/png"
+    if raw[:3].upper() == b"BM":
+        return "image/bmp"
     return "application/octet-stream"
+
+
+def looks_like_image(raw: bytes) -> bool:
+    """按文件头判断字节内容是否像图片，用于拒绝 HTML 错误页/0 字节/截断缓存入库。"""
+    if not raw or len(raw) < 12:
+        return False
+    return _guess_content_type(raw) != "application/octet-stream"
 
 
 def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> int:
@@ -208,17 +219,35 @@ def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> i
         added += 1
     if added:
         conn.commit()
+    # 兼容历史误入库：把 content_type 非图片的行清空 BLOB，使其重新进入待入库队列
+    try:
+        conn.execute(
+            f"UPDATE {table} SET image_data=NULL, content_type=NULL, image_hash=NULL, "
+            f"stored_hash=NULL WHERE image_data IS NOT NULL "
+            f"AND (content_type IS NULL OR content_type NOT LIKE 'image/%')"
+        )
+        conn.commit()
+    except sqlite3.Error:
+        pass
     return added
 
 
 def is_stored(conn: sqlite3.Connection, image_id: int, table: str = "images") -> bool:
-    """判断图片是否已入库（有 BLOB）。"""
+    """判断图片是否已入库（有 BLOB，且 content_type 是有效图片类型）。
+
+    若历史数据曾把 HTML 错误页写进来（content_type 非 image/*），视为未入库，
+    让回填任务有机会用正确内容覆盖修正。
+    """
     try:
         row = conn.execute(
-            f"SELECT 1 FROM {table} WHERE image_id=? AND image_data IS NOT NULL AND length(image_data)>0",
+            f"SELECT content_type FROM {table} "
+            f"WHERE image_id=? AND image_data IS NOT NULL AND length(image_data)>0",
             (image_id,),
         ).fetchone()
-        return row is not None
+        if row is None:
+            return False
+        content_type = (row[0] or "").lower()
+        return content_type.startswith("image/")
     except sqlite3.Error:
         return False
 
@@ -262,7 +291,11 @@ def get_image(
         return None
     if not row or not row[0]:
         return None
-    return bytes(row[0]), (row[1] or _guess_content_type(bytes(row[0])))
+    content = bytes(row[0])
+    # 拒绝历史误入库的 HTML/非图片内容，让前端显示占位而不是损坏的响应
+    if not looks_like_image(content):
+        return None
+    return content, (row[1] if (row[1] or "").startswith("image/") else _guess_content_type(content))
 
 
 def get_storage_stats(conn: sqlite3.Connection, table: str = "images") -> Dict[str, Any]:
@@ -294,16 +327,22 @@ def list_pending_images(
     url_column: str = "original_url",
     limit: int = 100,
     table: str = "images",
+    after_image_id: int = 0,
 ) -> List[Tuple[int, str]]:
-    """列出尚未入库且有原图 URL 的图片，供批量补入库使用。"""
+    """列出尚未入库且有原图 URL 的图片，供批量补入库使用。
+
+    按 image_id 升序稳定分页。after_image_id 用于游标推进：调用方处理完一批后
+    把最后一条 image_id 作为下一轮的起点，避免持续失败的图片被反复选中导致死循环。
+    """
     try:
         return [
             (row[0], row[1])
             for row in conn.execute(
                 f"SELECT image_id, {url_column} FROM {table} "
-                f"WHERE image_data IS NULL AND {url_column} IS NOT NULL AND {url_column} != '' "
-                f"LIMIT ?",
-                (limit,),
+                f"WHERE image_data IS NULL AND image_id > ? "
+                f"AND {url_column} IS NOT NULL AND {url_column} != '' "
+                f"ORDER BY image_id ASC LIMIT ?",
+                (after_image_id, limit),
             )
         ]
     except sqlite3.Error:
@@ -344,7 +383,21 @@ def fetch_url(url: str, timeout: int = 30) -> Optional[Tuple[bytes, str]]:
         response = requests.get(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-        return response.content, content_type
+        raw = response.content
+        if not raw:
+            return None
+        # 校验 1：Content-Type 必须是图片类型
+        if content_type and not (
+            content_type.startswith("image/") or "octet-stream" in content_type
+        ):
+            return None
+        # 校验 2：按文件头识别，拒绝 HTML/文本伪装的"图片"
+        guessed = _guess_content_type(raw)
+        if guessed == "application/octet-stream" and not content_type.startswith("image/"):
+            return None
+        if not content_type.startswith("image/"):
+            content_type = guessed
+        return raw, content_type
     except Exception:
         return None
 
