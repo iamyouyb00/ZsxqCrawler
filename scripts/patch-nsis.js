@@ -1,8 +1,14 @@
 // Patch electron-builder's NSIS templates to remove the "appCannotBeClosed"
-// retry dialogs, which fire spuriously (e.g. file-lock during CopyFiles, or
-// false "app is running" detection with localized Chinese process names).
-// Process/file cleanup is handled by assets/installer.nsh (preInit / customCheckAppRunning).
-// Idempotent: safe to run on every build.
+// retry dialogs, which fire spuriously during upgrade installs.
+//  - allowOnlyOneInstallerInstance.nsh: disable the running-app check entirely
+//  - extractAppPackage.nsh: on CopyFiles failure skip the dialog and let the
+//    existing Nsis7z::Extract fallback force-overwrite files
+//  - installUtil.nsh: after 5 failed attempts at the old uninstaller, RETURN
+//    (give up on it and continue installing) instead of showing a dialog.
+//    IMPORTANT: must Return, not Goto OneMoreAttempt, otherwise it loops forever.
+//
+// Idempotent and self-healing: normalizes target blocks to a fixed state, so
+// it works regardless of what a previous version of this patch left behind.
 
 const fs = require('fs');
 const path = require('path');
@@ -10,55 +16,65 @@ const path = require('path');
 const templatesDir = path.join(
   __dirname, '..', 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'include'
 );
+const MARK = '; ZSXQ_PATCHED_V5';
 
-function patchFile(fileName, transformations) {
+function readTarget(fileName) {
   const target = path.join(templatesDir, fileName);
   if (!fs.existsSync(target)) {
     console.error('[patch-nsis] template not found:', target);
     process.exit(1);
   }
   let src = fs.readFileSync(target, 'utf8');
-  const MARK = '; ZSXQ_PATCHED_V3';
-  if (src.includes(MARK)) {
-    console.log('[patch-nsis] already patched:', fileName);
-    return;
-  }
-  // strip old marker(s) so this version can re-patch previously patched files
   src = src.replace(/^; ZSXQ_PATCHED[^\n]*\n?/gm, '');
-  let changed = false;
-  for (const [pattern, replacement] of transformations) {
-    if (pattern.test(src)) {
-      src = src.replace(pattern, replacement);
-      changed = true;
-    }
-  }
-  src = MARK + '\n' + src;
-  fs.writeFileSync(target, src, 'utf8');
-  console.log('[patch-nsis] patched:', fileName, '(changed=' + changed + ')');
+  return { target, src };
 }
 
-// 1) Disable built-in running-app check entirely.
-patchFile('allowOnlyOneInstallerInstance.nsh', [
-  [/!macro CHECK_APP_RUNNING[\s\S]*?!macroend/,
-    '!macro CHECK_APP_RUNNING\n  ; process check disabled by ZsxqCrawler build patch\n!macroend'],
-]);
+function writeTarget(target, src, fileName) {
+  fs.writeFileSync(target, MARK + '\n' + src, 'utf8');
+  console.log('[patch-nsis] patched:', fileName);
+}
 
-// 2) extractAppPackage.nsh: remove the appCannotBeClosed retry dialog on
-//    CopyFiles failure; flow then falls through to the existing fallback
-//    Nsis7z::Extract that force-overwrites files (lines below the dialog).
-patchFile('extractAppPackage.nsh', [
-  [/^\s*MessageBox MB_RETRYCANCEL\|MB_ICONEXCLAMATION "\$\(appCannotBeClosed\)" \/SD IDRETRY IDCANCEL AbortExtract7za\s*$/m,
-    '      ; appCannotBeClosed dialog removed by ZsxqCrawler build patch'],
-  // removing the only jump to AbortExtract7za leaves an unused-label warning
-  // (fatal under -WX), so drop that label and its Quit too
-  [/^\s*AbortExtract7za:\s*\n\s*Quit\s*$/m,
-    '      ; AbortExtract7za removed by ZsxqCrawler build patch'],
-]);
+// 1) allowOnlyOneInstallerInstance.nsh: CHECK_APP_RUNNING -> no-op
+{
+  const { target, src } = readTarget('allowOnlyOneInstallerInstance.nsh');
+  const normalized = src.replace(
+    /!macro CHECK_APP_RUNNING[\s\S]*?!macroend/,
+    '!macro CHECK_APP_RUNNING\n  ; process check disabled by ZsxqCrawler build patch\n!macroend'
+  );
+  writeTarget(target, normalized, 'allowOnlyOneInstallerInstance.nsh');
+}
 
-// 3) installUtil.nsh: old-uninstaller failure -> continue instead of dialog.
-patchFile('installUtil.nsh', [
-  [/MessageBox MB_RETRYCANCEL\|MB_ICONEXCLAMATION "\$\(appCannotBeClosed\)" \/SD IDCANCEL IDRETRY OneMoreAttempt\s*Return/,
-    'Goto OneMoreAttempt'],
-]);
+// 2) extractAppPackage.nsh: remove dialog line and the now-unused abort label
+{
+  const { target, src } = readTarget('extractAppPackage.nsh');
+  let out = src.replace(
+    /^\s*MessageBox MB_RETRYCANCEL\|MB_ICONEXCLAMATION "\$\(appCannotBeClosed\)" \/SD IDRETRY IDCANCEL AbortExtract7za\s*$/m,
+    '      ; appCannotBeClosed dialog removed by ZsxqCrawler build patch'
+  );
+  out = out.replace(
+    /^\s*AbortExtract7za:\s*\n\s*Quit\s*$/m,
+    '      ; AbortExtract7za removed by ZsxqCrawler build patch'
+  );
+  writeTarget(target, out, 'extractAppPackage.nsh');
+}
+
+// 3) installUtil.nsh: normalize the retry-limit block so that >5 attempts
+//    returns from the function (continue install) with no dialog and no loop.
+{
+  const { target, src } = readTarget('installUtil.nsh');
+  const block =
+    '    ${if} $R5 > 5\n' +
+    '      Return ; give up on old uninstaller, continue installing\n' +
+    '    ${endIf}';
+  let out = src.replace(
+    /\$\{if\} \$R5 > 5[\s\S]*?\$\{endIf\}/,
+    block
+  );
+  // Return path means nothing jumps to OneMoreAttempt anymore; remove the
+  // label to avoid "label not used" warning (fatal under -WX). Flow falls
+  // through naturally from UninstallLoop into the ExecWait below it.
+  out = out.replace(/^\s*OneMoreAttempt:\s*$/m, '      ; OneMoreAttempt label removed by ZsxqCrawler build patch');
+  writeTarget(target, out, 'installUtil.nsh');
+}
 
 console.log('[patch-nsis] done.');

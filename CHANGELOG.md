@@ -10,6 +10,7 @@
 ## [未发布]
 
 ### 修复
+- 安装器升级卡死修复：V3 patch 把旧卸载器失败时的 `Return` 误改成 `Goto OneMoreAttempt`，导致重试循环无限执行、安装卡死；V5 改为超过 5 次即 `Return`（放弃旧卸载器继续安装），并移除因此未使用的标签避免编译警告
 - 安装器 appCannotBeClosed 弹框彻底修复：真正的弹框来源有两处——`extractAppPackage.nsh` 的 CopyFiles 文件占用重试、`installUtil.nsh` 的旧卸载器执行失败重试；`scripts/patch-nsis.js` 升级到 V3，把这三处弹框全部移除并消除未使用标签编译警告
 - 安装器彻底禁用内置进程检测弹框：electron-builder 内置 `CHECK_APP_RUNNING` 对中文进程名误判、弹出"无法关闭请手动关闭"阻塞安装；新增 `scripts/patch-nsis.js` 在打包前幂等 patch 模板将该宏置空，进程清理由 `assets/installer.nsh` 的 `preInit`/`customCheckAppRunning` 无条件 taskkill 完成
 - 安装器强制关闭运行中程序：安装时不再因"应用或后端仍在运行"直接弹框中止；安装前用 taskkill /F /T 强制关闭应用主进程（含子进程树）与 zsxq-backend.exe，仅在确实无法关闭时才提示用户手动处理
