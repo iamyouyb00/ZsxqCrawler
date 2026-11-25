@@ -1335,8 +1335,14 @@ class ZSXQInteractiveCrawler:
                     
                     # 判断是否需要停止
                     if existing_count == len(topics):
-                        # 整页话题全部存在于数据库中
-                        self.log(f"   ✅ 整页话题全部存在于数据库，增量更新完成")
+                        # 整页话题已存在：仍需刷新内容（正文编辑、评论/点赞变化、新增图片等）
+                        self.log(f"   ♻️ 整页话题已存在，刷新这 {len(topics)} 个话题的内容...")
+                        refresh_stats = self.store_batch_data(data)
+                        total_stats['new_topics'] += refresh_stats['new_topics']
+                        total_stats['updated_topics'] += refresh_stats['updated_topics']
+                        total_stats['errors'] += refresh_stats['errors']
+                        total_stats['pages'] += 1
+                        self.log(f"   💾 刷新完成: 更新{refresh_stats['updated_topics']}个话题")
                         self.log(f"\n🎉 获取最新记录完成总结:")
                         self.log(f"   📄 检查页数: {total_stats['pages']}")
                         self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
@@ -1359,36 +1365,13 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   💾 整页存储: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
                     
                     else:
-                        # 部分话题是新的，只存储新话题
-                        self.log(f"   💾 部分存储: 只处理{len(new_topics_list)}个新话题")
-                        new_topics_count = 0
-                        updated_topics_count = 0
-                        
-                        for new_topic in new_topics_list:
-                            try:
-                                topic_id = new_topic.get('topic_id')
-                                # 检查是否已存在（双重检查）
-                                self.db.cursor.execute('SELECT topic_id FROM topics WHERE topic_id = ?', (topic_id,))
-                                exists = self.db.cursor.fetchone()
-                                
-                                # 导入数据
-                                self.db.import_topic_data(new_topic)
-                                
-                                if exists:
-                                    updated_topics_count += 1
-                                else:
-                                    new_topics_count += 1
-                                    
-                            except Exception as e:
-                                self.log(f"   ⚠️ 话题导入失败: {e}")
-                        
-                        # 提交事务
-                        self.db.conn.commit()
-                        self.log(f"   💾 新话题存储: 新增{new_topics_count}, 更新{updated_topics_count}")
-                        
-                        # 更新统计
-                        total_stats['new_topics'] += new_topics_count
-                        total_stats['updated_topics'] += updated_topics_count
+                        # 部分话题是新的：整页重新导入，确保已存在话题的内容变化也同步
+                        self.log(f"   💾 部分存储: 刷新全部{len(topics)}个话题（新增{len(new_topics_list)}个）")
+                        page_stats = self.store_batch_data(data)
+                        self.log(f"   💾 存储结果: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
+                        total_stats['new_topics'] += page_stats['new_topics']
+                        total_stats['updated_topics'] += page_stats['updated_topics']
+                        total_stats['errors'] += page_stats['errors']
                     
                     # 累计统计（如果是整页存储）
                     if existing_count == 0:
