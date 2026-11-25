@@ -252,6 +252,15 @@ class ZSXQDatabase:
             )
         ''')
 
+        # 本地收藏表（仅保存在本地数据库，与知识星球平台的“收藏”无关）
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS topic_favorites (
+                topic_id INTEGER PRIMARY KEY,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (topic_id) REFERENCES topics (topic_id)
+            )
+        ''')
+
         # 话题文件表 (talk.files数组)
         self.cursor.execute('''
             CREATE TABLE IF NOT EXISTS topic_files (
@@ -1740,7 +1749,15 @@ class ZSXQDatabase:
                         }
 
                 topics.append(topic_data)
-            
+
+            # 标记本地收藏状态
+            favorite_ids = self.get_local_favorite_ids()
+            for topic_data in topics:
+                try:
+                    topic_data['is_local_favorite'] = int(topic_data['topic_id']) in favorite_ids
+                except (TypeError, ValueError):
+                    topic_data['is_local_favorite'] = False
+
             # 获取总数
             self.cursor.execute('''
                 SELECT COUNT(*)
@@ -1760,6 +1777,116 @@ class ZSXQDatabase:
             }
         except Exception as e:
             print(f"根据标签获取话题失败: {e}")
+            return {'topics': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0, 'pages': 0}}
+
+    # ==================== 本地收藏（仅本地数据库） ====================
+
+    def add_local_favorite(self, topic_id: int) -> bool:
+        """加入本地收藏；重复加入不会报错"""
+        try:
+            self.cursor.execute(
+                'INSERT OR IGNORE INTO topic_favorites (topic_id) VALUES (?)',
+                (topic_id,)
+            )
+            self.conn.commit()
+            return True
+        except Exception as e:
+            print(f"加入本地收藏失败: {e}")
+            return False
+
+    def remove_local_favorite(self, topic_id: int) -> bool:
+        """取消本地收藏"""
+        try:
+            self.cursor.execute('DELETE FROM topic_favorites WHERE topic_id = ?', (topic_id,))
+            self.conn.commit()
+            return True
+        except Exception as e:
+            print(f"取消本地收藏失败: {e}")
+            return False
+
+    def get_local_favorite_ids(self) -> set:
+        """返回本地收藏的 topic_id 集合"""
+        try:
+            self.cursor.execute('SELECT topic_id FROM topic_favorites')
+            return {row[0] for row in self.cursor.fetchall()}
+        except Exception as e:
+            print(f"获取本地收藏 ID 失败: {e}")
+            return set()
+
+    def count_local_favorites(self) -> int:
+        """本地收藏总数"""
+        try:
+            self.cursor.execute('SELECT COUNT(*) FROM topic_favorites')
+            return self.cursor.fetchone()[0]
+        except Exception as e:
+            print(f"统计本地收藏失败: {e}")
+            return 0
+
+    def get_local_favorite_topics(self, page: int = 1, per_page: int = 20) -> Dict[str, Any]:
+        """获取本地收藏的话题列表（按收藏时间倒序）"""
+        try:
+            offset = (page - 1) * per_page
+            self.cursor.execute('''
+                SELECT
+                    t.topic_id, t.title, t.create_time, t.likes_count, t.comments_count,
+                    t.reading_count, t.type, t.digested, t.sticky,
+                    q.text as question_text,
+                    a.text as answer_text,
+                    tk.text as talk_text,
+                    u.user_id, u.name, u.avatar_url,
+                    t.imported_at
+                FROM topics t
+                INNER JOIN topic_favorites f ON t.topic_id = f.topic_id
+                LEFT JOIN questions q ON t.topic_id = q.topic_id
+                LEFT JOIN answers a ON t.topic_id = a.topic_id
+                LEFT JOIN talks tk ON t.topic_id = tk.topic_id
+                LEFT JOIN users u ON tk.owner_user_id = u.user_id
+                ORDER BY f.created_at DESC, t.create_time DESC
+                LIMIT ? OFFSET ?
+            ''', (per_page, offset))
+
+            topics = []
+            for topic in self.cursor.fetchall():
+                topic_data = {
+                    "topic_id": str(topic[0]) if topic[0] is not None else None,
+                    "title": topic[1],
+                    "create_time": topic[2],
+                    "likes_count": topic[3],
+                    "comments_count": topic[4],
+                    "reading_count": topic[5],
+                    "type": topic[6],
+                    "digested": bool(topic[7]) if topic[7] is not None else False,
+                    "sticky": bool(topic[8]) if topic[8] is not None else False,
+                    "imported_at": topic[15] if len(topic) > 15 else None,
+                    "is_local_favorite": True,
+                }
+
+                if topic[6] == 'q&a':
+                    topic_data['question_text'] = topic[9] if topic[9] else ''
+                    topic_data['answer_text'] = topic[10] if topic[10] else ''
+                else:
+                    topic_data['talk_text'] = topic[11] if topic[11] else ''
+                    if topic[12]:
+                        topic_data['author'] = {
+                            'user_id': topic[12],
+                            'name': topic[13],
+                            'avatar_url': topic[14]
+                        }
+
+                topics.append(topic_data)
+
+            total = self.count_local_favorites()
+            return {
+                'topics': topics,
+                'pagination': {
+                    'page': page,
+                    'per_page': per_page,
+                    'total': total,
+                    'pages': (total + per_page - 1) // per_page
+                }
+            }
+        except Exception as e:
+            print(f"获取本地收藏话题失败: {e}")
             return {'topics': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0, 'pages': 0}}
 
     def close(self):

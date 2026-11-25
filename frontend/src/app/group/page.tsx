@@ -10,7 +10,7 @@ import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer, Star } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { apiClient, Group, GroupStats, Topic, FileStatus, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
 import { getTaskStatusLabel, getTaskTypeLabel } from '@/lib/task-utils';
@@ -249,6 +249,10 @@ function GroupDetailPageContent() {
   const [localFileCount, setLocalFileCount] = useState<number>(0);
   const [tags, setTags] = useState<any[]>([]);
   const [selectedTag, setSelectedTag] = useState<number | null>(null);
+  // 本地收藏（仅保存在本地数据库，与知识星球平台的“收藏”无关）
+  const [localFavoriteFilter, setLocalFavoriteFilter] = useState(false);
+  const [localFavoriteCount, setLocalFavoriteCount] = useState(0);
+  const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const [selectedTopics, setSelectedTopics] = useState<Set<string>>(new Set());
   const [printDialogOpen, setPrintDialogOpen] = useState(false);
   const [pdfMode, setPdfMode] = useState<'selected' | 'first' | 'all'>('selected');
@@ -290,6 +294,8 @@ function GroupDetailPageContent() {
   const scrollAreaRef = useRef<HTMLDivElement>(null);
 
   const handleSelectTag = useCallback((tagId: number) => {
+    // 标签筛选与“只看本地收藏”互斥，避免筛选条件互相覆盖
+    setLocalFavoriteFilter(false);
     setSelectedTag((currentTag) => (currentTag === tagId ? null : tagId));
     setCurrentPage(1);
   }, []);
@@ -387,6 +393,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     loadGroupInfo();
     loadLocalFileCount();
     loadTags();
+    loadLocalFavoriteCount();
     loadCacheInfo();
     loadGroupAccount();
     loadGroupAccountSelf();
@@ -395,7 +402,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   useEffect(() => {
     loadTopics();
-  }, [currentPage, searchTerm, selectedTag]);
+  }, [currentPage, searchTerm, selectedTag, localFavoriteFilter]);
 
   // 批量预取当前页话题详情，带去重
   useEffect(() => {
@@ -503,7 +510,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       }
 
       let data;
-      if (selectedTag) {
+      if (localFavoriteFilter) {
+        // 只看本地收藏（仅本地数据库，与知识星球平台收藏无关）
+        data = await apiClient.getLocalFavoriteTopics(groupId, currentPage, 20);
+      } else if (selectedTag) {
         // 如果选择了标签，使用标签过滤API
         data = await apiClient.getTagTopics(groupId, selectedTag, currentPage, 20);
       } else {
@@ -558,7 +568,67 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
+  // 本地收藏数量（仅本地数据库，与知识星球平台收藏无关）
+  const loadLocalFavoriteCount = async () => {
+    try {
+      const count = await apiClient.getLocalFavoriteCount(groupId);
+      setLocalFavoriteCount(count);
+    } catch (err) {
+      console.error('加载本地收藏数量失败:', err);
+    }
+  };
 
+  const toggleLocalFavoriteFilter = () => {
+    // 与标签筛选互斥
+    if (!localFavoriteFilter) {
+      setSelectedTag(null);
+    }
+    setLocalFavoriteFilter(!localFavoriteFilter);
+    setCurrentPage(1);
+  };
+
+  const toggleLocalFavorite = async (topicId: number | string) => {
+    const id = String(topicId);
+    if (favoritePending.has(id)) return;
+
+    const currentTopic = topics.find((t: any) => String(t.topic_id) === id);
+    const wasFavorite = Boolean(currentTopic?.is_local_favorite);
+
+    setFavoritePending((prev) => new Set(prev).add(id));
+    try {
+      const result = wasFavorite
+        ? await apiClient.removeLocalFavorite(groupId, id)
+        : await apiClient.addLocalFavorite(groupId, id);
+
+      const nextCount = typeof result?.favorites_count === 'number'
+        ? result.favorites_count
+        : (wasFavorite ? Math.max(0, localFavoriteCount - 1) : localFavoriteCount + 1);
+      setLocalFavoriteCount(nextCount);
+      if (localFavoriteFilter) {
+        setTotalPages(Math.max(1, Math.ceil(nextCount / 20)));
+      }
+
+      setTopics((prev) => {
+        const nextList = prev
+          .map((t: any) => (String(t.topic_id) === id ? { ...t, is_local_favorite: !wasFavorite } : t));
+        // 在“只看本地收藏”视图里取消收藏，直接从列表移除
+        return localFavoriteFilter && wasFavorite
+          ? nextList.filter((t: any) => String(t.topic_id) !== id)
+          : nextList;
+      });
+
+      toast.success(wasFavorite ? '已取消本地收藏' : '已加入本地收藏（仅保存在本地数据库）');
+    } catch (err: any) {
+      toast.error(err?.message || (wasFavorite ? '取消本地收藏失败' : '加入本地收藏失败'));
+      console.error('切换本地收藏失败:', err);
+    } finally {
+      setFavoritePending((prev) => {
+        const nextSet = new Set(prev);
+        nextSet.delete(id);
+        return nextSet;
+      });
+    }
+  };
 
   const loadRecentTasks = async () => {
     try {
@@ -1228,9 +1298,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           prev.filter(t => String(t.topic_id) !== id)
         );
         toast.success('话题已删除');
-        // 刷新统计与标签
+        // 刷新统计、标签与本地收藏数量
         loadGroupStats();
         loadTags();
+        loadLocalFavoriteCount();
       } else {
         toast.error(res?.message || '删除失败');
       }
@@ -1611,12 +1682,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   // 话题卡片组件
-  const TopicCard = ({ topic, searchTerm, topicDetail, selected, onToggleSelected }: {
+  const TopicCard = ({ topic, searchTerm, topicDetail, selected, onToggleSelected, onToggleFavorite, favoritePending }: {
     topic: any;
     searchTerm?: string;
     topicDetail?: any;
     selected: boolean;
     onToggleSelected: (topicId: number | string) => void;
+    onToggleFavorite: (topicId: number | string) => void;
+    favoritePending: boolean;
   }) => {
     const cardRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
@@ -1722,6 +1795,29 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                       精华
                     </Badge>
                   )}
+
+                  {/* 本地收藏标记：仅保存在本地数据库，与知识星球平台的“收藏”无关 */}
+                  {topic.is_local_favorite && (
+                    <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 bg-amber-50">
+                      本地收藏
+                    </Badge>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onToggleFavorite(topic.topic_id)}
+                    disabled={favoritePending}
+                    className={`flex items-center gap-1 text-xs transition-colors ml-2 disabled:text-gray-400 ${
+                      topic.is_local_favorite
+                        ? 'text-amber-600 hover:text-amber-800'
+                        : 'text-gray-500 hover:text-amber-600'
+                    }`}
+                    title={topic.is_local_favorite
+                      ? '取消本地收藏（仅保存在本地数据库，与知识星球的收藏无关）'
+                      : '加入本地收藏（仅保存在本地数据库，与知识星球的收藏无关）'}
+                  >
+                    <Star className={`w-3 h-3 ${topic.is_local_favorite ? 'fill-amber-400' : ''}`} />
+                    {favoritePending ? '处理中' : (topic.is_local_favorite ? '取消本地收藏' : '本地收藏')}
+                  </button>
 
                   {/* 刷新按钮 */}
                   <button type="button"
@@ -2540,34 +2636,44 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
+                {/* 左侧栏固定 320px，仅能容纳 2 列；过多列会把标签与数值挤到重叠 */}
+                <div className="grid grid-cols-2 gap-x-3 gap-y-3 text-sm">
                   {group.join_time && (
-                    <div>
-                      <span className="text-gray-500 block">加入时间</span>
-                      <span className="text-gray-900 font-medium">{formatDate(group.join_time)}</span>
+                    <div className="min-w-0">
+                      <span className="block text-xs text-gray-500">加入时间</span>
+                      <span className="mt-0.5 block truncate font-medium text-gray-900" title={formatDate(group.join_time)}>
+                        {formatDate(group.join_time)}
+                      </span>
                     </div>
                   )}
                   {group.expiry_time && (
-                    <div>
-                      <span className="text-gray-500 block">到期时间</span>
-                      <span className={
-                        group.status === 'expiring_soon' ? 'text-yellow-600 font-medium' :
-                        group.status === 'expired' ? 'text-red-600 font-medium' : 'text-gray-900 font-medium'
-                      }>
+                    <div className="min-w-0">
+                      <span className="block text-xs text-gray-500">到期时间</span>
+                      <span
+                        className={
+                          group.status === 'expiring_soon' ? 'mt-0.5 block truncate font-medium text-yellow-600' :
+                          group.status === 'expired' ? 'mt-0.5 block truncate font-medium text-red-600' :
+                          'mt-0.5 block truncate font-medium text-gray-900'
+                        }
+                        title={formatDate(group.expiry_time)}
+                      >
                         {formatDate(group.expiry_time)}
                       </span>
                     </div>
                   )}
                   {groupStats && (
-                    <div>
-                      <span className="text-gray-500 block">本地话题数</span>
-                      <span className="text-blue-600 font-semibold">{groupStats.topics_count}</span>
+                    <div className="min-w-0">
+                      <span className="block text-xs text-gray-500">本地话题数</span>
+                      <span className="mt-0.5 block font-semibold text-blue-600">{groupStats.topics_count}</span>
                     </div>
                   )}
                   {groupStats && (
-                    <div>
-                      <span className="text-gray-500 block">本地最新话题时间</span>
-                      <span className="text-gray-900 font-medium">
+                    <div className="min-w-0">
+                      <span className="block text-xs text-gray-500">本地最新话题时间</span>
+                      <span
+                        className="mt-0.5 block truncate font-medium text-gray-900"
+                        title={groupStats.latest_topic_time ? formatDate(groupStats.latest_topic_time) : '暂无数据'}
+                      >
                         {groupStats.latest_topic_time ? formatDate(groupStats.latest_topic_time) : '暂无数据'}
                       </span>
                     </div>
@@ -2599,6 +2705,28 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                       )}
                     </div>
                   </div>
+                </div>
+
+                {/* 本地收藏筛选：仅本地数据库，与知识星球平台的“收藏”无关 */}
+                <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
+                  <div className="flex items-center justify-between">
+                    <h3 className="flex items-center gap-1 text-sm font-medium text-gray-900">
+                      <Star className="h-3.5 w-3.5 text-amber-500" />
+                      本地收藏
+                    </h3>
+                    <span className="text-xs text-amber-700">{localFavoriteCount} 个</span>
+                  </div>
+                  <p className="mt-1 text-xs text-gray-500">
+                    只保存在本地数据库，与知识星球平台的“收藏”无关。
+                  </p>
+                  <Button
+                    variant={localFavoriteFilter ? 'default' : 'outline'}
+                    size="sm"
+                    className="mt-2 h-7 w-full text-xs"
+                    onClick={toggleLocalFavoriteFilter}
+                  >
+                    {localFavoriteFilter ? '查看全部话题' : '只看本地收藏'}
+                  </Button>
                 </div>
 
                 {/* 标签区域 */}
@@ -2713,16 +2841,31 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     <p className="text-muted-foreground">加载中...</p>
                   </div>
                 ) : topics.length === 0 ? (
-                  <div className="flex-1 flex items-center justify-center">
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3">
                     <p className="text-muted-foreground">
-                      {searchTerm ? '没有找到匹配的话题' : '暂无话题数据，请先进行数据采集'}
+                      {localFavoriteFilter
+                        ? '暂无本地收藏的话题'
+                        : searchTerm
+                          ? '没有找到匹配的话题'
+                          : '暂无话题数据，请先进行数据采集'}
                     </p>
+                    {localFavoriteFilter && (
+                      <Button size="sm" variant="outline" className="h-7 text-xs" onClick={toggleLocalFavoriteFilter}>
+                        查看全部话题
+                      </Button>
+                    )}
                   </div>
                 ) : (
                   <>
                     {/* 打印范围选择栏 */}
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
                       <div className="text-xs text-gray-600">
+                        {localFavoriteFilter && (
+                          <span className="mr-2 inline-flex items-center gap-1 rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-amber-700">
+                            <Star className="h-3 w-3 fill-amber-400" />
+                            仅显示本地收藏
+                          </span>
+                        )}
                         已选择 <span className="font-semibold text-blue-700">{selectedTopics.size}</span> 个话题
                         <span className="ml-2 text-gray-400">可打印选中、最新前 N 个或全部话题</span>
                       </div>
@@ -2745,6 +2888,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                               <DialogTitle>打印话题为 PDF</DialogTitle>
                               <DialogDescription>
                                 选择打印范围；当前搜索词与标签筛选会同时生效。
+                                {localFavoriteFilter && '“只看本地收藏”不参与 PDF 范围计算，如需只打印收藏话题请在列表中勾选。'}
                               </DialogDescription>
                             </DialogHeader>
                             <div className="space-y-3 py-2">
@@ -2827,6 +2971,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                               topicDetail={topicDetails.get(String((topic as any).topic_id || ''))}
                               selected={selectedTopics.has(String((topic as any).topic_id || ''))}
                               onToggleSelected={toggleTopicSelection}
+                              onToggleFavorite={toggleLocalFavorite}
+                              favoritePending={favoritePending.has(String((topic as any).topic_id || ''))}
                             />
                           </div>
                         ))}

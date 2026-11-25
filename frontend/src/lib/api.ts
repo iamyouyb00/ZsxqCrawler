@@ -164,6 +164,8 @@ export interface Topic {
   reading_count: number;
   type: string;
   imported_at?: string;
+  /** 是否已加入“本地收藏”（仅本地数据库，与知识星球平台收藏无关） */
+  is_local_favorite?: boolean;
 }
 
 export interface TopicsPdfExportRequest {
@@ -1163,6 +1165,34 @@ class ApiClient {
       data: response.topics,
       pagination: response.pagination,
     };
+  }
+
+  // ==================== 本地收藏（仅本地数据库，与平台收藏无关） ====================
+
+  async getLocalFavoriteTopics(groupId: number | string, page: number = 1, perPage: number = 20): Promise<PaginatedResponse<Topic>> {
+    const params = new URLSearchParams({
+      page: page.toString(),
+      per_page: perPage.toString(),
+    });
+
+    const response = await this.request<{ topics: Topic[], pagination: any }>(`/api/groups/${groupId}/favorites/topics?${params}`);
+    return {
+      data: response.topics,
+      pagination: response.pagination,
+    };
+  }
+
+  async getLocalFavoriteCount(groupId: number | string): Promise<number> {
+    const response = await this.request<{ count: number }>(`/api/groups/${groupId}/favorites/count`);
+    return response.count || 0;
+  }
+
+  async addLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {
+    return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'POST' });
+  }
+
+  async removeLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {
+    return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'DELETE' });
   }
 
   // 设置相关

@@ -5689,7 +5689,8 @@ async def delete_single_topic(topic_id: str, group_id: str):
             'articles',
             'talks',
             'topic_files',
-            'topic_tags'
+            'topic_tags',
+            'topic_favorites'
         ]
 
         for table in tables_to_clean:
@@ -5816,6 +5817,89 @@ async def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"根据标签获取话题失败: {str(e)}")
+
+# 本地收藏相关API端点
+# 注意：这里的“收藏”仅保存在本地 SQLite 数据库中，与知识星球平台的“收藏”功能无关。
+@app.get("/api/groups/{group_id}/favorites/count")
+async def get_local_favorites_count(group_id: int):
+    """获取本地收藏总数"""
+    try:
+        db = _open_local_topics_db(str(group_id))
+        try:
+            count = db.count_local_favorites()
+        finally:
+            db.close()
+        return {"count": count}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取本地收藏数量失败: {str(e)}")
+
+@app.get("/api/groups/{group_id}/favorites/topics")
+async def get_local_favorite_topics(group_id: int, page: int = 1, per_page: int = 20):
+    """获取本地收藏的话题列表"""
+    try:
+        db = _open_local_topics_db(str(group_id))
+        try:
+            result = db.get_local_favorite_topics(page, per_page)
+        finally:
+            db.close()
+        return result
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取本地收藏话题失败: {str(e)}")
+
+@app.post("/api/groups/{group_id}/favorites/{topic_id}")
+async def add_local_favorite(group_id: int, topic_id: int):
+    """把话题加入本地收藏（仅写入本地数据库）"""
+    try:
+        db = _open_local_topics_db(str(group_id))
+        try:
+            db.cursor.execute(
+                'SELECT COUNT(*) FROM topics WHERE topic_id = ? AND group_id = ?',
+                (topic_id, group_id)
+            )
+            if db.cursor.fetchone()[0] == 0:
+                raise HTTPException(status_code=404, detail="话题在该群组中不存在")
+
+            db.add_local_favorite(topic_id)
+            count = db.count_local_favorites()
+        finally:
+            db.close()
+
+        return {
+            "success": True,
+            "topic_id": str(topic_id),
+            "is_local_favorite": True,
+            "favorites_count": count,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"加入本地收藏失败: {str(e)}")
+
+@app.delete("/api/groups/{group_id}/favorites/{topic_id}")
+async def remove_local_favorite(group_id: int, topic_id: int):
+    """取消本地收藏（仅操作本地数据库）"""
+    try:
+        db = _open_local_topics_db(str(group_id))
+        try:
+            db.remove_local_favorite(topic_id)
+            count = db.count_local_favorites()
+        finally:
+            db.close()
+
+        return {
+            "success": True,
+            "topic_id": str(topic_id),
+            "is_local_favorite": False,
+            "favorites_count": count,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"取消本地收藏失败: {str(e)}")
 
 def _backfill_blob_from_url(url: str, group_id: str, raw: bytes, content_type: str) -> None:
     """按 URL 把代理获取到的图片回填进数据库（同步，供线程池调用）。"""
@@ -6579,6 +6663,17 @@ async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, sea
                     }
 
             topics_list.append(topic_data)
+
+        # 标记本地收藏状态（本地收藏仅保存在本地数据库）
+        try:
+            favorite_ids = db.get_local_favorite_ids()
+        except Exception:
+            favorite_ids = set()
+        for item in topics_list:
+            try:
+                item['is_local_favorite'] = int(item['topic_id']) in favorite_ids
+            except (TypeError, ValueError):
+                item['is_local_favorite'] = False
 
         return {
             "topics": topics_list,
