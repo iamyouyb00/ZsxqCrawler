@@ -431,11 +431,26 @@ class ZSXQFileDatabase:
             large = image.get('large', {})
             original = image.get('original', {})
             
+            # ON CONFLICT DO UPDATE 只更新元数据列，保留已入库的 BLOB
+            # （INSERT OR REPLACE 会抹掉 image_data 等 BLOB 列，导致图片退回未入库）
             self.cursor.execute('''
-            INSERT OR REPLACE INTO images 
+            INSERT INTO images 
             (image_id, topic_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
              large_url, large_width, large_height, original_url, original_width, original_height, original_size)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(image_id) DO UPDATE SET
+                topic_id=excluded.topic_id,
+                type=excluded.type,
+                thumbnail_url=excluded.thumbnail_url,
+                thumbnail_width=excluded.thumbnail_width,
+                thumbnail_height=excluded.thumbnail_height,
+                large_url=excluded.large_url,
+                large_width=excluded.large_width,
+                large_height=excluded.large_height,
+                original_url=excluded.original_url,
+                original_width=excluded.original_width,
+                original_height=excluded.original_height,
+                original_size=excluded.original_size
             ''', (
                 image.get('image_id'),
                 topic_id,
