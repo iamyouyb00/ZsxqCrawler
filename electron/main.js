@@ -511,12 +511,12 @@ async function createWindow() {
     await mainWindow.loadURL(devUrl).catch(async (err) => {
       console.warn(`无法加载 ${devUrl}: ${err.message}，尝试加载构建产物`);
       const port = await startStaticServer();
-      await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+      await mainWindow.loadURL(`http://127.0.0.1:${port}/console`);
     });
     mainWindow.webContents.openDevTools();
   } else {
     const port = await startStaticServer();
-    await mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+    await mainWindow.loadURL(`http://127.0.0.1:${port}/console`);
   }
 
   mainWindow.on("minimize", (event) => {

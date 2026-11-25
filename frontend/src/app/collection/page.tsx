@@ -1,40 +1,123 @@
 'use client';
 
 import Link from 'next/link';
-import { ArrowRight, CalendarClock, History, RefreshCw, Timer } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { toast } from 'sonner';
+import { ArrowRight, CalendarClock, History, Loader2, RefreshCw, Timer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import ProductShell from '@/components/ProductShell';
 import TaskPanel from '@/components/TaskPanel';
+import { apiClient, Group } from '@/lib/api';
 
-const QUICK_ACTIONS = [
-  { title: '历史采集', desc: '按页数向更早的话题采集', href: '/groups' },
-  { title: '增量采集', desc: '从当前衔接点补齐新话题', href: '/groups' },
-  { title: '获取最新', desc: '智能抓取最新话题直到完整', href: '/groups' },
-  { title: '时间区间采集', desc: '补采指定日期范围内的话题', href: '/groups' },
+type CrawlMode = 'historical' | 'incremental' | 'latest' | 'range';
+
+const QUICK_ACTIONS: Array<{
+  mode: CrawlMode;
+  title: string;
+  desc: string;
+  icon: typeof History;
+}> = [
+  { mode: 'historical', title: '历史采集', desc: '按页数向更早的话题采集', icon: History },
+  { mode: 'incremental', title: '增量采集', desc: '从当前衔接点补齐新话题', icon: RefreshCw },
+  { mode: 'latest', title: '获取最新', desc: '智能抓取最新话题直到完整', icon: ArrowRight },
+  { mode: 'range', title: '时间区间采集', desc: '补采最近 7 天的话题', icon: CalendarClock },
 ];
 
 export default function CollectionPage() {
+  const router = useRouter();
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('');
+  const [loadingGroups, setLoadingGroups] = useState(true);
+  const [runningMode, setRunningMode] = useState<CrawlMode | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    apiClient.getGroups()
+      .then((res) => {
+        if (cancelled) return;
+        const list = res?.groups || [];
+        setGroups(list);
+        if (list.length > 0) setSelectedGroupId(String(list[0].group_id));
+      })
+      .catch(() => { if (!cancelled) setGroups([]); })
+      .finally(() => { if (!cancelled) setLoadingGroups(false); });
+    return () => { cancelled = true; };
+  }, []);
+
+  const runQuickCrawl = async (mode: CrawlMode) => {
+    if (!selectedGroupId) {
+      toast.error('请先选择社群，或到「社群管理」接入社群');
+      return;
+    }
+    setRunningMode(mode);
+    try {
+      const task =
+        mode === 'historical'
+          ? await apiClient.crawlHistorical(selectedGroupId, 10, 20)
+          : mode === 'incremental'
+            ? await apiClient.crawlIncremental(selectedGroupId, 10, 20)
+            : mode === 'latest'
+              ? await apiClient.crawlLatestUntilComplete(selectedGroupId)
+              : await apiClient.crawlByTimeRange(selectedGroupId, { lastDays: 7, perPage: 20 });
+      toast.success(`已创建采集任务：${(task as { task_id?: string })?.task_id || ''}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      toast.error(`创建任务失败：${msg}`);
+    } finally {
+      setRunningMode(null);
+    }
+  };
+
   return (
     <ProductShell title="采集中心" description="手动采集、定时任务与运行日志">
       <div className="space-y-6">
         <Card>
           <CardHeader>
             <CardTitle>快速采集</CardTitle>
-            <CardDescription>选择具体群组后执行；采集完成后会自动校验最新话题时间是否推进。</CardDescription>
+            <CardDescription>选择社群后直接创建采集任务；采集完成后会自动校验最新话题时间是否推进。</CardDescription>
           </CardHeader>
-          <CardContent className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
-            {QUICK_ACTIONS.map((item) => (
-              <Link key={item.title} href={item.href}>
-                <div className="h-full rounded-lg border p-4 transition-colors hover:bg-accent">
-                  <div className="font-medium">{item.title}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{item.desc}</div>
-                  <div className="mt-3 flex items-center gap-1 text-xs text-primary">
-                    前往群组 <ArrowRight className="h-3 w-3" />
-                  </div>
-                </div>
-              </Link>
-            ))}
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap items-center gap-3">
+              <label htmlFor="quick-group" className="text-sm font-medium">目标社群</label>
+              <select
+                id="quick-group"
+                className="h-9 min-w-64 rounded-md border border-input bg-background px-3 text-sm"
+                value={selectedGroupId}
+                onChange={(e) => setSelectedGroupId(e.target.value)}
+                disabled={loadingGroups}
+              >
+                {loadingGroups && <option value="">加载中…</option>}
+                {!loadingGroups && groups.length === 0 && <option value="">暂无社群，请先到社群管理接入</option>}
+                {groups.map((group) => (
+                  <option key={group.group_id} value={group.group_id}>{group.name}</option>
+                ))}
+              </select>
+              <Button asChild variant="link" size="sm" className="h-9">
+                <Link href="/groups">管理社群 <ArrowRight className="ml-1 h-3 w-3" /></Link>
+              </Button>
+            </div>
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              {QUICK_ACTIONS.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.mode}
+                    type="button"
+                    onClick={() => runQuickCrawl(item.mode)}
+                    disabled={!selectedGroupId || runningMode !== null}
+                    className="h-full rounded-lg border p-4 text-left transition-colors hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <div className="flex items-center gap-2 font-medium">
+                      {runningMode === item.mode ? <Loader2 className="h-4 w-4 animate-spin" /> : <Icon className="h-4 w-4" />}
+                      {item.title}
+                    </div>
+                    <div className="mt-1 text-xs text-muted-foreground">{item.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
           </CardContent>
         </Card>
 
@@ -54,10 +137,10 @@ export default function CollectionPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-sm text-muted-foreground">
-                进入群详情页后，可设置每个时段采集次数、保留日志，并可停止当日当前时段。
+                在社群管理中选择社群进入详情页后，可设置每个时段采集次数、保留日志，并可停止当日当前时段。
               </p>
               <Button asChild variant="outline" className="w-full">
-                <Link href="/groups"><Timer className="mr-2 h-4 w-4" />配置定时任务</Link>
+                <Link href="/groups"><Timer className="mr-2 h-4 w-4" />前往社群管理配置</Link>
               </Button>
               <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
                 提示：任务日志中的“最新话题时间未推进”代表采集完成但本地数据没有变新，需要重点排查。

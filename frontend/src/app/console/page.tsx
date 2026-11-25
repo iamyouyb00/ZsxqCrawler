@@ -137,7 +137,7 @@ export default function ConsolePage() {
                   return (
                     <Link
                       key={group.group_id}
-                      href={`/groups/?groupId=${group.group_id}`}
+                      href={`/group?groupId=${group.group_id}`}
                       className="flex items-center justify-between rounded-lg border p-3 text-sm hover:bg-accent"
                     >
                       <div className="min-w-0">

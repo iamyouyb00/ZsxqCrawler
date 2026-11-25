@@ -983,7 +983,7 @@ function ColumnsPageContent() {
           <div className="flex items-center gap-4">
             <Button
               variant="ghost"
-              onClick={() => router.push(`/groups/?groupId=${groupId}`)}
+              onClick={() => router.push(`/group?groupId=${groupId}`)}
               className="flex items-center gap-2"
             >
               <ArrowLeft className="h-4 w-4" />

@@ -1,6 +1,5 @@
 'use client';
 
-import Link from 'next/link';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -247,7 +246,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     // 仅预取前 24 个，避免极端情况下一次性发太多请求
     filteredGroups.slice(0, 24).forEach((g) => {
       try {
-        router.prefetch(`/groups/?groupId=${g.group_id}`);
+        router.prefetch(`/group?groupId=${g.group_id}`);
       } catch {
         // prefetch 失败不影响功能
       }
@@ -260,7 +259,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     if (navigatingTo) return; // 防止重复点击
     onGroupSelected?.(group);
     setNavigatingTo({ id: group.group_id, name: group.name });
-    router.push(`/groups/?groupId=${group.group_id}`);
+    router.push(`/group?groupId=${group.group_id}`);
   };
 
   const handleRefresh = async () => {
@@ -308,7 +307,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
       setGroups([]);
       setGroupStats({});
       window.setTimeout(() => {
-        window.location.href = '/';
+        window.location.href = '/console';
       }, 800);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -850,9 +849,6 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               >
                 <UserCog className="h-4 w-4" />
                 账号管理
-              </Button>
-              <Button asChild size="sm">
-                <Link href="/console">新版控制台</Link>
               </Button>
               <SystemSettingsDialog onSaved={() => loadGroups()} />
               <McpPromptDialog />
