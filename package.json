@@ -12,8 +12,8 @@
     "build:backend:win": "scripts\\build-backend.bat",
     "build:frontend:win": "scripts\\build-frontend.bat",
     "build:win": "scripts\\build.bat",
-    "dist:win": "electron-builder --win --x64",
-    "dist:win:portable": "electron-builder --win portable --x64",
+    "dist:win": "scripts\\build.bat",
+    "dist:win:portable": "scripts\\build-portable.bat",
     "dist:mac": "electron-builder --mac",
     "dist:linux": "electron-builder --linux"
   },

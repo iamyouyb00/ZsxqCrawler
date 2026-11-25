@@ -24,14 +24,21 @@ bash scripts/build-frontend.sh
 # 3. 安装 Electron 依赖
 echo ""
 echo "[3/4] 安装 Electron 依赖..."
-if [ ! -d "node_modules/electron" ]; then
+if [ ! -d "node_modules/electron-builder" ]; then
     npm install electron electron-builder --save-dev
 fi
 
 # 4. 打包 Electron 应用（按当前平台）
 echo ""
 echo "[4/4] 打包 Electron 应用..."
-npx electron-builder
+# Windows（含 Git Bash）需要给 NSIS 模板打补丁，否则升级安装会误报“应用无法关闭”
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+        echo "应用 NSIS 补丁..."
+        node scripts/patch-nsis.js
+        ;;
+esac
+npx --no-install electron-builder
 
 echo ""
 echo "========================================"

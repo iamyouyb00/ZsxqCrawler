@@ -60,15 +60,17 @@ function writeTarget(target, src, fileName) {
 
 // 3) installUtil.nsh: normalize the retry-limit block so that >5 attempts
 //    returns from the function (continue install) with no dialog and no loop.
+//    NOTE: the match starts at "${if}" and does NOT consume the leading
+//    whitespace, so the replacement must reuse the captured indent. Otherwise
+//    every run prepends another 4 spaces and the patch is not idempotent.
 {
   const { target, src } = readTarget('installUtil.nsh');
-  const block =
-    '    ${if} $R5 > 5\n' +
-    '      Return ; give up on old uninstaller, continue installing\n' +
-    '    ${endIf}';
   let out = src.replace(
-    /\$\{if\} \$R5 > 5[\s\S]*?\$\{endIf\}/,
-    block
+    /([ \t]*)\$\{if\} \$R5 > 5[\s\S]*?\$\{endIf\}/,
+    (_match, indent) =>
+      indent + '${if} $R5 > 5\n' +
+      indent + '  Return ; give up on old uninstaller, continue installing\n' +
+      indent + '${endIf}'
   );
   // Return path means nothing jumps to OneMoreAttempt anymore; remove the
   // label to avoid "label not used" warning (fatal under -WX). Flow falls

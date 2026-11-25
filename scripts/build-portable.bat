@@ -31,6 +31,10 @@ if not exist node_modules\electron-builder (
     if errorlevel 1 goto :error
 )
 
+REM Patch NSIS template to disable unreliable built-in running-process check
+node scripts\patch-nsis.js
+if errorlevel 1 goto :error
+
 echo Éú³É±ãÐ¯°æ exe...
 call npx --no-install electron-builder --win portable --x64
 if errorlevel 1 goto :error
