@@ -1,59 +1,64 @@
 @echo off
 setlocal
-REM ÇĞ»»µ½ÏîÄ¿¸ùÄ¿Â¼£¬±£Ö¤´ÓÈÎÒâÄ¿Â¼Æô¶¯¶¼ÄÜÕıÈ·½âÎöÏà¶ÔÂ·¾¶
+REM åˆ‡æ¢åˆ°é¡¹ç›®æ ¹ç›®å½•ï¼Œä¿è¯ä»ä»»æ„ç›®å½•å¯åŠ¨éƒ½èƒ½æ­£ç¡®è§£æç›¸å¯¹è·¯å¾„
 cd /d "%~dp0.."
-REM ZsxqCrawler ×ÀÃæÓ¦ÓÃÍêÕû´ò°ü½Å±¾ (Windows)
+REM ZsxqCrawler æ¡Œé¢åº”ç”¨å®Œæ•´æ‰“åŒ…è„šæœ¬ (Windows)
 
 echo ========================================
-echo   ZsxqCrawler ×ÀÃæÓ¦ÓÃÍêÕû´ò°ü½Å±¾ (Windows)
+echo   ZsxqCrawler æ¡Œé¢åº”ç”¨å®Œæ•´æ‰“åŒ…è„šæœ¬ (Windows)
 echo ========================================
 
-REM 1. ´ò°üºó¶Ë
+REM 1. æ‰“åŒ…åç«¯
 echo.
-echo [1/4] ´ò°üºó¶Ë...
+echo [1/4] æ‰“åŒ…åç«¯...
 call scripts\build-backend.bat
 if errorlevel 1 goto :error
 
-REM 2. ¹¹½¨Ç°¶Ë
+REM 2. æ„å»ºå‰ç«¯
 echo.
-echo [2/4] ¹¹½¨Ç°¶Ë...
+echo [2/4] æ„å»ºå‰ç«¯...
 cd frontend
 if not exist node_modules (
-    echo °²×°Ç°¶ËÒÀÀµ...
+    echo å®‰è£…å‰ç«¯ä¾èµ–...
     call npm install
     if errorlevel 1 goto :error
 )
-echo Ö´ĞĞ Next.js ¾²Ì¬µ¼³ö...
+echo æ‰§è¡Œ Next.js é™æ€å¯¼å‡º...
 set NEXT_PUBLIC_PACKAGED=true
 call npm run build
 if errorlevel 1 goto :error
 cd ..
 
-REM 3. °²×° Electron ÒÀÀµ
+REM 3. å®‰è£… Electron ä¾èµ–
 echo.
-echo [3/4] °²×° Electron ÒÀÀµ...
+echo [3/4] å®‰è£… Electron ä¾èµ–...
 if not exist node_modules\electron-builder (
-    echo °²×° Electron ´ò°üÒÀÀµ...
+    echo å®‰è£… Electron æ‰“åŒ…ä¾èµ–...
     call npm install electron electron-builder --save-dev
     if errorlevel 1 goto :error
 )
 
-REM 4. ´ò°ü Electron Ó¦ÓÃ£¨°²×°°æ + ÂÌÉ«°æ£©
+REM 4. æ‰“åŒ… Electron åº”ç”¨ï¼ˆå®‰è£…ç‰ˆ + ç»¿è‰²ç‰ˆï¼‰
 echo.
-echo [4/4] ´ò°ü Electron Ó¦ÓÃ...
+echo [4/4] æ‰“åŒ… Electron åº”ç”¨...
+REM Patch NSIS template to disable unreliable built-in running-process check
+if exist node_modules\electron-builder (
+    node scripts\patch-nsis.js
+    if errorlevel 1 goto :error
+)
 call npx --no-install electron-builder --win --x64
 if errorlevel 1 goto :error
 
 echo.
 echo ========================================
-echo   ´ò°üÍê³É£¡
-echo   Êä³öÄ¿Â¼: dist\
-echo   - ZsxqCrawler-Setup-*.exe       °²×°°æ
-echo   - ZsxqCrawler-*-portable.exe    ÂÌÉ«Ãâ°²×°°æ
+echo   æ‰“åŒ…å®Œæˆï¼
+echo   è¾“å‡ºç›®å½•: dist\
+echo   - ZsxqCrawler-Setup-*.exe       å®‰è£…ç‰ˆ
+echo   - ZsxqCrawler-*-portable.exe    ç»¿è‰²å…å®‰è£…ç‰ˆ
 echo ========================================
 exit /b 0
 
 :error
 echo.
-echo [´íÎó] ´ò°üÊ§°Ü£¬Çë²é¿´ÉÏ·½ÈÕÖ¾¡£
+echo [é”™è¯¯] æ‰“åŒ…å¤±è´¥ï¼Œè¯·æŸ¥çœ‹ä¸Šæ–¹æ—¥å¿—ã€‚
 exit /b 1

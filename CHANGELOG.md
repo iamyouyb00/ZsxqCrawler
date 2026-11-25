@@ -10,6 +10,7 @@
 ## [未发布]
 
 ### 修复
+- 安装器彻底禁用内置进程检测弹框：electron-builder 内置 `CHECK_APP_RUNNING` 对中文进程名误判、弹出"无法关闭请手动关闭"阻塞安装；新增 `scripts/patch-nsis.js` 在打包前幂等 patch 模板将该宏置空，进程清理由 `assets/installer.nsh` 的 `preInit`/`customCheckAppRunning` 无条件 taskkill 完成
 - 安装器强制关闭运行中程序：安装时不再因"应用或后端仍在运行"直接弹框中止；安装前用 taskkill /F /T 强制关闭应用主进程（含子进程树）与 zsxq-backend.exe，仅在确实无法关闭时才提示用户手动处理
 - 数据同步同类问题全面修复（三批）：
   - 专栏增量模式不再跳过已采集文章，改为刷新正文/评论/统计等内容（仍跳过已下载文件/视频以保留效率）
