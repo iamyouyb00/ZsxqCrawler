@@ -52,6 +52,7 @@ a = Analysis(
         'backend.zsxq_request_profiles',
         'backend.zsxq_markdown_exporter',
         'backend.zsxq_pdf_exporter',
+        'backend.license_manager',
         'backend.zsxq_file_downloader',
         'backend.packaged_path',
     ] + pil_hiddenimports + reportlab_hiddenimports,

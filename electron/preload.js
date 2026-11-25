@@ -21,5 +21,10 @@ contextBridge.exposeInMainWorld("electron", {
   setAutoLaunch: (enabled) => ipcRenderer.invoke("set-auto-launch", enabled),
   selectDirectory: () => ipcRenderer.invoke("select-directory"),
   selectImportFile: () => ipcRenderer.invoke("select-import-file"),
+  onNavigate: (callback) => {
+    const listener = (_event, route) => callback(route);
+    ipcRenderer.on("navigate-to", listener);
+    return () => ipcRenderer.removeListener("navigate-to", listener);
+  },
   platform: process.platform,
 });

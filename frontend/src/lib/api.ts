@@ -54,6 +54,17 @@ export interface TaskCreateResponse {
   message: string;
 }
 
+export interface LicenseStatus {
+  status: 'trial' | 'active' | 'expired' | 'unlicensed';
+  edition: 'trial' | 'personal' | 'pro' | 'team';
+  activated_at: string | null;
+  expires_at: string | null;
+  machine_code: string;
+  features: Record<string, boolean | number>;
+  grace_days_left: number;
+  message: string;
+}
+
 export interface SimpleResponse {
   success: boolean;
   message: string;
@@ -511,6 +522,30 @@ class ApiClient {
   // 健康检查
   async healthCheck() {
     return this.request('/api/health');
+  }
+
+  // 授权相关
+  async getLicenseStatus(): Promise<LicenseStatus> {
+    return this.request('/api/license/status');
+  }
+
+  async getMachineCode(): Promise<{ machine_code: string }> {
+    return this.request('/api/license/machine-code');
+  }
+
+  async activateLicense(licenseKey: string): Promise<LicenseStatus> {
+    return this.request('/api/license/activate', {
+      method: 'POST',
+      body: JSON.stringify({ license_key: licenseKey }),
+    });
+  }
+
+  async deactivateLicense(): Promise<LicenseStatus> {
+    return this.request('/api/license/deactivate', { method: 'POST' });
+  }
+
+  async refreshLicense(): Promise<LicenseStatus> {
+    return this.request('/api/license/refresh', { method: 'POST' });
   }
 
   // 配置相关

@@ -102,6 +102,15 @@ async function openLocalDatabaseFolder() {
   }
 }
 
+/** 请求前端跳转到应用内页面（协议、许可等），避免原生弹窗承载长文本 */
+function navigateInApp(route) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send("navigate-to", route);
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
 /** 构建英文原生菜单栏，与其他英文菜单项语言保持一致 */
 function buildApplicationMenu() {
   const isMac = process.platform === "darwin";
@@ -173,27 +182,47 @@ function buildApplicationMenu() {
         {
           label: "About",
           click: () => {
-            dialog.showMessageBox(mainWindow, {
+            const choice = dialog.showMessageBoxSync(mainWindow, {
               type: "info",
-              title: "About",
-              message: "ZsxqCrawler Desktop",
-              detail: `Data directory: ${getDataDir()}\nDatabase directory: ${getDatabasesDir()}`,
+              title: "关于",
+              message: "知识星球数据采集器 · 商业版控制台",
+              detail: [
+                `版本：${app.getVersion()}`,
+                `授权：本地授权模式（可在「授权与关于」页查看）`,
+                `数据目录：${getDataDir()}`,
+                `数据库目录：${getDatabasesDir()}`,
+                "",
+                "用户协议、隐私政策、开源组件许可均在应用内提供。",
+              ].join("\n"),
+              buttons: ["用户协议", "隐私政策", "开源组件许可", "关闭"],
+              defaultId: 3,
+              cancelId: 3,
             });
+            const routes = ["/terms", "/privacy", "/licenses-notice"];
+            if (choice >= 0 && choice < routes.length) {
+              navigateInApp(routes[choice]);
+            }
           },
         },
+        { type: "separator" },
+        { label: "用户协议", click: () => navigateInApp("/terms") },
+        { label: "隐私政策", click: () => navigateInApp("/privacy") },
+        { label: "开源组件许可", click: () => navigateInApp("/licenses-notice") },
       ],
     },
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-/** 选择可用的托盘图标：静态导出产物优先，兼容开发环境源码目录 */
+/** 选择可用的托盘/窗口图标：统一使用品牌图标，兼容打包与开发环境 */
 function getTrayIconPath() {
   const candidates = [
+    !isDev() ? path.join(process.resourcesPath, "assets", "icon.ico") : null,
+    path.join(__dirname, "../assets/icon.ico"),
     path.join(__dirname, "../frontend/out/favicon.ico"),
     path.join(__dirname, "../frontend/src/app/favicon.ico"),
-  ];
-  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  ].filter(Boolean);
+  return candidates.find((p) => fs.existsSync(p)) || candidates[candidates.length - 1];
 }
 
 /** 从系统托盘恢复主窗口，并恢复任务栏图标 */

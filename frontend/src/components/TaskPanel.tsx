@@ -225,6 +225,12 @@ export default function TaskPanel() {
                           {task.result.downloaded_files && (
                             <div>下载: {task.result.downloaded_files}</div>
                           )}
+                          {task.result.latest_topic_time_after && (
+                            <div>最新话题: {formatDate(task.result.latest_topic_time_after)}</div>
+                          )}
+                          {task.result.latest_topic_warning && (
+                            <div className="font-medium text-amber-600">{task.result.latest_topic_warning}</div>
+                          )}
                         </div>
                       ) : (
                         <span className="text-muted-foreground">-</span>

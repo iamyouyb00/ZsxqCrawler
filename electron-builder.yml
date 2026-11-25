@@ -1,6 +1,6 @@
 appId: com.zsxq.crawler
 productName: 知识星球数据采集器
-copyright: Copyright © 2024
+copyright: Copyright © 2026 ZsxqCrawler Commercial
 
 directories:
   output: dist
@@ -21,6 +21,10 @@ extraResources:
     to: backend/zsxq_mcp.py
   - from: mcp.svg
     to: backend/mcp.svg
+  - from: assets/icon.ico
+    to: assets/icon.ico
+  - from: docs/THIRD_PARTY_NOTICES.md
+    to: docs/THIRD_PARTY_NOTICES.md
 
 win:
   target:
@@ -30,8 +34,7 @@ win:
     - target: portable
       arch:
         - x64
-  # 准备好图标后取消注释：
-  # icon: assets/icon.ico
+  icon: assets/icon.ico
 
 nsis:
   oneClick: false
@@ -53,7 +56,7 @@ mac:
         - x64
         - arm64
   category: public.app-category.productivity
-  # icon: assets/icon.icns
+  icon: assets/icon.icns
 
 dmg:
   window:
@@ -71,4 +74,4 @@ linux:
   target:
     - target: AppImage
   category: Utility
-  # icon: assets/icon.png
+  icon: assets/icon.png

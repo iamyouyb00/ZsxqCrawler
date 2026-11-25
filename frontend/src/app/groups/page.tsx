@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import React from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useState, useEffect, useRef, memo, useCallback, useMemo } from 'react';
@@ -23,6 +24,10 @@ import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
 import SystemSettingsDialog from '@/components/SystemSettingsDialog';
 import ImageGallery from '@/components/ImageGallery';
 import ModeTip from '@/components/ModeTip';
+import GroupOverviewTab from '@/components/group-detail/GroupOverviewTab';
+import GroupFilesTab from '@/components/group-detail/GroupFilesTab';
+import GroupSettingsTab from '@/components/group-detail/GroupSettingsTab';
+import GroupStatsTab from '@/components/group-detail/GroupStatsTab';
 
 // 话题详情缓存，避免重复请求
 const topicDetailCache: Map<string, any> = new Map();
@@ -2320,6 +2325,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
             定时采集
           </Button>
 
+          <Button asChild size="sm">
+            <Link href="/console">新版控制台</Link>
+          </Button>
+
           <SystemSettingsDialog onSaved={() => { loadGroupStats(); loadTopics(); }} />
 
           <div className="flex items-center gap-4 flex-1 justify-center max-w-2xl mx-auto">
@@ -2481,7 +2490,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-3 text-sm">
+                <div className="grid grid-cols-2 gap-3 text-sm md:grid-cols-4">
                   {group.join_time && (
                     <div>
                       <span className="text-gray-500 block">加入时间</span>
@@ -2503,6 +2512,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     <div>
                       <span className="text-gray-500 block">本地话题数</span>
                       <span className="text-blue-600 font-semibold">{groupStats.topics_count}</span>
+                    </div>
+                  )}
+                  {groupStats && (
+                    <div>
+                      <span className="text-gray-500 block">本地最新话题时间</span>
+                      <span className="text-gray-900 font-medium">
+                        {groupStats.latest_topic_time ? formatDate(groupStats.latest_topic_time) : '暂无数据'}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -2575,17 +2592,67 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col h-full">
             {/* 固定的标签页头部 */}
             <div className="flex-shrink-0 mb-4">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="topics" className="flex items-center gap-2">
-                  <MessageSquare className="h-4 w-4" />
-                  话题列表
+              <TabsList className="grid w-full grid-cols-6">
+                <TabsTrigger value="overview" className="flex items-center gap-2 text-xs">
+                  <BarChart3 className="h-4 w-4" />
+                  概览
                 </TabsTrigger>
-                <TabsTrigger value="logs" className="flex items-center gap-2">
+                <TabsTrigger value="topics" className="flex items-center gap-2 text-xs">
+                  <MessageSquare className="h-4 w-4" />
+                  话题
+                </TabsTrigger>
+                <TabsTrigger value="files" className="flex items-center gap-2 text-xs">
+                  <FileImage className="h-4 w-4" />
+                  文件与图片
+                </TabsTrigger>
+                <TabsTrigger value="settings" className="flex items-center gap-2 text-xs">
+                  <Settings className="h-4 w-4" />
+                  采集设置
+                </TabsTrigger>
+                <TabsTrigger value="stats" className="flex items-center gap-2 text-xs">
+                  <BarChart3 className="h-4 w-4" />
+                  统计
+                </TabsTrigger>
+                <TabsTrigger value="logs" className="flex items-center gap-2 text-xs">
                   <FileText className="h-4 w-4" />
                   任务日志
                 </TabsTrigger>
               </TabsList>
             </div>
+
+            {/* 概览 */}
+            <TabsContent value="overview" className="flex-1 min-h-0 space-y-4 overflow-y-auto p-1">
+              <GroupOverviewTab
+                groupStats={groupStats}
+                localFileCount={localFileCount}
+                group={group}
+                formatDate={formatDate}
+                getStatusBadge={getStatusBadge}
+              />
+            </TabsContent>
+
+            {/* 文件与图片 */}
+            <TabsContent value="files" className="flex-1 min-h-0 space-y-4 overflow-y-auto p-1">
+              <GroupFilesTab
+                localFileCount={localFileCount}
+                fileStatusCount={fileStatuses.size}
+                blobStats={blobStats}
+                onOpenDownload={() => setActiveMode('download')}
+              />
+            </TabsContent>
+
+            {/* 采集设置 */}
+            <TabsContent value="settings" className="flex-1 min-h-0 space-y-4 overflow-y-auto p-1">
+              <GroupSettingsTab
+                onOpenSchedule={() => setScheduleDialogOpen(true)}
+                onSaved={() => { loadGroupStats(); loadTopics(); }}
+              />
+            </TabsContent>
+
+            {/* 统计 */}
+            <TabsContent value="stats" className="flex-1 min-h-0 space-y-4 overflow-y-auto p-1">
+              <GroupStatsTab groupStats={groupStats} recentTasks={recentTasks} />
+            </TabsContent>
 
             {/* 话题内容区域 */}
             <TabsContent value="topics" className="flex-1 flex flex-col min-h-0">

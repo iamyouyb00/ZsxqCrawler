@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -849,6 +850,9 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
               >
                 <UserCog className="h-4 w-4" />
                 账号管理
+              </Button>
+              <Button asChild size="sm">
+                <Link href="/console">新版控制台</Link>
               </Button>
               <SystemSettingsDialog onSaved={() => loadGroups()} />
               <McpPromptDialog />

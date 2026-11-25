@@ -99,6 +99,13 @@ from .zsxq_markdown_exporter import (
     write_temp_topic_archive,
 )
 from .zsxq_pdf_exporter import build_topics_pdf
+from .license_manager import (
+    activate_license,
+    deactivate_license,
+    get_license_status,
+    get_machine_code,
+    license_debug_info,
+)
 from .schedule_manager import (
     ScheduleManager,
     ScheduleSettings,
@@ -529,6 +536,9 @@ class AccountCreateRequest(BaseModel):
 class AssignGroupAccountRequest(BaseModel):
     account_id: str = Field(..., description="账号ID")
 
+class LicenseActivateRequest(BaseModel):
+    license_key: str = Field(..., min_length=8, description="激活码")
+
 class TopicsPdfExportRequest(BaseModel):
     group_id: str = Field(..., description="群组ID")
     mode: Literal["selected", "first", "all"] = Field(default="selected", description="打印范围")
@@ -752,6 +762,69 @@ def update_task(task_id: str, status: str, message: str, result: Optional[Dict[s
 
         # 添加状态变更日志
         add_task_log(task_id, f"状态更新: {message}")
+
+
+def _get_latest_topic_time(group_id: str) -> Optional[str]:
+    """读取本地话题库中的最新话题时间。"""
+    db = _open_local_topics_db(str(group_id))
+    try:
+        row = db.conn.execute(
+            "SELECT MAX(create_time) FROM topics WHERE group_id = ?",
+            (str(group_id),),
+        ).fetchone()
+        return str(row[0]) if row and row[0] else None
+    except Exception:
+        return None
+    finally:
+        db.close()
+
+
+def capture_topic_time_baseline(task_id: str, group_id: str) -> None:
+    """采集开始前记录本地最新话题时间。"""
+    if task_id in current_tasks:
+        current_tasks[task_id]["topic_time_before"] = _get_latest_topic_time(group_id)
+
+
+def check_topic_time_progress(task_id: str, group_id: str) -> Optional[str]:
+    """采集完成后检查最新话题时间是否推进，未推进则返回警告文案。"""
+    task = current_tasks.get(task_id, {})
+    before = task.get("topic_time_before")
+    after = _get_latest_topic_time(group_id)
+    task["topic_time_after"] = after
+
+    if not before:
+        return None
+    if after and after > before:
+        return None
+
+    if after == before:
+        warning = f"⚠️ 本次采集完成，但本地最新话题时间未推进（仍为 {before}）；可能未获取到新话题或时间戳异常，请检查。"
+    elif after and after < before:
+        warning = f"⚠️ 本次采集完成后本地最新话题时间回退（{before} → {after}）；请检查是否读取了旧数据库或导入了旧数据。"
+    else:
+        warning = f"⚠️ 本次采集完成后本地数据库未发现话题；采集前最新话题时间为 {before}。"
+
+    add_task_log(task_id, warning)
+    return warning
+
+
+def complete_crawl_task(
+    task_id: str,
+    group_id: str,
+    message: str,
+    result: Optional[Dict[str, Any]] = None,
+) -> None:
+    """统一收口采集任务完成状态，并把最新话题时间检查结果写入任务结果。"""
+    warning = check_topic_time_progress(task_id, group_id)
+    task = current_tasks.get(task_id, {})
+    merged_result = dict(result or {})
+    merged_result["latest_topic_time_before"] = task.get("topic_time_before")
+    merged_result["latest_topic_time_after"] = task.get("topic_time_after")
+    if warning:
+        merged_result["latest_topic_warning"] = warning
+        message = f"{message}（⚠️ 最新话题时间未推进）"
+    update_task(task_id, "completed", message, merged_result)
+
 
 def stop_task(task_id: str) -> bool:
     """停止任务"""
@@ -2418,6 +2491,41 @@ async def get_import_report(report_id: str):
         raise HTTPException(status_code=500, detail=f"读取导入报告失败: {str(e)}")
 
 
+@app.get("/api/license/status")
+async def api_get_license_status():
+    return get_license_status()
+
+
+@app.get("/api/license/machine-code")
+async def api_get_machine_code():
+    return {"machine_code": get_machine_code()}
+
+
+@app.post("/api/license/activate")
+async def api_activate_license(payload: LicenseActivateRequest):
+    try:
+        return activate_license(payload.license_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"激活失败: {str(exc)}")
+
+
+@app.post("/api/license/deactivate")
+async def api_deactivate_license():
+    return deactivate_license()
+
+
+@app.post("/api/license/refresh")
+async def api_refresh_license():
+    return get_license_status()
+
+
+@app.get("/api/license/debug")
+async def api_license_debug():
+    return license_debug_info()
+
+
 @app.get("/api/config")
 async def get_config():
     """获取当前配置"""
@@ -3073,7 +3181,7 @@ def run_crawl_historical_task(task_id: str, group_id: str, pages: int, per_page:
 
         add_task_log(task_id, f"✅ 获取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
         trigger_auto_image_backfill(group_id, source_task_id=task_id)
-        update_task(task_id, "completed", "历史数据爬取完成", result)
+        complete_crawl_task(task_id, group_id, "历史数据爬取完成", result)
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 获取失败: {str(e)}")
@@ -3229,6 +3337,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 if is_task_stopped(task_id):
                     return
                 emit(f"  ├ 采集最新记录 (群组 {group_id})")
+                capture_topic_time_baseline(task_id, group_id)
                 try:
                     cookie = get_cookie_for_group(group_id)
                     path_manager = get_db_path_manager()
@@ -3242,6 +3351,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     emit(
                         f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}"
                     )
+                    check_topic_time_progress(task_id, group_id)
                 except Exception as exc:
                     failed_items += 1
                     emit(f"  └ ❌ 采集失败: {exc}")
@@ -3803,6 +3913,7 @@ async def crawl_historical(group_id: str, request: CrawlHistoricalRequest, backg
     """爬取历史数据"""
     try:
         task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})")
+        capture_topic_time_baseline(task_id, group_id)
 
         # 添加后台任务
         background_tasks.add_task(run_crawl_historical_task, task_id, group_id, request.pages, request.per_page, request)
@@ -3816,6 +3927,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tas
     """全量爬取所有历史数据"""
     try:
         task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})")
+        capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_all_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
             try:
@@ -3887,7 +3999,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tas
                 add_task_log(task_id, f"🎉 全量爬取完成！")
                 add_task_log(task_id, f"📊 最终统计: 新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}, 总页数: {result.get('pages', 0)}")
                 trigger_auto_image_backfill(group_id, source_task_id=task_id)
-                update_task(task_id, "completed", "全量爬取完成", result)
+                complete_crawl_task(task_id, group_id, "全量爬取完成", result)
             except Exception as e:
                 add_task_log(task_id, f"❌ 全量爬取失败: {str(e)}")
                 update_task(task_id, "failed", f"全量爬取失败: {str(e)}")
@@ -3904,6 +4016,7 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, back
     """增量爬取历史数据"""
     try:
         task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})")
+        capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_incremental_task(task_id: str, group_id: str, pages: int, per_page: int, crawl_settings: CrawlHistoricalRequest = None):
             try:
@@ -3952,7 +4065,7 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, back
 
                 add_task_log(task_id, f"✅ 增量爬取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
                 trigger_auto_image_backfill(group_id, source_task_id=task_id)
-                update_task(task_id, "completed", "增量爬取完成", result)
+                complete_crawl_task(task_id, group_id, "增量爬取完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
                     add_task_log(task_id, f"❌ 增量爬取失败: {str(e)}")
@@ -3970,6 +4083,7 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
     """获取最新记录：智能增量更新"""
     try:
         task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})")
+        capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_latest_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
             try:
@@ -4024,7 +4138,7 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
 
                 add_task_log(task_id, f"✅ 获取最新记录完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
                 trigger_auto_image_backfill(group_id, source_task_id=task_id)
-                update_task(task_id, "completed", "获取最新记录完成", result)
+                complete_crawl_task(task_id, group_id, "获取最新记录完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
                     add_task_log(task_id, f"❌ 获取最新记录失败: {str(e)}")
@@ -6955,7 +7069,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
                 break
 
         trigger_auto_image_backfill(group_id, source_task_id=task_id)
-        update_task(task_id, "completed", "时间区间爬取完成", total_stats)
+        complete_crawl_task(task_id, group_id, "时间区间爬取完成", total_stats)
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 时间区间爬取失败: {str(e)}")
@@ -6967,6 +7081,7 @@ async def crawl_by_time_range(group_id: str, request: CrawlTimeRangeRequest, bac
     """按时间区间爬取话题（支持最近N天或自定义开始/结束时间）"""
     try:
         task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})")
+        capture_topic_time_baseline(task_id, group_id)
         background_tasks.add_task(run_crawl_time_range_task, task_id, group_id, request)
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
     except Exception as e:

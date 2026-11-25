@@ -14,8 +14,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "知识星球数据采集器",
-  description: "知识星球内容爬取与文件下载工具",
+  title: "知识星球数据采集器 · 商业版控制台",
+  description: "社群数据采集、知识资产管理与导出工作台",
 };
 
 export default function RootLayout({
