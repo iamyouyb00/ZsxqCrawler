@@ -42,8 +42,9 @@ export interface ApiResponse<T = any> {
 export interface Task {
   task_id: string;
   type: string;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
   message: string;
+  group_id?: string | null;
   result?: any;
   created_at: string;
   updated_at: string;
@@ -581,6 +582,18 @@ class ApiClient {
 
   async stopTask(taskId: string) {
     return this.request(`/api/tasks/${taskId}/stop`, {
+      method: 'POST',
+    });
+  }
+
+  async pauseTask(taskId: string) {
+    return this.request(`/api/tasks/${taskId}/pause`, {
+      method: 'POST',
+    });
+  }
+
+  async resumeTask(taskId: string) {
+    return this.request(`/api/tasks/${taskId}/resume`, {
       method: 'POST',
     });
   }

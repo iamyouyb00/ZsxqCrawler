@@ -26,12 +26,27 @@ export default function DataPage() {
     }
   }, [loadGroups]);
 
+  const openDatabaseFolder = async () => {
+    const electronApi = (window as any).electron;
+    if (typeof electronApi?.openLocalDatabaseFolder === 'function') {
+      try {
+        await electronApi.openLocalDatabaseFolder();
+      } catch {
+        // 忽略：Web 模式或非桌面环境下无此能力
+      }
+    }
+  };
+
   return (
     <ProductShell title="数据中心" description="导入、导出、备份、报告与本地存储管理">
       <div className="space-y-6">
         <div className="grid gap-4 md:grid-cols-3">
-          <Card>
-            <CardHeader><CardTitle className="text-sm font-medium">数据目录</CardTitle></CardHeader>
+          <Card
+            className="cursor-pointer transition-colors hover:bg-accent"
+            title="点击用资源管理器打开数据库子目录"
+            onClick={() => void openDatabaseFolder()}
+          >
+            <CardHeader><CardTitle className="text-sm font-medium">数据目录（点击打开）</CardTitle></CardHeader>
             <CardContent className="break-all text-xs text-muted-foreground">{dataDir || '桌面端可见，Web 模式不适用'}</CardContent>
           </Card>
           <Card>

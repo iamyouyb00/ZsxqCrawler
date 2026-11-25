@@ -69,6 +69,17 @@ export default function ProductShell({ title, description, actions, children }: 
     };
   }, [router]);
 
+  const openDatabaseFolder = async () => {
+    const electronApi = (window as any).electron;
+    if (typeof electronApi?.openLocalDatabaseFolder === 'function') {
+      try {
+        await electronApi.openLocalDatabaseFolder();
+      } catch {
+        // 忽略：Web 模式或非桌面环境下无此能力
+      }
+    }
+  };
+
   const licenseLabel = license?.status === 'active'
     ? license.edition === 'team' ? '团队版' : license.edition === 'personal' ? '个人版' : '专业版'
     : license?.status === 'expired' ? '授权已过期' : '试用版';
@@ -116,7 +127,15 @@ export default function ProductShell({ title, description, actions, children }: 
             </Badge>
           </div>
           {dataDir && (
-            <p className="mt-2 break-all" title={dataDir}>数据目录：{dataDir}</p>
+            <button
+              type="button"
+              className="mt-2 flex w-full items-start gap-1 break-all text-left hover:text-foreground hover:underline"
+              title={`点击打开数据库目录：${dataDir}/output/databases`}
+              onClick={() => void openDatabaseFolder()}
+            >
+              <Database className="mt-0.5 h-3 w-3 shrink-0" />
+              <span>数据目录：{dataDir}</span>
+            </button>
           )}
         </div>
       </aside>

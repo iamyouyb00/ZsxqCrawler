@@ -267,6 +267,7 @@ def _set_import_progress(
 
 sse_connections: Dict[str, List] = {}  # 存储SSE连接
 task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
+task_pause_events: Dict[str, threading.Event] = {}  # 任务暂停/继续事件：set=运行，clear=暂停
 file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
 
 # 定时采集+下载调度器（在 lifespan 中启动）
@@ -649,8 +650,8 @@ def is_configured() -> bool:
     """检查是否已配置至少一个可用的认证Cookie（账号管理或config.toml 均可）"""
     return get_primary_cookie() is not None
 
-def create_task(task_type: str, description: str) -> str:
-    """创建新任务"""
+def create_task(task_type: str, description: str, group_id: Optional[str] = None) -> str:
+    """创建新任务。group_id 用于任务列表展示所属社群。"""
     global task_counter
     with task_state_lock:
         task_counter += 1
@@ -661,14 +662,18 @@ def create_task(task_type: str, description: str) -> str:
             "type": task_type,
             "status": "pending",
             "message": description,
+            "group_id": str(group_id) if group_id else None,
             "result": None,
             "created_at": datetime.now(),
             "updated_at": datetime.now()
         }
 
-        # 初始化任务日志和停止标志
+        # 初始化任务日志、停止标志与暂停事件
         task_logs[task_id] = []
         task_stop_flags[task_id] = False
+        pause_event = threading.Event()
+        pause_event.set()  # set=运行中；clear=已暂停
+        task_pause_events[task_id] = pause_event
 
     add_task_log(task_id, f"任务创建: {description}")
 
@@ -833,11 +838,14 @@ def stop_task(task_id: str) -> bool:
 
     task = current_tasks[task_id]
 
-    if task["status"] not in ["pending", "running"]:
+    if task["status"] not in ["pending", "running", "paused"]:
         return False
 
-    # 设置停止标志
+    # 设置停止标志，并唤醒可能阻塞在暂停等待中的检查点
     task_stop_flags[task_id] = True
+    pause_event = task_pause_events.get(task_id)
+    if pause_event is not None:
+        pause_event.set()
     add_task_log(task_id, "🛑 收到停止请求，正在停止任务...")
 
     # 如果有爬虫实例，也设置爬虫的停止标志
@@ -855,15 +863,56 @@ def stop_task(task_id: str) -> bool:
     return True
 
 def is_task_stopped(task_id: str) -> bool:
-    """检查任务是否被停止"""
-    stopped = task_stop_flags.get(task_id, False)
-    return stopped
+    """检查任务是否被停止；若任务处于暂停状态则阻塞等待直到继续或停止。
+
+    爬虫/下载器在检查点调用本函数作为 stop_check_func，因此在这里阻塞即可
+    实现"暂停任务执行、继续后从检查点恢复"的行为。
+    """
+    event = task_pause_events.get(task_id)
+    if event is not None:
+        while not event.is_set():
+            # 暂停期间若收到停止请求，立即退出等待，让调用方中止任务
+            if task_stop_flags.get(task_id, False):
+                return True
+            event.wait(timeout=0.3)
+    return task_stop_flags.get(task_id, False)
+
+
+def pause_task(task_id: str) -> bool:
+    """暂停运行中的任务（在下一个检查点生效）。"""
+    task = current_tasks.get(task_id)
+    if not task or task.get("status") not in ("pending", "running"):
+        return False
+    event = task_pause_events.get(task_id)
+    if event is None:
+        event = threading.Event()
+        event.set()
+        task_pause_events[task_id] = event
+    event.clear()
+    update_task(task_id, "paused", "任务已暂停")
+    add_task_log(task_id, "⏸️ 任务已暂停，将在检查点等待继续")
+    return True
+
+
+def resume_task(task_id: str) -> bool:
+    """继续已暂停的任务。"""
+    task = current_tasks.get(task_id)
+    if not task or task.get("status") != "paused":
+        return False
+    event = task_pause_events.get(task_id)
+    if event is None:
+        event = threading.Event()
+        task_pause_events[task_id] = event
+    event.set()
+    update_task(task_id, "running", "任务已继续")
+    add_task_log(task_id, "▶️ 任务已继续")
+    return True
 
 def get_active_task_ids() -> List[str]:
     return [
         task_id
         for task_id, task in current_tasks.items()
-        if task.get("status") in {"pending", "running"}
+        if task.get("status") in {"pending", "running", "paused"}
     ]
 
 def remove_sqlite_file(db_path: str) -> bool:
@@ -2645,7 +2694,10 @@ async def run_schedule_now():
     group_ids = _scheduled_target_groups(settings)
     if not group_ids:
         raise HTTPException(status_code=400, detail="没有可处理的本地群组")
-    task_id = create_task("scheduled_cycle", "手动触发生成定时采集+下载")
+    task_id = create_task(
+        "scheduled_cycle", "手动触发生成定时采集+下载",
+        ",".join(str(g) for g in group_ids) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
+    )
     asyncio.create_task(
         asyncio.to_thread(
             run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
@@ -2778,6 +2830,7 @@ async def reset_all_local_data():
         current_tasks.clear()
         task_logs.clear()
         task_stop_flags.clear()
+        task_pause_events.clear()
         sse_connections.clear()
         with task_state_lock:
             task_counter = 0
@@ -3112,6 +3165,22 @@ async def stop_task_api(task_id: str):
     else:
         raise HTTPException(status_code=404, detail="任务不存在或无法停止")
 
+
+@app.post("/api/tasks/{task_id}/pause")
+async def pause_task_api(task_id: str):
+    """暂停任务（在下一个检查点生效）"""
+    if pause_task(task_id):
+        return {"message": "任务暂停请求已发送", "task_id": task_id}
+    raise HTTPException(status_code=400, detail="任务不存在或当前状态不可暂停")
+
+
+@app.post("/api/tasks/{task_id}/resume")
+async def resume_task_api(task_id: str):
+    """继续已暂停的任务"""
+    if resume_task(task_id):
+        return {"message": "任务已继续", "task_id": task_id}
+    raise HTTPException(status_code=400, detail="任务不存在或当前状态不可继续")
+
 # 后台任务执行函数
 def run_crawl_historical_task(task_id: str, group_id: str, pages: int, per_page: int, crawl_settings: CrawlHistoricalRequest = None):
     """后台执行历史数据爬取任务"""
@@ -3442,6 +3511,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> bool
     task_id = create_task(
         "scheduled_cycle",
         f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
+        str(group_ids[0]) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
     )
     log_info(f"⏰ 创建定时任务 {task_id}：采集={settings.run_crawl} 下载={settings.run_download}")
     asyncio.create_task(
@@ -3932,7 +4002,7 @@ def fetch_groups_from_api(cookie: str) -> List[dict]:
 async def crawl_historical(group_id: str, request: CrawlHistoricalRequest, background_tasks: BackgroundTasks):
     """爬取历史数据"""
     try:
-        task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})")
+        task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
         capture_topic_time_baseline(task_id, group_id)
 
         # 添加后台任务
@@ -3946,7 +4016,7 @@ async def crawl_historical(group_id: str, request: CrawlHistoricalRequest, backg
 async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tasks: BackgroundTasks):
     """全量爬取所有历史数据"""
     try:
-        task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})")
+        task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})", group_id)
         capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_all_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
@@ -4035,7 +4105,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tas
 async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, background_tasks: BackgroundTasks):
     """增量爬取历史数据"""
     try:
-        task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})")
+        task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
         capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_incremental_task(task_id: str, group_id: str, pages: int, per_page: int, crawl_settings: CrawlHistoricalRequest = None):
@@ -4102,7 +4172,7 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, back
 async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsRequest, background_tasks: BackgroundTasks):
     """获取最新记录：智能增量更新"""
     try:
-        task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})")
+        task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})", group_id)
         capture_topic_time_baseline(task_id, group_id)
 
         def run_crawl_latest_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
@@ -4176,7 +4246,7 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
 async def collect_files(group_id: str, background_tasks: BackgroundTasks):
     """收集文件列表"""
     try:
-        task_id = create_task("collect_files", "收集文件列表")
+        task_id = create_task("collect_files", "收集文件列表", group_id)
 
         def run_collect_files_task(task_id: str, group_id: str):
             try:
@@ -4240,7 +4310,7 @@ async def collect_files(group_id: str, background_tasks: BackgroundTasks):
 async def download_files(group_id: str, request: FileDownloadRequest, background_tasks: BackgroundTasks):
     """下载文件"""
     try:
-        task_id = create_task("download_files", f"下载文件 (排序: {request.sort_by})")
+        task_id = create_task("download_files", f"下载文件 (排序: {request.sort_by})", group_id)
 
         # 添加后台任务
         background_tasks.add_task(
@@ -4271,7 +4341,7 @@ async def download_single_file(group_id: str, file_id: int, background_tasks: Ba
                               file_name: Optional[str] = None, file_size: Optional[int] = None):
     """下载单个文件"""
     try:
-        task_id = create_task("download_single_file", f"下载单个文件 (ID: {file_id})")
+        task_id = create_task("download_single_file", f"下载单个文件 (ID: {file_id})", group_id)
 
         # 添加后台任务
         background_tasks.add_task(
@@ -5288,7 +5358,7 @@ async def create_topics_pdf_task(payload: TopicsPdfExportRequest):
         "first": f"打印最新 {payload.count or 20} 个话题",
         "all": "打印全部话题",
     }.get(payload.mode, "打印话题")
-    task_id = create_task("pdf_export", description)
+    task_id = create_task("pdf_export", description, str(payload.group_id))
     asyncio.create_task(asyncio.to_thread(run_pdf_export_task, task_id, payload.model_dump()))
     return {"task_id": task_id, "message": "PDF 导出任务已创建", "success": True}
 
@@ -5854,7 +5924,7 @@ def trigger_auto_image_backfill(
 
     def runner() -> None:
         try:
-            task_id = create_task("image_backfill", f"图片入库 ({group_id}，{label})")
+            task_id = create_task("image_backfill", f"图片入库 ({group_id}，{label})", group_id)
             emit(f"🖼️ {label}启动图片入库任务: {task_id}")
             run_image_backfill_task(task_id, group_id, True, 0)
         finally:
@@ -7116,7 +7186,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
 async def crawl_by_time_range(group_id: str, request: CrawlTimeRangeRequest, background_tasks: BackgroundTasks):
     """按时间区间爬取话题（支持最近N天或自定义开始/结束时间）"""
     try:
-        task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})")
+        task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})", group_id)
         capture_topic_time_baseline(task_id, group_id)
         background_tasks.add_task(run_crawl_time_range_task, task_id, group_id, request)
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
