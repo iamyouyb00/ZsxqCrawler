@@ -1,5 +1,7 @@
 @echo off
+chcp 936 >nul
 setlocal
+REM 本文件必须保存为 GBK(CP936) 编码；UTF-8 会导致 cmd 解析中文行时错位
 REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
 cd /d "%~dp0.."
 REM 前端静态导出脚本 (Windows)
