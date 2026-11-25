@@ -5656,11 +5656,19 @@ async def proxy_image(url: str, group_id: str = None):
 
 
 @app.get("/api/groups/{group_id}/images/blob/{image_id}")
-async def get_image_blob(group_id: str, image_id: int):
-    """从数据库读取已入库的图片 BLOB。三个库按话题→文件→专栏查找。"""
+async def get_image_blob(group_id: str, image_id: str):
+    """从数据库读取已入库的图片 BLOB。三个库按话题→文件→专栏查找。
+
+    image_id 以字符串传入（雪花 ID 避免前端精度丢失），此处再转为 int 查库。
+    """
     import sqlite3
 
     try:
+        try:
+            image_id_int = int(image_id)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="图片 ID 无效")
+
         path_manager = get_db_path_manager()
         candidates = [
             path_manager.get_topics_db_path(group_id),
@@ -5673,7 +5681,7 @@ async def get_image_blob(group_id: str, image_id: int):
             conn = None
             try:
                 conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-                result = image_blob_module.get_image(conn, image_id)
+                result = image_blob_module.get_image(conn, image_id_int)
                 if result:
                     content, content_type = result
                     return Response(

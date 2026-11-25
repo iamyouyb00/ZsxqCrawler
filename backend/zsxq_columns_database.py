@@ -757,7 +757,8 @@ class ZSXQColumnsDatabase:
         images = []
         for row in self.cursor.fetchall():
             images.append({
-                'image_id': row[0],
+                # 雪花大整数转字符串，避免前端 JS Number 精度丢失
+                'image_id': str(row[0]),
                 'type': row[1],
                 'thumbnail': {
                     'url': row[2],
@@ -1065,7 +1066,8 @@ class ZSXQColumnsDatabase:
         images = []
         for row in self.cursor.fetchall():
             images.append({
-                'image_id': row[0],
+                # 雪花大整数转字符串，避免前端 JS Number 精度丢失
+                'image_id': str(row[0]),
                 'topic_id': _safe_id_string(row[1]),
                 'original_url': row[2],
                 'group_id': row[3]

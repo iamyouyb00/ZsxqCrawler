@@ -737,8 +737,8 @@ class ApiClient {
     return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
   }
 
-  // 获取数据库中入库的图片 BLOB URL（image_id 为数据库主键）
-  getDbImageUrl(groupId: string, imageId: number): string {
+  // 获取数据库中入库的图片 BLOB URL（image_id 为雪花主键，用字符串避免精度丢失）
+  getDbImageUrl(groupId: string, imageId: string | number): string {
     return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/blob/${imageId}`;
   }
 

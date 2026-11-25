@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import { ImageOff } from 'lucide-react';
 import Lightbox from 'yet-another-react-lightbox';
 import Zoom from 'yet-another-react-lightbox/plugins/zoom';
 import Fullscreen from 'yet-another-react-lightbox/plugins/fullscreen';
@@ -30,7 +31,7 @@ interface ImageGalleryProps {
 const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', size = 'medium', groupId }) => {
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
-  // 记录数据库中没有 BLOB 的图片（旧数据），这些图片回退到代理 URL
+  // 仅展示已入库图片：BLOB 加载失败时标记为未入库，不再回退远程代理
   const [blobFailed, setBlobFailed] = useState<Set<string>>(new Set());
 
   // 如果没有图片，不渲染组件
@@ -40,35 +41,26 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
 
   const imageKey = (image: ImageData) => String(image.image_id ?? '');
 
-  // 优先使用数据库 BLOB URL；无 image_id / 已确认无 BLOB 时回退代理
+  // 只使用数据库 BLOB URL；image_id 是字符串形式的雪花 ID，禁止 Number 转换
   const blobUrlFor = (image: ImageData): string => {
-    if (!groupId || image.image_id === undefined || image.image_id === null) return '';
+    if (!groupId || image.image_id === undefined || image.image_id === null || image.image_id === '') return '';
     if (blobFailed.has(imageKey(image))) return '';
-    return apiClient.getDbImageUrl(groupId, Number(image.image_id));
+    return apiClient.getDbImageUrl(groupId, image.image_id);
   };
 
-  const proxyUrlFor = (image: ImageData, preferOriginal: boolean): string => {
-    const url = preferOriginal
-      ? (image.original?.url || image.large?.url || image.thumbnail?.url || '')
-      : (image.thumbnail?.url || image.large?.url || image.original?.url || '');
-    return apiClient.getProxyImageUrl(url, groupId);
-  };
-
-  // 准备 lightbox 的图片数据
-  const lightboxSlides = images.map((image) => ({
-    src: blobUrlFor(image) || proxyUrlFor(image, true),
+  // 已入库图片才能进入 lightbox；未入库的图片不提供远程回退
+  const storedImages = images.filter((image) => !!blobUrlFor(image));
+  const lightboxSlides = storedImages.map((image) => ({
+    src: blobUrlFor(image),
     alt: '话题图片',
   }));
 
-  // 处理缩略图点击
-  const handleThumbnailClick = (index: number) => {
+  // 处理缩略图点击：使用图片在"已入库列表"中的索引，保证 lightbox 定位正确
+  const handleThumbnailClick = (image: ImageData) => {
+    const index = storedImages.findIndex((item) => imageKey(item) === imageKey(image));
+    if (index < 0) return;
     setCurrentImageIndex(index);
     setLightboxOpen(true);
-  };
-
-  // 获取缩略图URL：优先数据库 BLOB，失败后回退代理（thumbnail → large → original）
-  const getThumbnailUrl = (image: ImageData) => {
-    return blobUrlFor(image) || proxyUrlFor(image, false);
   };
 
   // 根据size属性获取对应的样式类（固定缩略图盒子尺寸，避免加载时宽度抖动）
@@ -88,42 +80,43 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
     <div className={`space-y-2 w-full max-w-full overflow-hidden ${className}`}>
       {/* 缩略图网格 */}
       <div className="flex gap-2 overflow-x-auto pb-2 w-full">
-        {images.map((image, index) => (
-          <div key={image.image_id ?? index} className={`relative flex-shrink-0 ${getSizeClasses()}`}>
-            <img
-              src={getThumbnailUrl(image)}
-              alt={`话题图片 ${index + 1}`}
-              className={`w-full h-full rounded-lg border border-gray-200 cursor-pointer hover:opacity-90 transition-opacity object-cover`}
-              loading="lazy"
-              decoding="async"
-              onClick={() => handleThumbnailClick(index)}
-              onError={(e) => {
-                const target = e.currentTarget;
-                // 数据库 BLOB 不存在（旧数据）：记录并回退到代理 URL
-                if (target.src.includes('/images/blob/')) {
-                  setBlobFailed((prev) => new Set(prev).add(imageKey(image)));
-                  target.src = proxyUrlFor(image, false);
-                  return;
-                }
-                // 代理加载失败：按 thumbnail → large → original 依次尝试
-                if (target.src.includes('thumbnail') && image.large?.url) {
-                  target.src = apiClient.getProxyImageUrl(image.large.url, groupId);
-                } else if (target.src.includes('large') && image.original?.url) {
-                  target.src = apiClient.getProxyImageUrl(image.original.url, groupId);
-                } else {
-                  target.style.display = 'none';
-                }
-              }}
-            />
-            
-            {/* 多图时显示图片数量标识 */}
-            {images.length > 1 && (
-              <div className="absolute top-1 right-1 bg-black bg-opacity-60 text-white text-xs px-1.5 py-0.5 rounded">
-                {index + 1}/{images.length}
-              </div>
-            )}
-          </div>
-        ))}
+        {images.map((image, index) => {
+          const blobUrl = blobUrlFor(image);
+          const isStored = !!blobUrl;
+          return (
+            <div key={image.image_id ?? index} className={`relative flex-shrink-0 ${getSizeClasses()}`}>
+              {isStored ? (
+                <img
+                  src={blobUrl}
+                  alt={`话题图片 ${index + 1}`}
+                  className={`w-full h-full rounded-lg border border-gray-200 cursor-pointer hover:opacity-90 transition-opacity object-cover`}
+                  loading="lazy"
+                  decoding="async"
+                  onClick={() => handleThumbnailClick(image)}
+                  onError={() => {
+                    // BLOB 不存在（未入库）：标记后显示占位，不回退远程
+                    setBlobFailed((prev) => new Set(prev).add(imageKey(image)));
+                  }}
+                />
+              ) : (
+                <div
+                  className="w-full h-full rounded-lg border border-dashed border-gray-300 bg-gray-50 flex flex-col items-center justify-center text-gray-400"
+                  title="该图片尚未入库，请执行图片补入库任务"
+                >
+                  <ImageOff className="w-5 h-5" />
+                  <span className="mt-1 text-[10px]">未入库</span>
+                </div>
+              )}
+
+              {/* 多图时显示图片数量标识 */}
+              {images.length > 1 && (
+                <div className="absolute top-1 right-1 bg-black bg-opacity-60 text-white text-xs px-1.5 py-0.5 rounded">
+                  {index + 1}/{images.length}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
 
       {/* Lightbox 组件 */}

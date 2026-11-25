@@ -1781,6 +1781,16 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           style={{wordBreak: 'break-all', overflowWrap: 'anywhere'}}
                           dangerouslySetInnerHTML={createSafeHtmlWithHighlight(topic.question_text || topicDetail?.question?.text || '', searchTerm)}
                         />
+                        {/* 提问图片：仅展示已入库 BLOB */}
+                        {topicDetail?.question?.images && topicDetail.question.images.length > 0 && (
+                          <div className="mt-2">
+                            <ImageGallery
+                              images={topicDetail.question.images}
+                              size="small"
+                              groupId={groupId.toString()}
+                            />
+                          </div>
+                        )}
                       </div>
                     </div>
                   )}
@@ -1799,6 +1809,16 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           }}
                           dangerouslySetInnerHTML={createSafeHtmlWithHighlight(topic.answer_text || topicDetail?.answer?.text || '', searchTerm)}
                         />
+                        {/* 回答图片：仅展示已入库 BLOB */}
+                        {topicDetail?.answer?.images && topicDetail.answer.images.length > 0 && (
+                          <div className="mt-2">
+                            <ImageGallery
+                              images={topicDetail.answer.images}
+                              size="small"
+                              groupId={groupId.toString()}
+                            />
+                          </div>
+                        )}
                       </div>
                       {(extractPlainText(topic.answer_text || topicDetail?.answer?.text || '').split('\n').length > 4 || extractPlainText(topic.answer_text || topicDetail?.answer?.text || '').length > 300) && (
                         <div className="text-center mt-2">

@@ -115,10 +115,22 @@ class ZSXQDatabase:
                 original_width INTEGER,
                 original_height INTEGER,
                 original_size INTEGER,
+                owner_type TEXT DEFAULT 'talk',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (topic_id) REFERENCES topics (topic_id)
             )
         ''')
+
+        # owner_type 列迁移（兼容旧库）：talk / comment / question / answer
+        try:
+            self.cursor.execute("PRAGMA table_info(images)")
+            image_cols = {row[1] for row in self.cursor.fetchall()}
+            if 'owner_type' not in image_cols:
+                self.cursor.execute(
+                    "ALTER TABLE images ADD COLUMN owner_type TEXT DEFAULT 'talk'"
+                )
+        except sqlite3.Error:
+            pass
         
         # 点赞表
         self.cursor.execute('''
@@ -718,21 +730,29 @@ class ZSXQDatabase:
         # 从talk中获取图片
         if 'talk' in topic_data and topic_data['talk'] and 'images' in topic_data['talk']:
             for img in topic_data['talk']['images']:
-                images_to_import.append((img, None))  # (image_data, comment_id)
-        
+                images_to_import.append((img, None, 'talk'))  # (image_data, comment_id, owner_type)
+
         # 从comments中获取图片
         if 'show_comments' in topic_data:
             for comment in topic_data['show_comments']:
                 if 'images' in comment:
                     comment_id = comment.get('comment_id')
                     for img in comment['images']:
-                        images_to_import.append((img, comment_id))
-        
+                        images_to_import.append((img, comment_id, 'comment'))
+
+        # 从问答中获取图片（问答话题的提问/回答图片同样需要入库后才能展示）
+        for owner_key, owner_type in (('question', 'question'), ('answer', 'answer')):
+            owner = topic_data.get(owner_key)
+            if owner and isinstance(owner, dict) and owner.get('images'):
+                for img in owner['images']:
+                    images_to_import.append((img, None, owner_type))
+
         # 导入所有图片
-        for img_data, comment_id in images_to_import:
-            self._upsert_image(topic_id, img_data, comment_id)
-    
-    def _upsert_image(self, topic_id: int, image_data: Dict[str, Any], comment_id: Optional[int] = None):
+        for img_data, comment_id, owner_type in images_to_import:
+            self._upsert_image(topic_id, img_data, comment_id, owner_type)
+
+    def _upsert_image(self, topic_id: int, image_data: Dict[str, Any], comment_id: Optional[int] = None,
+                      owner_type: str = 'talk'):
         """插入或更新图片信息"""
         image_id = image_data.get('image_id')
         if not image_id:
@@ -751,12 +771,13 @@ class ZSXQDatabase:
         self.cursor.execute('''
             INSERT INTO images 
             (image_id, topic_id, comment_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
-             large_url, large_width, large_height, original_url, original_width, original_height, original_size, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             large_url, large_width, large_height, original_url, original_width, original_height, original_size, owner_type, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(image_id) DO UPDATE SET
                 topic_id=excluded.topic_id,
                 comment_id=excluded.comment_id,
                 type=excluded.type,
+                owner_type=excluded.owner_type,
                 thumbnail_url=excluded.thumbnail_url,
                 thumbnail_width=excluded.thumbnail_width,
                 thumbnail_height=excluded.thumbnail_height,
@@ -783,8 +804,45 @@ class ZSXQDatabase:
             original.get('width'),
             original.get('height'),
             original.get('size'),
+            owner_type,
             current_time
         ))
+
+    def _get_topic_images_by_owner(self, topic_id: int, owner_type: str) -> List[Dict[str, Any]]:
+        """按归属类型读取话题下已入库的图片（image_id 转字符串避免前端精度丢失）。"""
+        self.cursor.execute('''
+            SELECT
+                image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
+                large_url, large_width, large_height,
+                original_url, original_width, original_height, original_size
+            FROM images
+            WHERE topic_id = ? AND COALESCE(owner_type, 'talk') = ?
+            ORDER BY image_id
+        ''', (topic_id, owner_type))
+
+        images = []
+        for img_row in self.cursor.fetchall():
+            images.append({
+                "image_id": str(img_row[0]),
+                "type": img_row[1],
+                "thumbnail": {
+                    "url": img_row[2],
+                    "width": img_row[3],
+                    "height": img_row[4]
+                },
+                "large": {
+                    "url": img_row[5],
+                    "width": img_row[6],
+                    "height": img_row[7]
+                },
+                "original": {
+                    "url": img_row[8],
+                    "width": img_row[9],
+                    "height": img_row[10],
+                    "size": img_row[11]
+                }
+            })
+        return images
 
     
     def _import_likes(self, topic_id: int, topic_data: Dict[str, Any]):
@@ -933,39 +991,9 @@ class ZSXQDatabase:
         ))
 
     def _import_comment_images(self, topic_id: int, comment_id: int, images: List[Dict[str, Any]]):
-        """导入评论的图片信息"""
+        """导入评论的图片信息（复用 _upsert_image，避免 INSERT OR REPLACE 抹掉已入库 BLOB）"""
         for image in images:
-            if not image.get('image_id'):
-                continue
-
-            # 获取当前时间作为created_at（使用东八区时间格式）
-            from datetime import datetime, timezone, timedelta
-            beijing_tz = timezone(timedelta(hours=8))
-            current_time = datetime.now(beijing_tz).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
-
-            self.cursor.execute('''
-                INSERT OR REPLACE INTO images
-                (image_id, topic_id, comment_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
-                 large_url, large_width, large_height, original_url, original_width, original_height,
-                 original_size, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''', (
-                image.get('image_id'),
-                topic_id,
-                comment_id,
-                image.get('type', ''),
-                image.get('thumbnail', {}).get('url', ''),
-                image.get('thumbnail', {}).get('width', 0),
-                image.get('thumbnail', {}).get('height', 0),
-                image.get('large', {}).get('url', ''),
-                image.get('large', {}).get('width', 0),
-                image.get('large', {}).get('height', 0),
-                image.get('original', {}).get('url', ''),
-                image.get('original', {}).get('width', 0),
-                image.get('original', {}).get('height', 0),
-                image.get('original', {}).get('size', 0),
-                current_time
-            ))
+            self._upsert_image(topic_id, image, comment_id, 'comment')
 
     def _upsert_question(self, topic_id: int, question_data: Dict[str, Any]):
         """插入或更新问题信息"""
@@ -1197,13 +1225,15 @@ class ZSXQDatabase:
                         original_url, original_width, original_height, original_size
                     FROM images
                     WHERE topic_id = ? AND comment_id IS NULL
+                      AND COALESCE(owner_type, 'talk') = 'talk'
                     ORDER BY image_id
                 ''', (topic_id,))
 
                 images = []
                 for img_row in self.cursor.fetchall():
                     images.append({
-                        "image_id": img_row[0],
+                        # image_id 为雪花大整数，必须序列化为字符串，避免前端 JS Number 精度丢失
+                        "image_id": str(img_row[0]),
                         "type": img_row[1],
                         "thumbnail": {
                             "url": img_row[2],
@@ -1350,13 +1380,15 @@ class ZSXQDatabase:
                         original_url, original_width, original_height, original_size
                     FROM images
                     WHERE comment_id = ?
+                      AND COALESCE(owner_type, 'comment') = 'comment'
                     ORDER BY image_id
                 ''', (comment_id,))
 
                 images = []
                 for img_row in self.cursor.fetchall():
                     images.append({
-                        "image_id": img_row[0],
+                        # image_id 为雪花大整数，必须序列化为字符串，避免前端 JS Number 精度丢失
+                        "image_id": str(img_row[0]),
                         "type": img_row[1],
                         "thumbnail": {
                             "url": img_row[2],
@@ -1471,6 +1503,8 @@ class ZSXQDatabase:
                             "description": question_row[11]
                         }
 
+                    # 问答图片：只从已入库 images 表读取（owner_type=question）
+                    question_data["images"] = self._get_topic_images_by_owner(topic_id, 'question')
                     topic_detail["question"] = question_data
 
                 # 获取回答信息
@@ -1497,6 +1531,8 @@ class ZSXQDatabase:
                             "description": answer_row[6]
                         }
                     }
+                    # 回答图片：只从已入库 images 表读取（owner_type=answer）
+                    answer_data["images"] = self._get_topic_images_by_owner(topic_id, 'answer')
                     topic_detail["answer"] = answer_data
 
             return topic_detail

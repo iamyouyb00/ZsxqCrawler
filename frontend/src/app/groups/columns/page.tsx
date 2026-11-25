@@ -670,31 +670,18 @@ function ColumnsPageContent() {
             />
           )}
 
-          {/* 图片列表 */}
+          {/* 图片列表：仅展示已入库图片（ImageGallery 内部走本地 BLOB） */}
           {selectedTopic.images && selectedTopic.images.length > 0 && (
             <div className="mb-6">
               <h3 className="text-lg font-semibold text-gray-800 mb-3 flex items-center gap-2">
                 <FileImage className="h-5 w-5" />
                 图片 ({selectedTopic.images.length})
               </h3>
-              <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-                {selectedTopic.images.map((image) => (
-                  <a
-                    key={image.image_id}
-                    href={apiClient.getProxyImageUrl(image.original?.url || '', groupId)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="block aspect-video rounded-lg overflow-hidden bg-gray-100 hover:opacity-80 transition-opacity"
-                  >
-                    <img
-                      src={apiClient.getProxyImageUrl(image.large?.url || image.thumbnail?.url || '', groupId)}
-                      alt=""
-                      className="w-full h-full object-cover"
-                      loading="lazy"
-                    />
-                  </a>
-                ))}
-              </div>
+              <ImageGallery
+                images={selectedTopic.images}
+                size="large"
+                groupId={groupId}
+              />
             </div>
           )}
 
