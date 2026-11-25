@@ -10,6 +10,7 @@
 ## [未发布]
 
 ### 修复
+- 安装时"程序未关闭"弹框（升级安装真正根因）：覆盖安装时新安装器会提取并运行机器上**旧版本安装的卸载器**，该旧二进制不含新修复，其内置的中文进程名检测会误判并弹框；V6 patch 在读取旧卸载器路径后强制置空，使 `uninstallOldVersion` 走"无旧版本"早退路径，跳过旧卸载器直接覆盖安装（新安装器会重写注册表与快捷方式）
 - 安装器升级卡死修复：V3 patch 把旧卸载器失败时的 `Return` 误改成 `Goto OneMoreAttempt`，导致重试循环无限执行、安装卡死；V5 改为超过 5 次即 `Return`（放弃旧卸载器继续安装），并移除因此未使用的标签避免编译警告
 - 安装器 appCannotBeClosed 弹框彻底修复：真正的弹框来源有两处——`extractAppPackage.nsh` 的 CopyFiles 文件占用重试、`installUtil.nsh` 的旧卸载器执行失败重试；`scripts/patch-nsis.js` 升级到 V3，把这三处弹框全部移除并消除未使用标签编译警告
 - 安装器彻底禁用内置进程检测弹框：electron-builder 内置 `CHECK_APP_RUNNING` 对中文进程名误判、弹出"无法关闭请手动关闭"阻塞安装；新增 `scripts/patch-nsis.js` 在打包前幂等 patch 模板将该宏置空，进程清理由 `assets/installer.nsh` 的 `preInit`/`customCheckAppRunning` 无条件 taskkill 完成

@@ -77,4 +77,26 @@ function writeTarget(target, src, fileName) {
   writeTarget(target, out, 'installUtil.nsh');
 }
 
+// 4) installUtil.nsh uninstallOldVersion: skip running the OLD uninstaller.
+//    Reason: on upgrade the installer extracts and executes the previously
+//    installed uninstaller binary, which is built from an older template and
+//    still contains the buggy "app cannot be closed" process check that
+//    misfires on Chinese process names (dialog appears even with no process).
+//    We force $uninstallString to empty right after reading it, so the
+//    function takes its own designed "no old version" early-return path.
+//    The new installer overwrites files + reinstalls registry/shortcuts.
+{
+  const { target, src } = readTarget('installUtil.nsh');
+  const marker = '; skip old uninstaller (ZsxqCrawler build patch)';
+  if (!src.includes(marker)) {
+    const out = src.replace(
+      /(!insertmacro readReg \$uninstallString "\$rootKey" "\$\{UNINSTALL_REGISTRY_KEY(?:_2)?\}" UninstallString)/g,
+      `$1\n  StrCpy $uninstallString "" ${marker}`
+    );
+    writeTarget(target, out, 'installUtil.nsh (skip old uninstaller)');
+  } else {
+    writeTarget(target, src, 'installUtil.nsh (skip old uninstaller, already applied)');
+  }
+}
+
 console.log('[patch-nsis] done.');
