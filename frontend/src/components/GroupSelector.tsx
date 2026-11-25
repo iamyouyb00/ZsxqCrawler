@@ -296,54 +296,32 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
 
   if (loading || isRetrying) {
     return (
-      <div className="min-h-screen bg-background">
-        <div className="container mx-auto p-4">
-          <div className="mb-4">
-            <p className="text-sm text-muted-foreground">
-              {isRetrying ? '正在重试获取群组列表...' : '正在加载您的知识星球群组...'}
-            </p>
-          </div>
-          <div className="flex items-center justify-center py-8">
-            <div className="text-center">
-              <Progress value={undefined} className="w-64 mb-4" />
-              <p className="text-muted-foreground">
-                {isRetrying ? `正在重试... (第${retryCount}次)` : '加载群组列表中...'}
-              </p>
-              {isRetrying && (
-                <p className="text-xs text-muted-foreground/70 mt-2">
-                  检测到API防护机制，正在自动重试获取数据
-                </p>
-              )}
-            </div>
-          </div>
-        </div>
+      <div className="flex min-h-[50vh] flex-col items-center justify-center gap-3 text-center">
+        <Progress value={undefined} className="w-56" />
+        <p className="text-sm text-muted-foreground">
+          {isRetrying ? `正在重试... (第${retryCount}次)` : '正在加载群组列表...'}
+        </p>
+        {isRetrying && (
+          <p className="text-xs text-muted-foreground/70">检测到 API 防护机制，正在自动重试获取数据</p>
+        )}
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="min-h-screen bg-background">
-        <div className="container mx-auto p-4">
-          <div className="mb-4">
-            <p className="text-sm text-muted-foreground">
-              加载群组列表时出现错误
-            </p>
-          </div>
-          <Card className="max-w-md mx-auto">
-            <CardHeader>
-              <CardTitle className="text-destructive">加载失败</CardTitle>
-              <CardDescription>无法获取群组列表</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <p className="text-sm text-muted-foreground mb-4">{error}</p>
-              <Button onClick={() => loadGroups(0)} className="w-full">
-                重试
-              </Button>
-            </CardContent>
-          </Card>
-        </div>
-      </div>
+      <Card className="mx-auto max-w-md">
+        <CardHeader>
+          <CardTitle className="text-destructive">加载失败</CardTitle>
+          <CardDescription>无法获取群组列表</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <p className="mb-4 text-sm text-muted-foreground">{error}</p>
+          <Button onClick={() => loadGroups(0)} className="w-full">
+            重试
+          </Button>
+        </CardContent>
+      </Card>
     );
   }
 
@@ -360,13 +338,13 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
       <div
         key={group.group_id}
         className={cn(
-          'group-card cursor-pointer bg-card border border-border rounded-lg hover:border-primary/40 transition-colors overflow-hidden w-full relative',
+          'group-card cursor-pointer bg-card border border-border rounded-xl hover:border-primary/40 transition-colors overflow-hidden w-full relative',
           isNavigating && 'opacity-80'
         )}
         onClick={() => handleSelectGroup(group)}
       >
-        {/* 群组封面：随卡片宽度自适应的正方形 */}
-        <div className="w-full aspect-square border-b border-border">
+        {/* 群组封面：紧凑比例，减少空白 */}
+        <div className="relative w-full aspect-[16/9] border-b border-border">
           <SafeImage
             src={group.background_url}
             alt={group.name}
@@ -375,91 +353,75 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
             fallbackText={group.name.slice(0, 2)}
             fallbackGradient={getGradientByType(group.type)}
           />
+          {/* 封面左上角来源标签 */}
+          <div className="absolute left-2 top-2 flex items-center gap-1">
+            {hasAccount && (
+              <Badge variant="outline" className="bg-background/85 text-[10px] px-1.5 py-0 h-5 font-normal backdrop-blur">
+                网络
+              </Badge>
+            )}
+            {hasLocal && (
+              <Badge variant="outline" className="bg-background/85 text-[10px] px-1.5 py-0 h-5 font-normal text-primary border-primary/40 backdrop-blur">
+                本地
+              </Badge>
+            )}
+          </div>
         </div>
 
         {/* 内容区域 */}
-        <div className="p-2.5">
-          {/* 群组名称 */}
-          <h3 className="text-sm font-semibold text-foreground line-clamp-1 mb-1.5">
-            {group.name}
-          </h3>
+        <div className="p-3">
+          {/* 名称 + 话题数 */}
+          <div className="flex items-start justify-between gap-2">
+            <h3 className="text-sm font-semibold text-foreground line-clamp-1" title={group.name}>
+              {group.name}
+            </h3>
+            {stats && (
+              <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground" title="话题数">
+                <MessageSquare className="h-3 w-3" />
+                {stats.topics_count || 0}
+              </span>
+            )}
+          </div>
 
-          {/* 统计信息：群主名字右侧紧跟"本地"标签 */}
-          <div className="flex items-center justify-between text-xs text-muted-foreground mb-1.5 gap-1.5">
-            <div className="flex items-center gap-1 min-w-0 flex-1">
+          {/* 群主 + 付费状态 */}
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <div className="flex min-w-0 items-center gap-1">
               {group.owner && (
                 <>
                   <Crown className="h-3 w-3 shrink-0" />
                   <span className="truncate">{group.owner.name}</span>
                 </>
               )}
-              {hasLocal && (
+            </div>
+            {hasAccount && (group.type === 'pay' ? (
+              group.status === 'expired' ? (
+                <Badge variant="destructive" className="shrink-0 px-1.5 py-0 h-5 text-[10px]">已过期</Badge>
+              ) : isExpiringWithinMonth(group.expiry_time) ? (
+                <Badge variant="outline" className="shrink-0 px-1.5 py-0 h-5 text-[10px] text-yellow-600 border-yellow-200">即将过期</Badge>
+              ) : (
                 <Badge
                   variant="outline"
-                  className="text-[10px] leading-none px-1 py-0 h-4 font-normal text-primary border-primary/30 shrink-0"
+                  className={cn(
+                    'shrink-0 px-1.5 py-0 h-5 text-[10px] font-normal',
+                    group.is_trial ? 'text-purple-600 border-purple-200' : 'text-green-600 border-green-200'
+                  )}
                 >
-                  本地
+                  {group.is_trial ? '试用' : '付费'}
                 </Badge>
-              )}
-            </div>
-            {stats && (
-              <div className="flex items-center gap-1 shrink-0">
-                <MessageSquare className="h-3 w-3" />
-                <span>{stats.topics_count || 0}</span>
-              </div>
-            )}
+              )
+            ) : (
+              group.type !== 'local' && (
+                <Badge variant="outline" className="shrink-0 px-1.5 py-0 h-5 text-[10px] font-normal text-muted-foreground">免费</Badge>
+              )
+            ))}
           </div>
 
-          <div
-            className="flex items-center gap-1 text-[11px] text-muted-foreground mb-1.5"
-            title={`本地存储占用：${formatBytes(storageSize)}`}
-          >
-            <HardDrive className="h-3 w-3 shrink-0" />
-            <span className="truncate">存储 {formatBytes(storageSize)}</span>
-          </div>
-
-          {/* 来源标签 + 状态标签 + 操作按钮 */}
-          <div className="flex items-center justify-between gap-1.5">
-            <div className="flex items-center gap-1 flex-wrap">
-              {/* 来源指示标签：只保留"网络"，"本地"已移至群主名字右侧 */}
-              {hasAccount && (
-                <Badge variant="outline" className="text-xs px-1.5 py-0 h-5 font-normal">
-                  网络
-                </Badge>
-              )}
-
-              {/* 付费状态（仅网络群组适用） */}
-              {hasAccount && (group.type === 'pay' ? (
-                group.status === 'expired' ? (
-                  <Badge variant="destructive" className="text-xs px-1.5 py-0 h-5">
-                    已过期
-                  </Badge>
-                ) : isExpiringWithinMonth(group.expiry_time) ? (
-                  <Badge variant="outline" className="text-xs px-1.5 py-0 h-5 text-yellow-600 border-yellow-200">
-                    即将过期
-                  </Badge>
-                ) : (
-                  <Badge
-                    variant="outline"
-                    className={cn(
-                      'text-xs px-1.5 py-0 h-5 font-normal',
-                      group.is_trial
-                        ? 'text-purple-600 border-purple-200'
-                        : 'text-green-600 border-green-200'
-                    )}
-                  >
-                    {group.is_trial ? '试用' : '付费'}
-                  </Badge>
-                )
-              ) : (
-                group.type !== 'local' && (
-                  <Badge variant="outline" className="text-xs px-1.5 py-0 h-5 font-normal text-muted-foreground">
-                    免费
-                  </Badge>
-                )
-              ))}
+          {/* 底部：存储 + 操作 */}
+          <div className="mt-2.5 flex items-center justify-between border-t border-border/70 pt-2">
+            <div className="flex items-center gap-1 text-[11px] text-muted-foreground" title={`本地存储占用：${formatBytes(storageSize)}`}>
+              <HardDrive className="h-3 w-3 shrink-0" />
+              <span className="truncate">{formatBytes(storageSize)}</span>
             </div>
-
             <div className="flex items-center gap-1">
               <button
                 type="button"
@@ -467,7 +429,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                   e.stopPropagation();
                   handleExportGroup(group.group_id);
                 }}
-                className="p-1 text-muted-foreground/70 hover:text-primary transition-colors"
+                className="p-1.5 rounded-md text-muted-foreground/70 hover:text-primary hover:bg-primary/10 transition-colors"
                 title="导出社群数据"
                 disabled={exportingGroups.has(group.group_id)}
               >
@@ -482,7 +444,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                   <button
                     type="button"
                     onClick={(e) => { e.stopPropagation(); }}
-                    className="p-1 text-muted-foreground/70 hover:text-destructive transition-colors"
+                    className="p-1.5 rounded-md text-muted-foreground/70 hover:text-destructive hover:bg-destructive/10 transition-colors"
                     title="删除本地数据"
                     disabled={deletingGroups.has(group.group_id)}
                   >
@@ -525,27 +487,10 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   ];
 
   return (
-    <div className="min-h-screen bg-background">
-      <div className="container mx-auto p-4">
-        {/* 页面标题 + 操作 */}
-        <div className="mb-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-muted-foreground">
-                选择要操作的知识星球群组
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={handleRefresh} className="flex items-center gap-2">
-                <RefreshCw className="h-4 w-4" />
-                刷新本地群
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        {/* 来源筛选标签：使用细线框 chip 样式替代 Tabs */}
-        <div className="flex flex-wrap items-center gap-2 mb-4">
+    <div className="space-y-4">
+      {/* 工具栏：筛选 + 数量 + 刷新 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
           {filterTags.map((tag) => {
             const active = sourceFilter === tag.key;
             return (
@@ -554,7 +499,6 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 type="button"
                 onClick={() => setSourceFilter(tag.key)}
                 className={cn(
-                  // Claude 风格：与卡片/按钮一致的圆角，激活态使用柔和的浅橙背景
                   'inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border text-xs font-medium transition-colors',
                   active
                     ? 'bg-primary/10 text-primary border-primary/30'
@@ -565,9 +509,7 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
                 <span
                   className={cn(
                     'inline-flex items-center justify-center min-w-[1.25rem] h-4 px-1 rounded-md text-[10px]',
-                    active
-                      ? 'bg-primary/20 text-primary'
-                      : 'bg-muted text-muted-foreground'
+                    active ? 'bg-primary/20 text-primary' : 'bg-muted text-muted-foreground'
                   )}
                 >
                   {tag.count}
@@ -576,29 +518,33 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
             );
           })}
         </div>
-
-        {/* 群组网格 */}
-        {filteredGroups.length === 0 ? (
-          <Card className="max-w-md mx-auto">
-            <CardContent className="pt-6">
-              <div className="text-center">
-                <p className="text-muted-foreground text-sm">
-                  {sourceFilter === 'account'
-                    ? '暂无可访问的网络群组，请先在账号管理中添加或更新 Cookie'
-                    : sourceFilter === 'local'
-                    ? '暂无本地群组，请先执行采集或从旧版本迁移数据'
-                    : '暂无群组，请先添加账号或采集本地数据'}
-                </p>
-              </div>
-            </CardContent>
-          </Card>
-        ) : (
-          // 响应式列数：卡片宽度随容器均分，gap 始终保持一致，不会出现“右侧留白”问题。
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-5">
-            {filteredGroups.map(renderGroupCard)}
-          </div>
-        )}
+        <div className="flex items-center gap-2">
+          <span className="text-xs text-muted-foreground">共 {filteredGroups.length} 个群组</span>
+          <Button variant="outline" size="sm" onClick={handleRefresh} className="flex items-center gap-2">
+            <RefreshCw className="h-4 w-4" />
+            刷新本地群
+          </Button>
+        </div>
       </div>
+
+      {/* 群组网格 */}
+      {filteredGroups.length === 0 ? (
+        <Card className="mx-auto max-w-md">
+          <CardContent className="pt-6">
+            <p className="text-center text-sm text-muted-foreground">
+              {sourceFilter === 'account'
+                ? '暂无可访问的网络群组，请先在账号管理中添加或更新 Cookie'
+                : sourceFilter === 'local'
+                ? '暂无本地群组，请先执行采集或从旧版本迁移数据'
+                : '暂无群组，请先添加账号或采集本地数据'}
+            </p>
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+          {filteredGroups.map(renderGroupCard)}
+        </div>
+      )}
 
       {/* 全屏导航加载遮罩：点击群组卡片后立即显示，给用户即时反馈，
           避免详情页首屏 chunk 下载或后端 /api/groups 请求时出现"无反应"的错觉。 */}
