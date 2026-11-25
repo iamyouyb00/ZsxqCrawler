@@ -27,9 +27,11 @@ const GROUPS: Array<{ title: string; items: NoticeItem[] }> = [
     ],
   },
   {
-    title: '传递依赖',
+    title: '构建期传递依赖（未随安装包分发）',
     items: [
-      { name: 'sharp / libvips', license: 'LGPL-3.0-or-later', note: '以动态依赖形式保留，未修改源码' },
+      { name: 'sharp / libvips', license: 'LGPL-3.0-or-later', note: 'Next.js 可选图片优化依赖；本产品静态导出且关闭图片优化，构建产物中不含该原生模块' },
+      { name: 'lightningcss', license: 'MPL-2.0', note: 'Tailwind 构建期依赖，未进入静态导出产物' },
+      { name: 'axe-core', license: 'MPL-2.0', note: 'Lint 工具依赖，未进入静态导出产物' },
     ],
   },
   {

@@ -25,6 +25,10 @@ extraResources:
     to: assets/icon.ico
   - from: docs/THIRD_PARTY_NOTICES.md
     to: docs/THIRD_PARTY_NOTICES.md
+  - from: LICENSE
+    to: LICENSE.txt
+  - from: docs/COMMERCIAL_LICENSE.md
+    to: COMMERCIAL_LICENSE.txt
 
 win:
   target:

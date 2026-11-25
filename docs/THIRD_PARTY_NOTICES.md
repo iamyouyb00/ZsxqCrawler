@@ -31,13 +31,17 @@
 | TypeScript（开发工具） | Apache-2.0 |
 | ESLint（开发工具） | MIT |
 
-## 3. 传递依赖
+## 3. 构建期传递依赖（未随安装包分发）
+
+`frontend/package-lock.json` 中存在以下许可类型的传递依赖，但它们仅用于构建/检查阶段，**不进入最终静态导出产物** `frontend/out`。已通过检查 `frontend/out` 全部文件确认：其中不含 `sharp*`、`libvips*`、`lightningcss*` 及任何 `*.node` 原生模块。
 
 | 组件 | 许可协议 | 备注 |
 |---|---|---|
-| sharp / libvips 原生模块 | LGPL-3.0-or-later | 以动态依赖形式保留，未修改源码 |
+| `@img/sharp-libvips-*`、`@img/sharp-wasm32`、`@img/sharp-win32-*` | LGPL-3.0-or-later | Next.js 可选图片优化依赖；本产品静态导出并配置 `images.unoptimized: true`，未使用该优化链路 |
+| `lightningcss`（含各平台包） | MPL-2.0 | Tailwind CSS 构建期依赖 |
+| `axe-core` | MPL-2.0 | Lint 工具传递依赖 |
 
-libvips 相关组件遵循 LGPL 许可。产品未修改其源码，保留其动态加载形态。如需获取对应源码，可访问 libvips 官方仓库。
+本产品未修改上述组件源码，也未将其纳入分发产物。如后续启用 Next.js 图片优化导致这些组件进入产物，须重新评估 LGPL 的信息披露与动态链接义务，并更新本声明。
 
 ## 4. 后端组件（Python）
 
@@ -75,7 +79,10 @@ PyInstaller 的特别例外条款允许其打包的程序以任意许可分发�
 ## 7. 许可文本获取
 
 - 各开源组件完整许可文本可通过其官方项目仓库获取；
-- 安装包内 `resources/docs/THIRD_PARTY_NOTICES.md` 提供本声明副本；
+- 安装包内随附以下声明文件（以实际打包配置为准）：
+  - `resources/docs/THIRD_PARTY_NOTICES.md`：本声明副本；
+  - `LICENSE.txt`：原始项目 MIT 许可全文；
+  - `COMMERCIAL_LICENSE.txt`：商业版许可说明；
 - 应用内「开源组件许可」页面提供在线查看入口。
 
 ---
