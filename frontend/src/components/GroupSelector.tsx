@@ -6,7 +6,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import IndeterminateProgress from './IndeterminateProgress';
-import { MessageSquare, Crown, RefreshCw, Trash2, Loader2, Upload, HardDrive } from 'lucide-react';
+import { MessageSquare, Crown, RefreshCw, Trash2, Loader2, Upload, HardDrive, Globe2, Search, Users, AlertTriangle } from 'lucide-react';
 import { apiClient, Group, GroupStats } from '@/lib/api';
 import { toast } from 'sonner';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
@@ -36,6 +36,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [exportingGroups, setExportingGroups] = useState<Set<number>>(new Set());
   // 当前激活的来源筛选标签
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
+  // 按名称/群主搜索
+  const [keyword, setKeyword] = useState('');
   // 用户点击某个群组卡片后正在跳转到详情页的群组 id；用于立即显示全屏加载遮罩
   const [navigatingTo, setNavigatingTo] = useState<{ id: number; name: string } | null>(null);
 
@@ -108,12 +110,42 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
     () => sortedGroups.filter((g) => g.source && g.source.includes('local')),
     [sortedGroups]
   );
-  // 根据当前选中的标签过滤群组
+  // 根据来源标签 + 搜索词过滤群组
   const filteredGroups = useMemo(() => {
-    if (sourceFilter === 'account') return accountGroups;
-    if (sourceFilter === 'local') return localGroups;
-    return sortedGroups;
-  }, [sourceFilter, sortedGroups, accountGroups, localGroups]);
+    const base = sourceFilter === 'account'
+      ? accountGroups
+      : sourceFilter === 'local'
+        ? localGroups
+        : sortedGroups;
+    const q = keyword.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((g) =>
+      g.name.toLowerCase().includes(q) ||
+      (g.owner?.name || '').toLowerCase().includes(q) ||
+      String(g.group_id).includes(q)
+    );
+  }, [sourceFilter, sortedGroups, accountGroups, localGroups, keyword]);
+
+  // 顶部概览：全部来自已加载的群组数据，不额外发请求
+  const overview = useMemo(() => {
+    const totalStorageBytes = groups.reduce((sum, g) => sum + (g.size_bytes || 0), 0);
+    const totalTopics = Object.values(groupStats).reduce((sum, s) => sum + (s.topics_count || 0), 0);
+    const now = new Date();
+    const oneMonthFromNow = new Date(now);
+    oneMonthFromNow.setMonth(now.getMonth() + 1);
+    let attentionCount = 0;
+    groups.forEach((g) => {
+      if (g.type === 'pay' && g.status === 'expired') {
+        attentionCount += 1;
+        return;
+      }
+      if (g.expiry_time) {
+        const expiry = new Date(g.expiry_time);
+        if (expiry > now && expiry <= oneMonthFromNow) attentionCount += 1;
+      }
+    });
+    return { totalStorageBytes, totalTopics, attentionCount };
+  }, [groups, groupStats]);
 
   const loadGroups = async (currentRetryCount = 0) => {
     try {
@@ -488,9 +520,98 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
 
   return (
     <div className="space-y-4">
-      {/* 工具栏：筛选 + 数量 + 刷新 */}
+      {/* 概览卡片：用已加载的群组/统计数据填充顶部空间，点选可快速切换来源 */}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        {[
+          {
+            key: 'all' as SourceFilter,
+            label: '已接入群组',
+            value: groups.length,
+            hint: `话题 ${overview.totalTopics}`,
+            icon: Users,
+            tone: 'bg-primary/10 text-primary',
+          },
+          {
+            key: 'account' as SourceFilter,
+            label: '网络群组',
+            value: accountGroups.length,
+            hint: accountGroups.length ? '账号可访问' : '尚未同步账号社群',
+            icon: Globe2,
+            tone: 'bg-sky-500/10 text-sky-600',
+          },
+          {
+            key: 'local' as SourceFilter,
+            label: '本地群组',
+            value: localGroups.length,
+            hint: `本地存储 ${formatBytes(overview.totalStorageBytes)}`,
+            icon: HardDrive,
+            tone: 'bg-emerald-500/10 text-emerald-600',
+          },
+          {
+            key: null,
+            label: '状态提醒',
+            value: overview.attentionCount,
+            hint: overview.attentionCount ? '过期或即将到期' : '订阅状态正常',
+            icon: AlertTriangle,
+            tone: overview.attentionCount ? 'bg-amber-500/10 text-amber-600' : 'bg-muted text-muted-foreground',
+          },
+        ].map((item) => {
+          const Icon = item.icon;
+          const active = item.key !== null && sourceFilter === item.key;
+          const content = (
+            <>
+              <span className={cn('flex h-9 w-9 shrink-0 items-center justify-center rounded-lg', item.tone)}>
+                <Icon className="h-4 w-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-[11px] text-muted-foreground">{item.label}</span>
+                <span className="block text-lg font-semibold leading-tight text-foreground">{item.value}</span>
+                <span className="block truncate text-[10px] text-muted-foreground">{item.hint}</span>
+              </span>
+            </>
+          );
+          return item.key ? (
+            <button
+              key={item.label}
+              type="button"
+              onClick={() => setSourceFilter(item.key as SourceFilter)}
+              className={cn(
+                'flex items-center gap-3 rounded-xl border bg-card p-3 text-left transition-colors',
+                active ? 'border-primary/50 ring-1 ring-primary/20' : 'border-border hover:border-primary/30'
+              )}
+            >
+              {content}
+            </button>
+          ) : (
+            <div key={item.label} className="flex items-center gap-3 rounded-xl border border-border bg-card p-3">
+              {content}
+            </div>
+          );
+        })}
+      </div>
+
+      {/* 工具栏：搜索 + 筛选 + 数量 + 刷新 */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-1 flex-wrap items-center gap-2">
+          <div className="relative min-w-[200px] flex-1 sm:max-w-[280px]">
+            <Search className="absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+            <input
+              value={keyword}
+              onChange={(e) => setKeyword(e.target.value)}
+              placeholder="搜索社群名称 / 群主 / ID"
+              className="h-8 w-full rounded-lg border border-border bg-card pl-9 pr-8 text-xs outline-none placeholder:text-muted-foreground focus:border-primary/40"
+            />
+            {keyword && (
+              <button
+                type="button"
+                onClick={() => setKeyword('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-xs text-muted-foreground hover:text-foreground"
+                aria-label="清除搜索"
+              >
+                ×
+              </button>
+            )}
+          </div>
           {filterTags.map((tag) => {
             const active = sourceFilter === tag.key;
             return (
@@ -519,7 +640,9 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
           })}
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-xs text-muted-foreground">共 {filteredGroups.length} 个群组</span>
+          <span className="text-xs text-muted-foreground">
+            显示 {filteredGroups.length} / {groups.length} 个群组
+          </span>
           <Button variant="outline" size="sm" onClick={handleRefresh} className="flex items-center gap-2">
             <RefreshCw className="h-4 w-4" />
             刷新本地群
@@ -532,7 +655,9 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
         <Card className="mx-auto max-w-md">
           <CardContent className="pt-6">
             <p className="text-center text-sm text-muted-foreground">
-              {sourceFilter === 'account'
+              {keyword.trim()
+                ? `没有匹配「${keyword.trim()}」的社群，试试其他关键词或清除筛选`
+                : sourceFilter === 'account'
                 ? '暂无可访问的网络群组，请先在账号管理中添加或更新 Cookie'
                 : sourceFilter === 'local'
                 ? '暂无本地群组，请先执行采集或从旧版本迁移数据'
