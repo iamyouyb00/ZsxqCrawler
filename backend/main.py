@@ -3564,6 +3564,8 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
     """
     run_lines: List[str] = []
     current_group: Optional[str] = None
+    crawl_attempted = False
+    crawl_advanced = False
 
     def emit(message: str) -> None:
         run_lines.append(message)
@@ -3610,10 +3612,14 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                         failed_items += 1
                         emit(f"  └ ❌ 采集出现 {result['errors']} 项错误，本轮视为失败")
                     else:
+                        crawl_attempted = True
+                        new_topics = (result or {}).get("new_topics", 0)
                         emit(
-                            f"  └ 采集完成：新增 {result.get('new_topics', 0)}，更新 {result.get('updated_topics', 0)}"
+                            f"  └ 采集完成：新增 {new_topics}，更新 {result.get('updated_topics', 0)}"
                         )
-                        check_topic_time_progress(task_id, group_id)
+                        progress_warning = check_topic_time_progress(task_id, group_id)
+                        if new_topics > 0 or not progress_warning:
+                            crawl_advanced = True
                 except Exception as exc:
                     failed_items += 1
                     emit(f"  └ ❌ 采集失败: {exc}")
@@ -3665,8 +3671,11 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
             update_task(task_id, "failed", f"定时任务失败：{result_summary}")
         else:
             emit(f"✅ 定时任务完成：{result_summary}")
+            empty_run = bool(run_crawl and crawl_attempted and not crawl_advanced)
+            if empty_run:
+                emit("↻ 本轮未采集到新话题，本时段不消耗采集次数，将在随机间隔后重试")
             if _schedule_manager and report_to_schedule:
-                _schedule_manager.report_run_result(True, window, result_summary, run_lines)
+                _schedule_manager.report_run_result(True, window, result_summary, run_lines, empty_run=empty_run)
             update_task(task_id, "completed", "定时任务完成")
     except Exception as e:
         if not is_task_stopped(task_id):

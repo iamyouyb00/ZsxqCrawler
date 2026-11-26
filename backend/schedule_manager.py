@@ -574,31 +574,46 @@ class ScheduleManager:
                 self._status.logs = prune_expired_logs(self._status.logs, now)
             self._persist_history_locked()
 
+    def _release_attempt_locked(self, message: str) -> None:
+        """回滚本次时段计数并清除排期，让调度器重新随机排期。调用方须持有 self._lock。"""
+        if self._status.session_runs > 0:
+            self._status.session_runs -= 1
+        self._status.session_done = False
+        self._status.next_run_at = None
+        session_key = self._active_session_key
+        if session_key:
+            self._next_run_by_window.pop(session_key, None)
+        self._status.last_message = message
+
     def report_run_result(
         self,
         success: bool,
         window: str = "",
         result: str = "",
         lines: Optional[List[str]] = None,
+        empty_run: bool = False,
     ) -> None:
         """任务执行完成回调。
 
-        成功：计入本时段次数并持久化；失败：回滚本时段计数、清除 session_done，
-        让本时段在间隔到期后继续重试，而不是把失败当成一次成功的采集。
+        成功且有新增：计入本时段次数并持久化。
+        空采（完成但最新话题时间未推进）：照常记录日志，但不消耗本时段次数，
+        清除排期让调度器按随机间隔继续重试，直到窗口结束。
+        失败：回滚本时段计数并保留重试机会。
         """
         if success:
             self.mark_run(window=window, result=result, lines=lines)
+        else:
+            with self._lock:
+                self._release_attempt_locked(f"本时段采集失败，将重试：{window}")
+            self._log(f"❌ 定时采集失败，保留本时段重试机会：{window}")
             return
+
+        if not empty_run:
+            return
+
         with self._lock:
-            if self._status.session_runs > 0:
-                self._status.session_runs -= 1
-            self._status.session_done = False
-            self._status.next_run_at = None
-            session_key = self._active_session_key
-            if session_key:
-                self._next_run_by_window.pop(session_key, None)
-            self._status.last_message = f"本时段采集失败，将重试：{window}"
-        self._log(f"❌ 定时采集失败，保留本时段重试机会：{window}")
+            self._release_attempt_locked(f"本时段空采，未消耗次数，将按间隔重试：{window}")
+        self._log(f"↻ 本时段空采，不消耗次数，按间隔继续重试：{window}")
 
     def _persist_history_locked(self) -> None:
         """在持有 self._lock 时把次数与日志写入磁盘。"""
