@@ -834,6 +834,16 @@ class ApiClient {
     return this.request(`/api/groups/${groupId}/images/backfill`, { method: 'POST' });
   }
 
+  // 清理已误入库的防盗链占位图
+  async cleanPlaceholderBlobs(groupId: string): Promise<{ success: boolean; cleaned: Record<string, number>; total: number }> {
+    return this.request(`/api/groups/${groupId}/images/clean-placeholders`, { method: 'POST' });
+  }
+
+  // 一键修复：刷新话题图片链接、清理占位图并重新入库
+  async repairPlaceholderBlobs(groupId: string): Promise<{ message: string }> {
+    return this.request(`/api/groups/${groupId}/images/repair-placeholders`, { method: 'POST' });
+  }
+
   // 获取本地缓存视频URL
   getLocalVideoUrl(groupId: string, videoFilename: string): string {
     if (!videoFilename) return '';

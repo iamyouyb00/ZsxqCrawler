@@ -12,6 +12,18 @@ from typing import Optional, Tuple
 from urllib.parse import urlparse
 import time
 
+from .image_blob_store import is_placeholder_image
+
+
+def _is_placeholder_file(path: Path) -> bool:
+    """已缓存文件的占位图检测：真图通常远大于 8KB，避免重复读取大文件。"""
+    try:
+        if path.stat().st_size > 8192:
+            return False
+        return is_placeholder_image(path.read_bytes())
+    except OSError:
+        return False
+
 
 class ImageCacheManager:
     """图片缓存管理器"""
@@ -25,7 +37,10 @@ class ImageCacheManager:
         """
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
-        
+
+        # 由 main 注入：按 group_id 获取该群账号 Cookie
+        self.cookie_provider = None
+
         # 支持的图片格式
         self.supported_formats = {
             'image/jpeg': '.jpg',
@@ -121,12 +136,18 @@ class ImageCacheManager:
             
         cache_key = self._get_cache_key(url)
         
-        # 检查是否存在任何格式的缓存文件
+        # 检查是否存在任何格式的缓存文件；历史上误缓存的占位图视为未缓存
         for ext in ['.jpg', '.png', '.gif', '.webp', '.bmp']:
             cache_file = self.cache_dir / f"{cache_key}{ext}"
             if cache_file.exists():
+                if _is_placeholder_file(cache_file):
+                    try:
+                        cache_file.unlink()
+                    except OSError:
+                        pass
+                    continue
                 return True
-        
+
         return False
     
     def get_cached_path(self, url: str) -> Optional[Path]:
@@ -144,54 +165,71 @@ class ImageCacheManager:
         
         cache_key = self._get_cache_key(url)
         
-        # 查找存在的缓存文件
+        # 查找存在的缓存文件；占位图一律不返回
         for ext in ['.jpg', '.png', '.gif', '.webp', '.bmp']:
             cache_file = self.cache_dir / f"{cache_key}{ext}"
-            if cache_file.exists():
+            if cache_file.exists() and not _is_placeholder_file(cache_file):
                 return cache_file
-        
+
         return None
     
-    def download_and_cache(self, url: str, timeout: int = 30) -> Tuple[bool, Optional[Path], Optional[str]]:
+    def _request_headers(self, group_id: Optional[str] = None) -> dict:
+        """按群组注入账号 Cookie，避免 CDN 返回防盗链占位图。"""
+        headers = dict(self.headers)
+        if group_id and self.cookie_provider:
+            try:
+                cookie = self.cookie_provider(str(group_id))
+                if cookie and cookie != "your_cookie_here":
+                    headers["Cookie"] = cookie
+            except Exception:
+                pass
+        return headers
+
+    def download_and_cache(
+        self,
+        url: str,
+        timeout: int = 30,
+        group_id: Optional[str] = None,
+    ) -> Tuple[bool, Optional[Path], Optional[str]]:
         """
-        下载并缓存图片
-        
-        Args:
-            url: 图片URL
-            timeout: 请求超时时间
-            
+        下载并缓存图片；命中 Cookie、拒绝防盗链占位图。
+
         Returns:
             (是否成功, 缓存文件路径, 错误信息)
         """
         if not url:
             return False, None, "URL为空"
-        
+
         try:
-            # 检查是否已缓存
+            # 检查是否已缓存（占位图缓存会被 is_cached 清理并视为未命中）
             if self.is_cached(url):
                 cached_path = self.get_cached_path(url)
                 return True, cached_path, None
-            
-            # 下载图片
-            response = requests.get(url, headers=self.headers, timeout=timeout, stream=True)
+
+            response = requests.get(
+                url, headers=self._request_headers(group_id), timeout=timeout, stream=True
+            )
             response.raise_for_status()
-            
-            # 检查内容类型
+
             content_type = response.headers.get('content-type', '').lower()
             if not any(fmt in content_type for fmt in self.supported_formats.keys()):
                 return False, None, f"不支持的图片格式: {content_type}"
-            
-            # 获取缓存路径
+
+            raw = b""
+            for chunk in response.iter_content(chunk_size=8192):
+                if chunk:
+                    raw += chunk
+            if not raw:
+                return False, None, "下载内容为空"
+            if is_placeholder_image(raw):
+                return False, None, "知识星球防盗链占位图（Cookie 无效或图片链接已过期，需重新采集话题）"
+
             cache_path = self._get_cache_path(url, content_type)
-            
-            # 保存文件
             with open(cache_path, 'wb') as f:
-                for chunk in response.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-            
+                f.write(raw)
+
             return True, cache_path, None
-            
+
         except requests.exceptions.RequestException as e:
             return False, None, f"下载失败: {str(e)}"
         except Exception as e:
@@ -253,6 +291,13 @@ class ImageCacheManager:
 _cache_managers = {}
 
 
+def _group_cookie_provider(group_id: str):
+    """延迟导入避免 main 与缓存管理器之间的循环依赖。"""
+    from .main import get_cookie_for_group
+
+    return get_cookie_for_group(str(group_id))
+
+
 def get_image_cache_manager(group_id: str = None) -> ImageCacheManager:
     """
     获取图片缓存管理器实例
@@ -273,12 +318,16 @@ def get_image_cache_manager(group_id: str = None) -> ImageCacheManager:
             # 在群组数据库目录下创建images子目录
             db_dir = path_manager.get_group_data_dir(group_id)
             cache_dir = db_dir / "images"
-            _cache_managers[group_id] = ImageCacheManager(str(cache_dir))
+            manager = ImageCacheManager(str(cache_dir))
+            manager.cookie_provider = _group_cookie_provider
+            _cache_managers[group_id] = manager
         return _cache_managers[group_id]
     else:
         # 使用默认全局缓存目录
         if 'default' not in _cache_managers:
-            _cache_managers['default'] = ImageCacheManager()
+            manager = ImageCacheManager()
+            manager.cookie_provider = _group_cookie_provider
+            _cache_managers['default'] = manager
         return _cache_managers['default']
 
 

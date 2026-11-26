@@ -266,6 +266,7 @@ function GroupDetailPageContent() {
   const [cacheInfo, setCacheInfo] = useState<any>(null);
   const [blobStats, setBlobStats] = useState<Record<string, Record<string, number>> | null>(null);
   const [backfillingBlobs, setBackfillingBlobs] = useState(false);
+  const [repairingPlaceholders, setRepairingPlaceholders] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [fileStatuses, setFileStatuses] = useState<Map<number, FileStatus>>(new Map());
   const [downloadingFiles, setDownloadingFiles] = useState<Set<number>>(new Set());
@@ -1344,6 +1345,29 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       toast.error(error?.message || '启动图片入库失败');
     } finally {
       setBackfillingBlobs(false);
+    }
+  };
+
+  const handleCleanPlaceholders = async () => {
+    try {
+      const result = await apiClient.cleanPlaceholderBlobs(groupId.toString());
+      toast.success(`已清理 ${result.total} 张占位图，等待重新采集真图`);
+      setTimeout(() => void loadCacheInfo(), 1000);
+    } catch (error: any) {
+      toast.error(error?.message || '清理占位图失败');
+    }
+  };
+
+  const handleRepairPlaceholders = async () => {
+    setRepairingPlaceholders(true);
+    try {
+      const result = await apiClient.repairPlaceholderBlobs(groupId.toString());
+      toast.success(result.message || '占位图修复任务已创建，可在任务列表中查看进度');
+      setTimeout(() => void loadCacheInfo(), 5000);
+    } catch (error: any) {
+      toast.error(error?.message || '启动修复任务失败');
+    } finally {
+      setRepairingPlaceholders(false);
     }
   };
 
@@ -2595,6 +2619,20 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   <p className="text-xs text-muted-foreground">
                     大图压缩为 WebP q90，压缩后仍超过 3MB 或动图会原样保存；图片列表不会读取二进制，不影响查询性能。
                   </p>
+                  <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-900">
+                    <div className="font-medium">防盗链占位图修复</div>
+                    <p>
+                      若话题图片显示“此图片来自知识星球未经允许不可引用”，说明历史采集把占位图当真图入库了。修复会刷新话题图片链接、清理占位图并重新下载；需先确保账号 Cookie 有效。
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <Button size="sm" variant="outline" onClick={() => void handleCleanPlaceholders()}>
+                        清理占位图
+                      </Button>
+                      <Button size="sm" variant="outline" onClick={() => void handleRepairPlaceholders()} disabled={repairingPlaceholders}>
+                        {repairingPlaceholders ? '启动中...' : '一键修复占位图'}
+                      </Button>
+                    </div>
+                  </div>
                 </div>
                 <DialogFooter>
                   <DialogTrigger asChild>

@@ -5973,8 +5973,8 @@ async def proxy_image(url: str, group_id: str = None):
                     }
                 )
 
-        # 下载并缓存图片
-        success, cached_path, error = cache_manager.download_and_cache(url)
+        # 下载并缓存图片（按群组带 Cookie，避免防盗链占位图）
+        success, cached_path, error = cache_manager.download_and_cache(url, group_id=group_id)
 
         if success and cached_path and cached_path.exists():
             content_type = mimetypes.guess_type(str(cached_path))[0] or 'image/jpeg'
@@ -6102,6 +6102,10 @@ def run_image_backfill_task(
         group_dir = Path(path_manager.get_group_data_dir(group_id))
         images_dir = group_dir / "images"
         cache_manager = get_image_cache_manager(group_id)
+        try:
+            backfill_cookie = get_cookie_for_group(group_id)
+        except Exception:
+            backfill_cookie = None
         db_paths = [
             ("topics", path_manager.get_topics_db_path(group_id)),
             ("files", path_manager.get_files_db_path(group_id)),
@@ -6149,7 +6153,7 @@ def run_image_backfill_task(
                                 except OSError:
                                     raw = None
                         if raw is None:
-                            fetched = image_blob_module.fetch_url(url)
+                            fetched = image_blob_module.fetch_url(url, cookie=backfill_cookie)
                             if fetched:
                                 raw, content_type = fetched
                         if raw and image_blob_module.looks_like_image(raw):
@@ -6225,6 +6229,147 @@ def trigger_auto_image_backfill(
             _auto_backfill_active.discard(group_id)
         raise
     return "pending"
+
+
+def _clean_placeholder_blobs(group_id: str) -> dict:
+    """清空三库中被误入库的知识星球防盗链占位图 BLOB。"""
+    import sqlite3
+
+    path_manager = get_db_path_manager()
+    targets = [
+        ("topics", path_manager.get_topics_db_path(group_id)),
+        ("files", path_manager.get_files_db_path(group_id)),
+        ("columns", path_manager.get_columns_db_path(group_id)),
+    ]
+    cleaned = {}
+    for name, db_path in targets:
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            image_blob_module.migrate_images_columns(conn)
+            rows = conn.execute(
+                "SELECT image_id, image_data FROM images "
+                "WHERE image_data IS NOT NULL AND length(image_data)<=8192"
+            ).fetchall()
+            ids = [row[0] for row in rows if image_blob_module.is_placeholder_image(row[1])]
+            if ids:
+                conn.executemany(
+                    "UPDATE images SET image_data=NULL, content_type=NULL, image_hash=NULL, "
+                    "stored_hash=NULL, stored_size=NULL, compression=NULL, oversized=NULL, "
+                    "stored_at=NULL WHERE image_id=?",
+                    [(image_id,) for image_id in ids],
+                )
+                conn.commit()
+            cleaned[name] = len(ids)
+        except sqlite3.Error:
+            cleaned[name] = 0
+        finally:
+            if conn is not None:
+                conn.close()
+    return cleaned
+
+
+@app.post("/api/groups/{group_id}/images/clean-placeholders")
+async def clean_placeholder_blobs(group_id: str):
+    """清理已误入库的防盗链占位图；清理后这些图片会进入待重采队列。"""
+    try:
+        cleaned = await asyncio.to_thread(_clean_placeholder_blobs, group_id)
+        return {"success": True, "cleaned": cleaned, "total": sum(cleaned.values())}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"清理占位图失败: {str(e)}")
+
+
+def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> None:
+    """刷新受影响话题的图片链接 -> 清理占位 BLOB -> 重新带 Cookie 入库。"""
+    import sqlite3
+
+    import requests
+
+    try:
+        update_task(task_id, "running", "开始修复占位图")
+        with _auto_backfill_lock:
+            if group_id in _auto_backfill_active:
+                add_task_log(task_id, "该群组已有图片入库任务，本次修复跳过")
+                update_task(task_id, "completed", "已有任务在运行，跳过")
+                return
+            _auto_backfill_active.add(group_id)
+
+        try:
+            crawler = get_crawler_for_group(group_id)
+            path_manager = get_db_path_manager()
+            db_path = path_manager.get_topics_db_path(group_id)
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            try:
+                image_blob_module.migrate_images_columns(conn)
+                rows = conn.execute(
+                    "SELECT DISTINCT topic_id FROM images "
+                    "WHERE image_data IS NOT NULL AND length(image_data)<=8192"
+                ).fetchall()
+            finally:
+                conn.close()
+            topic_ids = [row[0] for row in rows]
+            if limit:
+                topic_ids = topic_ids[:limit]
+            add_task_log(task_id, f"需刷新图片链接的话题：{len(topic_ids)} 个")
+
+            refreshed = 0
+            failed = 0
+            for index, topic_id in enumerate(topic_ids, 1):
+                if is_task_stopped(task_id):
+                    add_task_log(task_id, "🛑 修复任务已停止")
+                    return
+                try:
+                    response = requests.get(
+                        f"https://api.zsxq.com/v2/topics/{topic_id}/info",
+                        headers=crawler.get_stealth_headers(),
+                        timeout=30,
+                    )
+                    data = response.json()
+                    if response.status_code == 401 or not data.get("succeeded"):
+                        raise RuntimeError(f"API {response.status_code}: {data.get('error')}")
+                    topic = ((data.get("resp_data") or {}).get("topic")) or {}
+                    if topic:
+                        crawler.db.import_topic_data(topic)
+                        crawler.db.conn.commit()
+                        refreshed += 1
+                except Exception as exc:
+                    failed += 1
+                    add_task_log(task_id, f"  话题 {topic_id} 刷新失败: {exc}")
+                    if "401" in str(exc):
+                        add_task_log(task_id, "❌ Cookie 已过期，请在账号管理中更新后重试；任务中止")
+                        update_task(task_id, "failed", "Cookie 已过期，请更新后重试")
+                        return
+                if index % 50 == 0 or index == len(topic_ids):
+                    add_task_log(task_id, f"  已刷新 {index}/{len(topic_ids)}，成功 {refreshed}，失败 {failed}")
+                crawler.smart_delay(is_historical=True)
+
+            add_task_log(task_id, f"图片链接刷新完成：成功 {refreshed}，失败 {failed}")
+            cleaned = _clean_placeholder_blobs(group_id)
+            add_task_log(task_id, f"清理占位图 BLOB：{cleaned}")
+            run_image_backfill_task(task_id, group_id, True, 0)
+        finally:
+            with _auto_backfill_lock:
+                _auto_backfill_active.discard(group_id)
+    except Exception as e:
+        if not is_task_stopped(task_id):
+            add_task_log(task_id, f"❌ 占位图修复失败: {e}")
+            update_task(task_id, "failed", f"占位图修复失败: {e}")
+
+
+@app.post("/api/groups/{group_id}/images/repair-placeholders")
+async def repair_placeholder_blobs(group_id: str, limit: int = 0):
+    """后台修复：刷新受影响话题的图片链接，清理占位图并重新入库。"""
+    try:
+        def runner() -> None:
+            task_id = create_task("image_repair", f"修复占位图 ({group_id})", group_id)
+            run_placeholder_repair_task(task_id, group_id, limit)
+
+        threading.Thread(target=runner, daemon=True, name=f"image-repair-{group_id}").start()
+        return {"message": "占位图修复任务已创建"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建修复任务失败: {str(e)}")
 
 
 @app.post("/api/groups/{group_id}/images/backfill")
@@ -8250,7 +8395,9 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                         if original_url and image_id:
                             try:
                                 cache_manager = get_image_cache_manager(group_id)
-                                success, local_path, error_msg = cache_manager.download_and_cache(original_url)
+                                success, local_path, error_msg = cache_manager.download_and_cache(
+                                    original_url, group_id=str(group_id)
+                                )
                                 if success and local_path:
                                     db.update_image_local_path(image_id, str(local_path))
                                     images_count += 1

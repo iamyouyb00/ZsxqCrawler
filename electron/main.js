@@ -7,6 +7,7 @@ const http = require("http");
 let backendProcess = null;
 let mainWindow = null;
 let tray = null;
+let isQuitting = false;
 let backendPort = 8208;
 let staticServer = null;
 let staticServerPort = 0;
@@ -524,6 +525,28 @@ async function createWindow() {
     hideWindowToTray();
   });
 
+  mainWindow.on("close", (event) => {
+    // app.quit()（托盘 Quit / 菜单退出）触发的关闭不再询问
+    if (isQuitting) return;
+    event.preventDefault();
+    void dialog.showMessageBox(mainWindow, {
+      type: "question",
+      buttons: ["最小化到托盘", "退出程序", "取消"],
+      defaultId: 0,
+      cancelId: 2,
+      title: "关闭窗口",
+      message: "要退出程序，还是最小化到系统托盘？",
+      detail: "最小化后程序继续在后台运行，可通过托盘图标恢复。",
+    }).then(({ response }) => {
+      if (response === 0) {
+        hideWindowToTray();
+      } else if (response === 1) {
+        isQuitting = true;
+        app.quit();
+      }
+    });
+  });
+
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -590,6 +613,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  isQuitting = true;
   if (tray) {
     tray.destroy();
     tray = null;

@@ -198,9 +198,32 @@ def _guess_content_type(raw: bytes) -> str:
     return "application/octet-stream"
 
 
+# 知识星球防盗链占位图：固定 1734 字节 / 240x173 / 以下 MD5
+PLACEHOLDER_IMAGE_MD5 = "d0d63863703b559f1007f6ab056dcb3e"
+
+
+def is_placeholder_image(raw: bytes) -> bool:
+    """识别知识星球“未经允许不可引用”占位图，防止其被当作真图缓存/入库。"""
+    if not raw:
+        return False
+    if hashlib.md5(raw).hexdigest() == PLACEHOLDER_IMAGE_MD5:
+        return True
+    if len(raw) > 8192:
+        return False
+    try:
+        import io as _io
+
+        with Image.open(_io.BytesIO(raw)) as image:
+            return image.size == (240, 173)
+    except Exception:
+        return False
+
+
 def looks_like_image(raw: bytes) -> bool:
-    """按文件头判断字节内容是否像图片，用于拒绝 HTML 错误页/0 字节/截断缓存入库。"""
+    """按文件头判断字节内容是否像图片，并拒绝防盗链占位图入库。"""
     if not raw or len(raw) < 12:
+        return False
+    if is_placeholder_image(raw):
         return False
     return _guess_content_type(raw) != "application/octet-stream"
 
@@ -260,7 +283,7 @@ def store_image(
     table: str = "images",
 ) -> bool:
     """把处理好的图片字节写入指定 image_id。成功返回 True。"""
-    if image_id is None or not raw:
+    if image_id is None or not raw or is_placeholder_image(raw):
         return False
     prepared = prepare_for_storage(raw, source_content_type)
     values = prepared.columns()
@@ -367,8 +390,8 @@ def find_image_ids_by_url(conn: sqlite3.Connection, url: str, table: str = "imag
         return []
 
 
-def fetch_url(url: str, timeout: int = 30) -> Optional[Tuple[bytes, str]]:
-    """从 original_url 下载原图字节。失败返回 None。"""
+def fetch_url(url: str, timeout: int = 30, cookie: Optional[str] = None) -> Optional[Tuple[bytes, str]]:
+    """从 original_url 下载原图字节。带账号 Cookie 并拒绝占位图；失败返回 None。"""
     if not url:
         return None
     try:
@@ -380,11 +403,13 @@ def fetch_url(url: str, timeout: int = 30) -> Optional[Tuple[bytes, str]]:
             "Referer": "https://wx.zsxq.com/",
             "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
         }
+        if cookie and cookie != "your_cookie_here":
+            headers["Cookie"] = cookie
         response = requests.get(url, headers=headers, timeout=timeout)
         response.raise_for_status()
         content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
         raw = response.content
-        if not raw:
+        if not raw or is_placeholder_image(raw):
             return None
         # 校验 1：Content-Type 必须是图片类型
         if content_type and not (
