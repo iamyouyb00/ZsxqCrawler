@@ -3556,6 +3556,17 @@ def _scheduled_target_groups(settings: ScheduleSettings) -> List[str]:
     return [str(gid) for gid in scan_local_groups()]
 
 
+def _topic_time_reached_window(topic_time: str, window: str) -> bool:
+    """最新话题时间是否进入当前时段，区分“采到本时段新话题”与“只补到历史话题”。"""
+    if not topic_time or not window:
+        return False
+    start = str(window).split("-")[0].strip()
+    if ":" not in start:
+        return True
+    threshold = f"{datetime.now().date().isoformat()}T{start.zfill(5)}:00"
+    return topic_time[:19] >= threshold
+
+
 def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool,
                              window: str = "手动触发", report_to_schedule: bool = True) -> None:
     """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。
@@ -3618,8 +3629,13 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                             f"  └ 采集完成：新增 {new_topics}，更新 {result.get('updated_topics', 0)}"
                         )
                         progress_warning = check_topic_time_progress(task_id, group_id)
-                        if new_topics > 0 or not progress_warning:
+                        topic_time_after = (current_tasks.get(task_id) or {}).get("topic_time_after") or ""
+                        if (new_topics > 0 or not progress_warning) and _topic_time_reached_window(
+                            topic_time_after, window
+                        ):
                             crawl_advanced = True
+                        elif new_topics > 0:
+                            emit("  ⏳ 新增话题仍早于当前时段（补到的是历史话题），本时段继续重试")
                 except Exception as exc:
                     failed_items += 1
                     emit(f"  └ ❌ 采集失败: {exc}")
@@ -6282,76 +6298,102 @@ async def clean_placeholder_blobs(group_id: str):
 
 
 def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> None:
-    """刷新受影响话题的图片链接 -> 清理占位 BLOB -> 重新带 Cookie 入库。"""
+    """修复占位图：先清理并用现有链接入库，仅对仍失败的图片刷新话题链接后再补一轮。"""
     import sqlite3
 
     import requests
 
-    try:
-        update_task(task_id, "running", "开始修复占位图")
+    def run_backfill_round(label: str) -> None:
+        """只在入库期间持锁，避免长时间阻塞用户手动补入库。"""
         with _auto_backfill_lock:
             if group_id in _auto_backfill_active:
-                add_task_log(task_id, "该群组已有图片入库任务，本次修复跳过")
-                update_task(task_id, "completed", "已有任务在运行，跳过")
+                add_task_log(task_id, f"{label}：该群组已有入库任务在运行，跳过")
                 return
             _auto_backfill_active.add(group_id)
-
         try:
-            crawler = get_crawler_for_group(group_id)
-            path_manager = get_db_path_manager()
-            db_path = path_manager.get_topics_db_path(group_id)
-            conn = sqlite3.connect(db_path, check_same_thread=False)
-            try:
-                image_blob_module.migrate_images_columns(conn)
-                rows = conn.execute(
-                    "SELECT DISTINCT topic_id FROM images "
-                    "WHERE image_data IS NOT NULL AND length(image_data)<=8192"
-                ).fetchall()
-            finally:
-                conn.close()
-            topic_ids = [row[0] for row in rows]
-            if limit:
-                topic_ids = topic_ids[:limit]
-            add_task_log(task_id, f"需刷新图片链接的话题：{len(topic_ids)} 个")
-
-            refreshed = 0
-            failed = 0
-            for index, topic_id in enumerate(topic_ids, 1):
-                if is_task_stopped(task_id):
-                    add_task_log(task_id, "🛑 修复任务已停止")
-                    return
-                try:
-                    response = requests.get(
-                        f"https://api.zsxq.com/v2/topics/{topic_id}/info",
-                        headers=crawler.get_stealth_headers(),
-                        timeout=30,
-                    )
-                    data = response.json()
-                    if response.status_code == 401 or not data.get("succeeded"):
-                        raise RuntimeError(f"API {response.status_code}: {data.get('error')}")
-                    topic = ((data.get("resp_data") or {}).get("topic")) or {}
-                    if topic:
-                        crawler.db.import_topic_data(topic)
-                        crawler.db.conn.commit()
-                        refreshed += 1
-                except Exception as exc:
-                    failed += 1
-                    add_task_log(task_id, f"  话题 {topic_id} 刷新失败: {exc}")
-                    if "401" in str(exc):
-                        add_task_log(task_id, "❌ Cookie 已过期，请在账号管理中更新后重试；任务中止")
-                        update_task(task_id, "failed", "Cookie 已过期，请更新后重试")
-                        return
-                if index % 50 == 0 or index == len(topic_ids):
-                    add_task_log(task_id, f"  已刷新 {index}/{len(topic_ids)}，成功 {refreshed}，失败 {failed}")
-                crawler.smart_delay(is_historical=True)
-
-            add_task_log(task_id, f"图片链接刷新完成：成功 {refreshed}，失败 {failed}")
-            cleaned = _clean_placeholder_blobs(group_id)
-            add_task_log(task_id, f"清理占位图 BLOB：{cleaned}")
             run_image_backfill_task(task_id, group_id, True, 0)
         finally:
             with _auto_backfill_lock:
                 _auto_backfill_active.discard(group_id)
+
+    try:
+        update_task(task_id, "running", "开始修复占位图")
+
+        # 1) 清理误入库的占位图（不持入库锁）
+        cleaned = _clean_placeholder_blobs(group_id)
+        add_task_log(task_id, f"清理占位图 BLOB：{cleaned}")
+
+        # 2) 多数历史图片的链接尚未过期，带 Cookie 直接入库即可
+        run_backfill_round("首轮入库")
+        if is_task_stopped(task_id):
+            add_task_log(task_id, "🛑 修复任务已停止")
+            return
+
+        # 3) 仅对首轮仍未入库的图片，按话题刷新链接（避免刷新全部历史话题）
+        path_manager = get_db_path_manager()
+        db_path = path_manager.get_topics_db_path(group_id)
+        conn = sqlite3.connect(db_path, check_same_thread=False)
+        try:
+            image_blob_module.migrate_images_columns(conn)
+            rows = conn.execute(
+                "SELECT topic_id, COUNT(*) FROM images "
+                "WHERE image_data IS NULL AND original_url LIKE 'http%' "
+                "GROUP BY topic_id"
+            ).fetchall()
+        finally:
+            conn.close()
+        topic_ids = [row[0] for row in rows]
+        if limit:
+            topic_ids = topic_ids[:limit]
+        add_task_log(task_id, f"首轮后仍未入库的话题：{len(topic_ids)} 个，尝试刷新链接")
+
+        if topic_ids:
+            update_task(task_id, "running", f"刷新 {len(topic_ids)} 个话题的图片链接")
+            try:
+                crawler = get_crawler_for_group(group_id)
+            except Exception as exc:
+                add_task_log(task_id, f"无法获取群组账号，跳过链接刷新：{exc}")
+                crawler = None
+
+            if crawler is not None:
+                refreshed = 0
+                failed = 0
+                for index, topic_id in enumerate(topic_ids, 1):
+                    if is_task_stopped(task_id):
+                        add_task_log(task_id, "🛑 修复任务已停止")
+                        return
+                    try:
+                        response = requests.get(
+                            f"https://api.zsxq.com/v2/topics/{topic_id}/info",
+                            headers=crawler.get_stealth_headers(),
+                            timeout=30,
+                        )
+                        data = response.json()
+                        if response.status_code == 401 or not data.get("succeeded"):
+                            raise RuntimeError(f"API {response.status_code}: {data.get('error')}")
+                        topic = ((data.get("resp_data") or {}).get("topic")) or {}
+                        if topic:
+                            crawler.db.import_topic_data(topic)
+                            crawler.db.conn.commit()
+                            refreshed += 1
+                    except Exception as exc:
+                        failed += 1
+                        add_task_log(task_id, f"  话题 {topic_id} 刷新失败: {exc}")
+                        if "401" in str(exc):
+                            add_task_log(task_id, "❌ Cookie 已过期，请在账号管理中更新后重试；跳过后续刷新")
+                            break
+                    if index % 50 == 0 or index == len(topic_ids):
+                        add_task_log(task_id, f"  已刷新 {index}/{len(topic_ids)}，成功 {refreshed}，失败 {failed}")
+                    crawler.smart_delay(is_historical=True)
+                add_task_log(task_id, f"链接刷新完成：成功 {refreshed}，失败 {failed}")
+
+                if is_task_stopped(task_id):
+                    add_task_log(task_id, "🛑 修复任务已停止")
+                    return
+                update_task(task_id, "running", "链接刷新后再次入库")
+                run_backfill_round("链接刷新后入库")
+
+        update_task(task_id, "completed", "占位图修复完成")
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 占位图修复失败: {e}")
@@ -6360,7 +6402,7 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
 
 @app.post("/api/groups/{group_id}/images/repair-placeholders")
 async def repair_placeholder_blobs(group_id: str, limit: int = 0):
-    """后台修复：刷新受影响话题的图片链接，清理占位图并重新入库。"""
+    """后台修复：清理占位图、用现有链接入库，仅对仍失败的话题刷新链接后再补一轮。"""
     try:
         def runner() -> None:
             task_id = create_task("image_repair", f"修复占位图 ({group_id})", group_id)

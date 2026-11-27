@@ -46,8 +46,8 @@ export default function ConsolePage() {
 
   useEffect(() => {
     let cancelled = false;
-    const load = async () => {
-      setLoading(true);
+    const load = async (showLoading: boolean) => {
+      if (showLoading) setLoading(true);
       try {
         const [dbStats, groupResult] = await Promise.all([
           apiClient.getDatabaseStats(),
@@ -70,11 +70,16 @@ export default function ConsolePage() {
           setGroupStats(Object.fromEntries(entries.filter(Boolean) as Array<readonly [string, GroupStats]>));
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && showLoading) setLoading(false);
       }
     };
-    void load();
-    return () => { cancelled = true; };
+    void load(true);
+    // 采集完成后统计数据会变化，定时刷新避免概览长期停留在旧时间
+    const timer = window.setInterval(() => { void load(false); }, 10000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, []);
 
   // 任务列表与告警单独轮询，避免采集中心新建任务后概览页长期停留在旧数据

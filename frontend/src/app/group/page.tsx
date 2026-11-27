@@ -2622,7 +2622,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-900">
                     <div className="font-medium">防盗链占位图修复</div>
                     <p>
-                      若话题图片显示“此图片来自知识星球未经允许不可引用”，说明历史采集把占位图当真图入库了。修复会刷新话题图片链接、清理占位图并重新下载；需先确保账号 Cookie 有效。
+                      若话题图片显示“此图片来自知识星球未经允许不可引用”，说明历史采集把占位图当真图入库了。修复会先清理占位图并用现有链接重新下载，仅对仍失败的再刷新话题链接；需先确保账号 Cookie 有效。
                     </p>
                     <div className="flex flex-wrap gap-2">
                       <Button size="sm" variant="outline" onClick={() => void handleCleanPlaceholders()}>
