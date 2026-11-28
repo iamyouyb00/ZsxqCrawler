@@ -12,7 +12,7 @@ from typing import Dict, List, Any, Optional
 from datetime import datetime
 from urllib.parse import unquote
 
-from .image_blob_store import migrate_images_columns
+from .image_blob_store import migrate_images_columns, tune_sqlite_conn
 
 # Windows 控制台默认 GBK，emoji 日志会导致 UnicodeEncodeError（测试/命令行直跑时尤其明显）
 for _stream in (sys.stdout, sys.stderr):
@@ -112,7 +112,7 @@ class ZSXQColumnsDatabase:
     def __init__(self, db_path: str = "zsxq_columns.db"):
         """初始化数据库连接"""
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
         self._init_database()
     

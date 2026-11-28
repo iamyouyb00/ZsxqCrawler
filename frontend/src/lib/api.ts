@@ -547,26 +547,40 @@ class ApiClient {
 
   private async request<T>(
     endpoint: string,
-    options: RequestInit = {}
+    options: RequestInit & { timeoutMs?: number } = {}
   ): Promise<T> {
     // 每次请求都重新解析端口，避免 Electron 注入时机导致缓存到旧的 8208 后端
     const effectiveBaseUrl = getApiBaseUrl() || this.baseUrl;
     const url = `${effectiveBaseUrl}${endpoint}`;
 
-    const response = await fetch(url, {
-      headers: {
-        'Content-Type': 'application/json',
-        ...options.headers,
-      },
-      ...options,
-    });
+    const { timeoutMs, ...fetchOptions } = options;
+    // 可选超时：后端被长任务占住时给出明确错误，而不是让界面无限转圈
+    const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const response = await fetch(url, {
+        headers: {
+          'Content-Type': 'application/json',
+          ...options.headers,
+        },
+        ...fetchOptions,
+        signal: controller?.signal ?? options.signal,
+      });
 
-    if (!response.ok) {
-      const errorData = await response.json().catch(() => ({}));
-      throw new Error(formatApiErrorMessage(errorData, `HTTP ${response.status}: ${response.statusText}`));
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(formatApiErrorMessage(errorData, `HTTP ${response.status}: ${response.statusText}`));
+      }
+
+      return response.json();
+    } catch (error) {
+      if (controller?.signal.aborted) {
+        throw new Error(`请求超时（${Math.round(timeoutMs! / 1000)} 秒），后端可能正忙，请稍后重试`);
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-
-    return response.json();
   }
 
   // 健康检查
@@ -1262,13 +1276,14 @@ class ApiClient {
   }
 
   async getCrawlSettings(): Promise<CrawlSettings> {
-    return this.request('/api/settings/crawl');
+    return this.request('/api/settings/crawl', { timeoutMs: 20_000 });
   }
 
   async updateCrawlSettings(settings: CrawlSettings) {
     return this.request('/api/settings/crawl', {
       method: 'POST',
       body: JSON.stringify(settings),
+      timeoutMs: 20_000,
     });
   }
 

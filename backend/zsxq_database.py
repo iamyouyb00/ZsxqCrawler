@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
-from .image_blob_store import migrate_images_columns
+from .image_blob_store import migrate_images_columns, tune_sqlite_conn
 from .db_unique_index import apply_unique_index_migrations
 
 
@@ -14,7 +14,7 @@ class ZSXQDatabase:
     
     def __init__(self, db_path: str = "zsxq_interactive.db"):
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
         self._init_database()
     

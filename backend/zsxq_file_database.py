@@ -1,7 +1,7 @@
 import sqlite3
 from typing import Dict, List, Any, Optional
 
-from .image_blob_store import migrate_images_columns
+from .image_blob_store import migrate_images_columns, tune_sqlite_conn
 from .db_unique_index import apply_unique_index_migrations
 
 
@@ -11,7 +11,7 @@ class ZSXQFileDatabase:
     def __init__(self, db_path: str = "zsxq_files_complete.db"):
         """初始化数据库连接"""
         self.db_path = db_path
-        self.conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
         self.create_tables()
     

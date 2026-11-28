@@ -25,6 +25,20 @@ from typing import Any, Dict, List, Optional, Tuple
 # 大于该字节数才尝试压缩（3MB）
 COMPRESS_THRESHOLD = 3 * 1024 * 1024
 
+# 数据库连接统一调优：WAL 让「图片入库批量写」与「页面读」互不阻塞，
+# 默认回滚日志会在写大 BLOB 时独占锁，把话题详情等读请求冻结数秒到十几秒。
+SQLITE_BUSY_TIMEOUT_MS = 5000
+
+
+def tune_sqlite_conn(conn: sqlite3.Connection, busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    """开启 WAL 与 busy_timeout；失败（如库被长期锁住）时保持原状不中断调用方。"""
+    try:
+        conn.execute("PRAGMA busy_timeout=%d;" % int(busy_timeout_ms))
+        conn.execute("PRAGMA journal_mode=WAL;")
+    except sqlite3.Error:
+        pass
+    return conn
+
 # Pillow 可选导入：未安装时压缩功能不可用，但原样入库仍可工作
 try:
     from PIL import Image, UnidentifiedImageError
@@ -238,6 +252,8 @@ def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> i
 
     幂等：已存在的列跳过。适用于话题库/文件库/专栏库。
     """
+    # 顺手把连接切到 WAL：批量写大 BLOB 时不再独占锁冻住所有读请求
+    tune_sqlite_conn(conn)
     existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     added = 0
     for name, col_type in BLOB_COLUMNS.items():
