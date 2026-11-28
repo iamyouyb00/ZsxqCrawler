@@ -6784,6 +6784,8 @@ _DEFAULT_CRAWL_SETTINGS = {
     "long_sleep_interval_min": 180.0,
     "long_sleep_interval_max": 300.0,
     "pages_per_batch": 15,
+    # 增量采集的轻量同步窗口（天）：更早的已入库话题不再同步图片/评论计数
+    "light_sync_days": 5,
 }
 
 
@@ -6828,6 +6830,8 @@ async def update_crawl_settings(settings: dict):
             raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
         if values["pages_per_batch"] < 5 or values["pages_per_batch"] > 50:
             raise HTTPException(status_code=400, detail="每批页数需在 5~50 之间")
+        if values["light_sync_days"] < 1 or values["light_sync_days"] > 365:
+            raise HTTPException(status_code=400, detail="轻量同步天数需在 1~365 之间")
 
         config_path = _get_writable_config_path()
         config_content = _read_config_text(config_path)

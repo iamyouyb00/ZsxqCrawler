@@ -22,6 +22,7 @@ interface CrawlSettingsDialogProps {
   crawlInterval: number;
   longSleepInterval: number;
   pagesPerBatch: number;
+  lightSyncDays?: number;
   onSettingsChange: (settings: {
     crawlInterval: number;
     longSleepInterval: number;
@@ -30,6 +31,7 @@ interface CrawlSettingsDialogProps {
     crawlIntervalMax?: number;
     longSleepIntervalMin?: number;
     longSleepIntervalMax?: number;
+    lightSyncDays?: number;
   }) => void;
 }
 
@@ -39,11 +41,13 @@ export default function CrawlSettingsDialog({
   crawlInterval,
   longSleepInterval,
   pagesPerBatch,
+  lightSyncDays = 5,
   onSettingsChange,
 }: CrawlSettingsDialogProps) {
   const [localCrawlInterval, setLocalCrawlInterval] = useState<number | ''>(crawlInterval);
   const [localLongSleepInterval, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
   const [localPagesPerBatch, setLocalPagesPerBatch] = useState<number | ''>(pagesPerBatch);
+  const [localLightSyncDays, setLocalLightSyncDays] = useState<number | ''>(lightSyncDays);
 
   // 新增范围设置状态
   const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(2);
@@ -60,6 +64,7 @@ export default function CrawlSettingsDialog({
     setLocalCrawlInterval(crawlInterval);
     setLocalLongSleepInterval(longSleepInterval);
     setLocalPagesPerBatch(pagesPerBatch);
+    setLocalLightSyncDays(lightSyncDays);
 
     let cancelled = false;
     apiClient.getCrawlSettings()
@@ -70,6 +75,7 @@ export default function CrawlSettingsDialog({
         setLongSleepIntervalMin(settings.long_sleep_interval_min);
         setLongSleepIntervalMax(settings.long_sleep_interval_max);
         setLocalPagesPerBatch(settings.pages_per_batch);
+        setLocalLightSyncDays(settings.light_sync_days ?? 5);
         setSelectedPreset(null);
       })
       .catch((error) => {
@@ -79,7 +85,7 @@ export default function CrawlSettingsDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, crawlInterval, longSleepInterval, pagesPerBatch]);
+  }, [open, crawlInterval, longSleepInterval, pagesPerBatch, lightSyncDays]);
 
   const handleSave = async () => {
     // 确保所有值都有默认值
@@ -88,6 +94,7 @@ export default function CrawlSettingsDialog({
     const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 180);
     const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 300);
     const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || 15), 5);
+    const finalLightSyncDays = Math.min(Math.max(Number(localLightSyncDays || 5), 1), 365);
 
     const settingsToSend = {
       crawlInterval: useRandomInterval
@@ -97,6 +104,7 @@ export default function CrawlSettingsDialog({
         ? (finalLongSleepIntervalMin + finalLongSleepIntervalMax) / 2
         : Math.round((finalLongSleepIntervalMin + finalLongSleepIntervalMax) / 2),
       pagesPerBatch: finalPagesPerBatch,
+      lightSyncDays: finalLightSyncDays,
       crawlIntervalMin: useRandomInterval ? finalCrawlIntervalMin : undefined,
       crawlIntervalMax: useRandomInterval ? finalCrawlIntervalMax : undefined,
       longSleepIntervalMin: useRandomInterval ? finalLongSleepIntervalMin : undefined,
@@ -111,6 +119,7 @@ export default function CrawlSettingsDialog({
         long_sleep_interval_min: finalLongSleepIntervalMin,
         long_sleep_interval_max: finalLongSleepIntervalMax,
         pages_per_batch: finalPagesPerBatch,
+        light_sync_days: finalLightSyncDays,
       });
       onSettingsChange(settingsToSend);
       toast.success('爬取设置已保存到后端');
@@ -127,6 +136,7 @@ export default function CrawlSettingsDialog({
     setLocalCrawlInterval(crawlInterval);
     setLocalLongSleepInterval(longSleepInterval);
     setLocalPagesPerBatch(pagesPerBatch);
+    setLocalLightSyncDays(lightSyncDays);
     onOpenChange(false);
   };
 
@@ -346,6 +356,38 @@ export default function CrawlSettingsDialog({
             />
             <p className="text-xs text-gray-500">
               爬取多少个页面后触发长休眠（最小值：5页）
+            </p>
+          </div>
+
+          {/* 轻量同步窗口 */}
+          <div className="space-y-2">
+            <Label>轻量同步窗口 (天)</Label>
+            <Input
+              type="number"
+              min="1"
+              max="365"
+              value={localLightSyncDays}
+              onChange={(e) => {
+                const value = e.target.value;
+                if (value === '') {
+                  setLocalLightSyncDays('');
+                } else {
+                  const num = parseInt(value);
+                  if (!isNaN(num)) {
+                    setLocalLightSyncDays(num);
+                  }
+                }
+              }}
+              onBlur={(e) => {
+                const num = parseInt(e.target.value);
+                if (e.target.value === '' || isNaN(num) || num < 1) {
+                  setLocalLightSyncDays(5);
+                }
+              }}
+              placeholder="5"
+            />
+            <p className="text-xs text-gray-500">
+              增量采集只同步最近 N 天内已入库话题的图片与评论计数，更早的话题直接跳过（默认 5 天，范围 1~365）
             </p>
           </div>
 

@@ -145,6 +145,7 @@ export interface CrawlSettings {
   long_sleep_interval_min: number;
   long_sleep_interval_max: number;
   pages_per_batch: number;
+  light_sync_days: number;
 }
 
 export interface McpPromptInfo {

@@ -670,17 +670,47 @@ class ZSXQInteractiveCrawler:
 
         return None
     
-    def store_batch_data(self, data: Dict[str, Any], light_sync: bool = False) -> Dict[str, int]:
+    @staticmethod
+    def _in_light_sync_window(topic_data: Dict[str, Any], days: int) -> bool:
+        """判断话题是否落在轻量同步窗口内（按 create_time 计算）。
+
+        窗口外的话题连图片/评论计数都不再同步，避免每轮翻历史库；
+        create_time 缺失或无法解析时按窗口内处理，宁可多同步也不漏。
+        """
+        if days <= 0:
+            return True
+        raw_time = topic_data.get('create_time')
+        if not raw_time:
+            return True
+        try:
+            from datetime import datetime, timedelta, timezone
+
+            text = raw_time.replace('+0800', '+08:00') if raw_time.endswith('+0800') else raw_time
+            created = datetime.fromisoformat(text)
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone(timedelta(hours=8)))
+            return datetime.now(created.tzinfo) - created <= timedelta(days=days)
+        except (TypeError, ValueError):
+            return True
+
+    def store_batch_data(
+        self,
+        data: Dict[str, Any],
+        light_sync: bool = False,
+        light_sync_days: Optional[int] = None,
+    ) -> Dict[str, int]:
         """批量存储数据到数据库。
 
         light_sync=True 用于增量采集：已入库话题不再重复导入正文/点赞，
         只同步评论计数与图片（新增图片、过期签名链接），评论数增长才补抓完整评论。
+        light_sync_days 限定轻量同步的时间窗口（天），超出窗口的已入库话题完全跳过。
         """
         empty_stats = {
             'new_topics': 0,
             'updated_topics': 0,
             'errors': 0,
             'skipped_topics': 0,
+            'stale_topics': 0,
         }
 
         # 在数据存储前检查停止标志
@@ -711,6 +741,13 @@ class ZSXQInteractiveCrawler:
                 exists = self.db.cursor.fetchone()
 
                 if exists and light_sync:
+                    if light_sync_days is not None and not self._in_light_sync_window(
+                        topic_data, light_sync_days
+                    ):
+                        # 超出同步窗口：正文、图片、评论计数都不动
+                        stats['stale_topics'] += 1
+                        continue
+
                     synced = self.db.sync_existing_topic(topic_data)
                     if not synced['found']:
                         # 查询后话题行消失（并发删除）：退回完整导入
@@ -1306,10 +1343,19 @@ class ZSXQInteractiveCrawler:
         
         return total_stats
     
-    def crawl_latest_until_complete(self, per_page: int = 20) -> Dict[str, int]:
-        """获取最新记录：智能增量更新，爬取到与数据库完全衔接为止"""
+    def crawl_latest_until_complete(
+        self, per_page: int = 20, light_sync_days: Optional[int] = None
+    ) -> Dict[str, int]:
+        """获取最新记录：智能增量更新，爬取到与数据库完全衔接为止。
+
+        light_sync_days 为轻量同步窗口（天），为 None 时读 config.toml 的
+        [crawl] light_sync_days，缺省 5 天；超出窗口的已入库话题不再同步。
+        """
+        if light_sync_days is None:
+            light_sync_days = get_light_sync_days()
         self.log(f"\n🔄 获取最新记录模式 (每页{per_page}条)")
         self.log(f"💡 智能逻辑：检查最新话题，如有新内容则向后爬取直到与数据库完全衔接")
+        self.log(f"🕒 轻量同步窗口：仅同步最近 {light_sync_days} 天内的话题，更早的已入库话题直接跳过")
         
         # 检查数据库状态
         timestamp_info = self.db.get_timestamp_range_info()
@@ -1377,18 +1423,21 @@ class ZSXQInteractiveCrawler:
                     
                     # 判断是否需要停止
                     if existing_count == len(topics):
-                        # 整页已入库：跳过重复导入，只同步评论计数与图片（新增图片/过期链接）
+                        # 整页已入库：跳过重复导入，只同步窗口内的评论计数与图片
                         self.log(
                             f"   ⏭️ 整页 {len(topics)} 个话题均已入库，跳过重复导入"
-                            f"（仅同步图片与评论计数）..."
+                            f"（仅同步最近 {light_sync_days} 天内的图片与评论计数）..."
                         )
-                        refresh_stats = self.store_batch_data(data, light_sync=True)
+                        refresh_stats = self.store_batch_data(
+                            data, light_sync=True, light_sync_days=light_sync_days
+                        )
                         total_stats['new_topics'] += refresh_stats['new_topics']
                         total_stats['updated_topics'] += refresh_stats['updated_topics']
                         total_stats['errors'] += refresh_stats['errors']
                         total_stats['pages'] += 1
                         self.log(
                             f"   💾 同步完成: 跳过入库 {refresh_stats['skipped_topics']} 个话题"
+                            f"，超出 {light_sync_days} 天窗口跳过 {refresh_stats['stale_topics']} 个"
                         )
                         self.log(f"\n🎉 获取最新记录完成总结:")
                         self.log(f"   📄 检查页数: {total_stats['pages']}")
@@ -1412,9 +1461,11 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   💾 整页存储: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
                     
                     else:
-                        # 部分话题是新的：新话题完整入库，已存在话题只同步图片/评论计数
+                        # 部分话题是新的：新话题完整入库，已存在话题只同步窗口内的图片/评论计数
                         self.log(f"   💾 部分存储: 新增{len(new_topics_list)}个，其余{existing_count}个跳过重复导入")
-                        page_stats = self.store_batch_data(data, light_sync=True)
+                        page_stats = self.store_batch_data(
+                            data, light_sync=True, light_sync_days=light_sync_days
+                        )
                         self.log(f"   💾 存储结果: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
                         total_stats['new_topics'] += page_stats['new_topics']
                         total_stats['updated_topics'] += page_stats['updated_topics']
@@ -1758,6 +1809,27 @@ def load_config():
     except Exception as e:
         log_error(f"❌ 加载配置文件出错: {e}", exception=e)
         return None
+
+
+# 轻量同步窗口默认天数：超出窗口的已入库话题不再同步（正文/图片/评论计数都不动）
+DEFAULT_LIGHT_SYNC_DAYS = 5
+LIGHT_SYNC_DAYS_RANGE = (1, 365)
+
+
+def get_light_sync_days(default: int = DEFAULT_LIGHT_SYNC_DAYS) -> int:
+    """读取 config.toml 中 [crawl] light_sync_days（轻量同步窗口，天）。
+
+    未配置、无法解析或超出 1~365 时回退到默认 5 天；读取失败不影响采集。
+    """
+    try:
+        config = load_config() or {}
+        raw = (config.get('crawl') or {}).get('light_sync_days', default)
+        days = int(raw)
+    except (TypeError, ValueError):
+        return default
+    low, high = LIGHT_SYNC_DAYS_RANGE
+    return days if low <= days <= high else default
+
 
 def main():
     """主函数"""
