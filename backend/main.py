@@ -45,9 +45,11 @@ async def async_requests_get(url, headers=None, timeout=30, **kwargs):
 
 # 添加项目根目录到 Python 路径（后端代码位于 backend 包内）
 try:
-    from .packaged_path import get_data_dir, get_project_root
+    from .packaged_path import ensure_ca_bundle, get_data_dir, get_project_root
     project_root = get_project_root()
     data_dir = get_data_dir()
+    # 启动即固定 CA 证书位置：打包临时目录被清理后 requests 会整体失效
+    ensure_ca_bundle()
 except ImportError:
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
     data_dir = project_root
@@ -125,6 +127,11 @@ ensure_configured()
 async def lifespan(app: FastAPI):
     """应用生命周期管理：启动时扫描本地群"""
     # 启动时执行
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE") or ""
+    if ca_bundle and os.path.isfile(ca_bundle):
+        log_info(f"应用启动: CA 证书={ca_bundle}")
+    else:
+        log_warning("应用启动: 未找到可用的 CA 证书，HTTPS 请求可能失败")
     try:
         log_info("应用启动: 开始扫描本地群")
         await asyncio.to_thread(scan_local_groups)
@@ -3703,19 +3710,26 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 )
 
 
-def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> bool:
-    """调度器回调：创建后台任务执行一轮定时采集+下载。返回是否成功启动（跳过返回 False 供本时段重试）。"""
+def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> str:
+    """调度器回调：创建后台任务执行一轮定时采集+下载。
+
+    返回空字符串表示已启动；返回非空字符串表示本次未能启动的原因（供调度器
+    记录到采集日志并按短间隔重试，而不是静默跳过整段窗口）。
+    """
     active = get_active_task_ids()
     if active:
-        log_warning(f"定时任务跳过：已有活跃任务 {', '.join(active)}")
-        return False
+        reason = f"已有活跃任务（{', '.join(active)}）"
+        log_warning(f"定时任务跳过：{reason}")
+        return reason
     group_ids = _scheduled_target_groups(settings)
     if not group_ids:
-        log_warning("定时任务跳过：没有可处理的本地群组")
-        return False
+        reason = "没有可处理的本地群组"
+        log_warning(f"定时任务跳过：{reason}")
+        return reason
     if not settings.run_crawl and not settings.run_download:
-        log_warning("定时任务跳过：采集与下载均未启用")
-        return False
+        reason = "采集与下载均未启用"
+        log_warning(f"定时任务跳过：{reason}")
+        return reason
     task_id = create_task(
         "scheduled_cycle",
         f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
@@ -3733,7 +3747,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> bool
             window_key,
         )
     )
-    return True
+    return ""
 
 
 def run_single_file_download_task(task_id: str, group_id: str, file_id: int):
@@ -6099,6 +6113,10 @@ async def get_image_blob_stats(group_id: str):
         raise HTTPException(status_code=500, detail=f"统计图片入库失败: {str(e)}")
 
 
+# 图片入库连续失败熔断：链接大量过期/被风控时及时中止，避免长时间占用任务槽
+IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES = 20
+
+
 def run_image_backfill_task(
     task_id: str,
     group_id: str,
@@ -6112,6 +6130,8 @@ def run_image_backfill_task(
     processed = 0
     stored = 0
     failed = 0
+    consecutive_failures = 0
+    aborted_reason = ""
     try:
         update_task(task_id, "running", "开始图片入库")
         path_manager = get_db_path_manager()
@@ -6174,9 +6194,13 @@ def run_image_backfill_task(
                                 raw, content_type = fetched
                         if raw and image_blob_module.looks_like_image(raw):
                             batch.append((image_id, raw, content_type))
+                            consecutive_failures = 0
                         else:
                             failed += 1
+                            consecutive_failures += 1
                         processed += 1
+                        if consecutive_failures >= IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES:
+                            break
                         if limit and processed >= limit:
                             break
                     if batch:
@@ -6186,6 +6210,12 @@ def run_image_backfill_task(
                         task_id,
                         f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}",
                     )
+                    if consecutive_failures >= IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES:
+                        aborted_reason = (
+                            f"连续 {consecutive_failures} 张图片抓取失败（链接可能已过期或被风控），"
+                            "已自动中止本次图片入库"
+                        )
+                        break
                     if limit and processed >= limit:
                         break
             except Exception as exc:
@@ -6194,8 +6224,15 @@ def run_image_backfill_task(
             finally:
                 if conn is not None:
                     conn.close()
+            if aborted_reason:
+                break
             if limit and processed >= limit:
                 break
+
+        if aborted_reason:
+            add_task_log(task_id, f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}）")
+            update_task(task_id, "failed", f"图片入库已中止：{aborted_reason}")
+            return
 
         add_task_log(task_id, f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}")
         update_task(task_id, "completed", f"图片入库完成：{stored} 张")
@@ -7473,7 +7510,7 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
     return group_to_account
 
 def get_cookie_for_group(group_id: str, force_refresh: bool = False) -> str:
-    """根据自动匹配结果选择用于该群组的Cookie，失败则回退到config.toml。
+    """根据自动匹配结果选择用于该群组的Cookie，失败则回退到 config.toml 或账号库。
 
     定时采集传入 force_refresh=True，避免命中启动时网络故障留下的旧映射。
     """
@@ -7485,8 +7522,28 @@ def get_cookie_for_group(group_id: str, force_refresh: bool = False) -> str:
     if not cookie:
         cfg = load_config()
         auth = cfg.get('auth', {}) if cfg else {}
-        cookie = auth.get('cookie', '')
+        cookie = (auth.get('cookie', '') or '').strip()
+    if not cookie or cookie == "your_cookie_here":
+        # 账号群组检测失败（网络/风控）时不要直接放弃：账号库里通常仍有可用登录态，
+        # 用它继续采集比回退到占位 Cookie 直接报错更有价值。
+        cookie = _fallback_cookie_from_accounts()
+        if cookie:
+            log_warning(f"账号群组检测未匹配到群组 {group_id}，已回退到账号管理中的 Cookie")
     return cookie
+
+
+def _fallback_cookie_from_accounts() -> str:
+    """账号检测无结果时的兜底 Cookie：取账号库里第一个有效账号。"""
+    try:
+        sql_mgr = get_accounts_sql_manager()
+        accounts = sql_mgr.get_accounts(mask_cookie=False)
+    except Exception:
+        return ""
+    for acc in accounts or []:
+        cookie = str(acc.get("cookie") or "").strip()
+        if cookie and cookie != "your_cookie_here":
+            return cookie
+    return ""
 
 def get_account_summary_for_group_auto(group_id: str) -> Optional[Dict[str, Any]]:
     """返回自动匹配到的账号摘要"""

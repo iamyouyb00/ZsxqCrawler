@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_data_files
 
 block_cipher = None
 
@@ -10,12 +10,15 @@ pil_datas, pil_binaries, pil_hiddenimports = collect_all('PIL')
 # ReportLab 含字体/编码资源与 C 扩展，整体收集以保证打包后中文 PDF 可生成
 reportlab_datas, reportlab_binaries, reportlab_hiddenimports = collect_all('reportlab')
 
+# certifi 的 cacert.pem 必须随包分发，否则 requests 的证书校验路径失效
+certifi_datas = collect_data_files('certifi')
+
 
 a = Analysis(
     ['../main.py'],
     pathex=['..'],
     binaries=pil_binaries + reportlab_binaries,
-    datas=pil_datas + reportlab_datas,
+    datas=pil_datas + reportlab_datas + certifi_datas,
     hiddenimports=[
         'uvicorn.logging',
         'uvicorn.loops',

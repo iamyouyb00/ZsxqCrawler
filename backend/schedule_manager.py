@@ -18,6 +18,10 @@ from typing import Any, Callable, Dict, List, Optional
 MAX_RUN_LOGS = 100
 # 采集日志保留天数，超过该天数的日志自动清理
 LOG_RETENTION_DAYS = 7
+# 被活跃任务占用等“跳过”场景的重试间隔（秒）：短间隔重试，避免长任务吃掉整段窗口
+SKIP_RETRY_SECONDS = 120
+# 失败记录最多保留的日志行数，避免反复失败把记录文件撑大
+FAILURE_LOG_LINES = 20
 
 try:
     import tomllib
@@ -290,6 +294,8 @@ class ScheduleManager:
         self._stop_event: Optional[Any] = None
         self._next_run_by_window: Dict[str, datetime] = {}
         self._active_session_key: Optional[str] = None
+        # 已记录过“跳过”的时段实例，避免短间隔重试时刷屏采集日志
+        self._skip_logged_sessions: set = set()
         self._runs_date = datetime.now().date()
 
     def settings(self) -> ScheduleSettings:
@@ -356,6 +362,9 @@ class ScheduleManager:
             self._status.session_done = True
             self._status.next_run_at = None
             self._status.last_message = f"已停止本时段采集（{key}，当日有效）"
+            self._append_log_locked(
+                RunLog(at=now.isoformat(timespec="seconds"), window=key, result="⏹ 已手动停止本时段")
+            )
             self._persist_history_locked()
         self._log(f"⏹ 手动停止本时段采集：{key}")
         return key
@@ -465,6 +474,10 @@ class ScheduleManager:
                     item for item in self._skipped_sessions
                     if any(item.endswith(f"@{day}") for day in keep_days)
                 }
+                self._skip_logged_sessions = {
+                    item for item in self._skip_logged_sessions
+                    if any(item.endswith(f"@{day}") for day in keep_days)
+                }
                 self._persist_history_locked()
 
         window = self._current_window(now)
@@ -511,9 +524,9 @@ class ScheduleManager:
             self._status.next_run_at = None if should_fire else next_run.isoformat(timespec="seconds")
 
         if should_fire:
-            fired = await self._fire(settings, key, now)
+            status = await self._fire(settings, key, now)
             with self._lock:
-                if fired:
+                if status == "started":
                     # 成功启动一次采集：累计本时段次数，未达配置次数则重新随机排期继续
                     self._status.session_runs += 1
                     target = max(1, settings.runs_per_window)
@@ -523,30 +536,59 @@ class ScheduleManager:
                     else:
                         self._next_run_by_window.pop(session_key, None)
                         self._status.next_run_at = None
+                elif status == "skipped":
+                    # 被活跃任务占用等：短间隔重试，避免长任务吃掉整段窗口
+                    retry_at = now + timedelta(seconds=SKIP_RETRY_SECONDS)
+                    self._next_run_by_window[session_key] = retry_at
+                    self._status.next_run_at = retry_at.isoformat(timespec="seconds")
                 else:
-                    # 跳过（活跃任务）或失败：本时段稍后重试，重新随机排期
+                    # 触发异常：本时段稍后重试，重新随机排期
                     self._next_run_by_window.pop(session_key, None)
+                    self._status.next_run_at = None
 
-    async def _fire(self, settings: ScheduleSettings, window_key: str, now: datetime) -> bool:
-        """触发一次采集；返回是否成功启动任务（供调用方决定是否结束本时段）。"""
+    async def _fire(self, settings: ScheduleSettings, window_key: str, now: datetime) -> str:
+        """触发一次采集；返回 started / skipped / failed 供调用方决定后续排期。"""
         self._log(f"⏰ 定时触发：{window_key}，间隔范围 {settings.interval_min}-{settings.interval_max} 分钟")
         try:
             result = self._trigger(settings, window_key)
             if hasattr(result, "__await__"):
                 result = await result
+            reason = ""
             if result is False:
-                with self._lock:
-                    self._status.last_message = f"本时段跳过：{window_key}（已有活跃任务或无可用群组）"
-                return False
+                reason = "已有活跃任务或无可用群组"
+            elif isinstance(result, str):
+                reason = result.strip()
+            if reason:
+                self._note_skip(window_key, reason)
+                return "skipped"
             with self._lock:
                 self._status.last_run_at = now.isoformat(timespec="seconds")
                 self._status.last_message = f"触发定时任务（{window_key}）"
-            return True
+            return "started"
         except Exception as exc:
             with self._lock:
                 self._status.last_message = f"触发失败: {exc}"
             self._log(f"❌ 定时触发失败: {exc}")
-            return False
+            return "failed"
+
+    def _note_skip(self, window_key: str, reason: str) -> None:
+        """记录一次跳过：每个时段实例只写一条日志，避免短间隔重试刷屏。"""
+        now = datetime.now()
+        retry_minutes = max(1, SKIP_RETRY_SECONDS // 60)
+        with self._lock:
+            self._status.last_message = f"本时段跳过：{window_key}（{reason}），约 {retry_minutes} 分钟后重试"
+            session_key = self._active_session_key or window_key
+            if session_key not in self._skip_logged_sessions:
+                self._skip_logged_sessions.add(session_key)
+                self._append_log_locked(
+                    RunLog(
+                        at=now.isoformat(timespec="seconds"),
+                        window=window_key,
+                        result=f"⏸ 跳过：{reason}",
+                    )
+                )
+                self._persist_history_locked()
+        self._log(f"⏸ 定时任务跳过：{window_key}（{reason}）")
 
     def mark_run(
         self,
@@ -562,16 +604,14 @@ class ScheduleManager:
                 self._status.runs_today = 0
             self._status.runs_today += 1
             self._status.runs_total += 1
-            if self._settings.keep_logs:
-                self._status.logs.append(
-                    RunLog(
-                        at=now.isoformat(timespec="seconds"),
-                        window=window,
-                        result=result,
-                        lines=list(lines or []),
-                    )
+            self._append_log_locked(
+                RunLog(
+                    at=now.isoformat(timespec="seconds"),
+                    window=window,
+                    result=result,
+                    lines=list(lines or []),
                 )
-                self._status.logs = prune_expired_logs(self._status.logs, now)
+            )
             self._persist_history_locked()
 
     def _release_attempt_locked(self, message: str) -> None:
@@ -605,6 +645,16 @@ class ScheduleManager:
         else:
             with self._lock:
                 self._release_attempt_locked(f"本时段采集失败，将重试：{window}")
+                # 失败也写进采集记录：否则面板只显示“今日 0 次”，看不出失败原因
+                self._append_log_locked(
+                    RunLog(
+                        at=datetime.now().isoformat(timespec="seconds"),
+                        window=window,
+                        result=f"❌ 失败：{result or '未完成'}",
+                        lines=[str(line) for line in (lines or [])][-FAILURE_LOG_LINES:],
+                    )
+                )
+                self._persist_history_locked()
             self._log(f"❌ 定时采集失败，保留本时段重试机会：{window}")
             return
 
@@ -614,6 +664,13 @@ class ScheduleManager:
         with self._lock:
             self._release_attempt_locked(f"本时段空采，未消耗次数，将按间隔重试：{window}")
         self._log(f"↻ 本时段空采，不消耗次数，按间隔继续重试：{window}")
+
+    def _append_log_locked(self, log: RunLog) -> None:
+        """追加一条采集记录（不改变今日/累计次数）。调用方须持有 self._lock。"""
+        if not self._settings.keep_logs:
+            return
+        self._status.logs.append(log)
+        self._status.logs = prune_expired_logs(self._status.logs)
 
     def _persist_history_locked(self) -> None:
         """在持有 self._lock 时把次数与日志写入磁盘。"""

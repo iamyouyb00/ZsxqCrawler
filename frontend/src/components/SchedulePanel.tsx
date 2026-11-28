@@ -303,7 +303,7 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 保留采集日志
               </label>
             </div>
-            <p className="text-xs text-muted-foreground">开启后每次采集会记录一条日志并在此打印，次数与日志逐条对应；关闭后不再新增日志。</p>
+            <p className="text-xs text-muted-foreground">开启后每次采集、失败或跳过都会记录一条日志并在此打印；今日/累计次数只统计成功完成的采集，关闭后不再新增日志。</p>
           </div>
 
           <div className="space-y-2">
@@ -361,7 +361,7 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 ))}
               </div>
               <p className="text-xs text-muted-foreground">
-                每完成一次采集记录一条日志，今日/累计次数与日志条数一一对应；日志最多保留最近一周，一周外自动清理。
+                成功采集计入今日/累计次数；失败与跳过只记录日志、不计次数，方便排查当天为什么没有采到数据；日志最多保留最近一周。
               </p>
             </div>
           )}

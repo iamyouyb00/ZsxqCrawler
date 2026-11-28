@@ -9,8 +9,10 @@
 """
 
 import os
+import shutil
 import sys
 from pathlib import Path
+from typing import List, Optional
 
 
 def is_packaged() -> bool:
@@ -95,3 +97,60 @@ def ensure_dir(relative_path: str) -> str:
     path = get_resource_path(relative_path)
     os.makedirs(path, exist_ok=True)
     return path
+
+
+def _candidate_ca_bundles() -> List[str]:
+    """按优先级列出可能存在的 CA 证书文件。"""
+    candidates: List[str] = []
+    for env_name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "SSL_CERT_FILE"):
+        value = (os.getenv(env_name) or "").strip()
+        if value:
+            candidates.append(value)
+    try:
+        import certifi
+
+        candidates.append(certifi.where())
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        candidates.append(os.path.join(meipass, "certifi", "cacert.pem"))
+    candidates.append(os.path.join(get_project_root(), "certifi", "cacert.pem"))
+    return candidates
+
+
+def ensure_ca_bundle() -> Optional[str]:
+    """把可用的 CA 证书固定到数据目录，避免临时目录被清理后 HTTPS 全部失败。
+
+    PyInstaller 的 certifi 运行时钩子会把 REQUESTS_CA_BUNDLE / SSL_CERT_FILE 指向
+    ``<_MEIPASS>/certifi/cacert.pem``；该临时目录一旦被系统清理，requests 会直接抛
+    “Could not find a suitable TLS CA certificate bundle”。启动时把证书复制一份到
+    数据目录并改写环境变量，后续请求不再依赖临时目录。
+
+    返回最终使用的证书路径；找不到可用证书时返回 None（不改写环境变量）。
+    """
+    target = get_resource_path(os.path.join("output", "cacert.pem"))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    source = ""
+    for candidate in _candidate_ca_bundles():
+        if not candidate:
+            continue
+        if os.path.abspath(candidate) == os.path.abspath(target):
+            continue
+        if os.path.isfile(candidate) and os.path.getsize(candidate) > 0:
+            source = candidate
+            break
+
+    if source:
+        try:
+            shutil.copyfile(source, target)
+        except OSError:
+            # 数据目录不可写时退回源文件，至少保证本次运行可用
+            target = source
+    elif not (os.path.isfile(target) and os.path.getsize(target) > 0):
+        return None
+
+    os.environ["REQUESTS_CA_BUNDLE"] = target
+    os.environ["CURL_CA_BUNDLE"] = target
+    os.environ["SSL_CERT_FILE"] = target
+    return target
