@@ -6212,11 +6212,16 @@ def run_image_backfill_task(
         topic_refresh: Dict[str, Tuple[Dict[str, str], str]] = {}
         refreshed_topic_count = 0
         deleted_skipped = 0
+        missing_skipped = 0
         blocked_streak = 0
         last_refresh_at = 0.0
 
         def resolve_image_url(topic_id: str, image_id: int, current_url: str) -> Tuple[str, str]:
-            """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。"""
+            """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。
+
+            刷新成功但话题里已没有这张图片时，URL 为空字符串、状态仍为成功，
+            调用方据此把图片记为“已不存在”而不是失败。
+            """
             nonlocal refreshed_topic_count, last_refresh_at
             if not topic_id:
                 return "", "deleted"
@@ -6233,8 +6238,7 @@ def run_image_backfill_task(
             urls, status = cached
             if status:
                 return "", status
-            fresh = urls.get(str(image_id), "")
-            return ("" if fresh == current_url else fresh), ""
+            return urls.get(str(image_id), ""), ""
 
         BATCH = 50
         for db_name, db_path in db_paths:
@@ -6287,13 +6291,14 @@ def run_image_backfill_task(
                                     raw = None
                         # 签名已过期的链接只会返回 403 占位图，直接走刷新，省掉两次无效请求
                         refresh_status = ""
+                        fresh_url = ""
                         if raw is None and not _image_url_expired(url):
                             fetched = image_blob_module.fetch_url(url, cookie=backfill_cookie)
                             if fetched:
                                 raw, content_type = fetched
                         if raw is None:
                             fresh_url, refresh_status = resolve_image_url(topic_id, image_id, url)
-                            if fresh_url:
+                            if fresh_url and fresh_url != url:
                                 image_blob_module.update_image_url(conn, image_id, fresh_url)
                                 fetched = image_blob_module.fetch_url(fresh_url, cookie=backfill_cookie)
                                 if fetched:
@@ -6305,6 +6310,11 @@ def run_image_backfill_task(
                         elif refresh_status == "deleted":
                             # 话题已删除：图片永久不可用，跳过而不计入失败/熔断
                             deleted_skipped += 1
+                            consecutive_failures = 0
+                            blocked_streak = 0
+                        elif refresh_status == "" and not fresh_url:
+                            # 话题还在但详情里已经没有这张图片：永久缺失，跳过而不计入失败
+                            missing_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
                         else:
@@ -6332,9 +6342,10 @@ def run_image_backfill_task(
                     if batch:
                         stats_result = image_blob_module.backfill_from_bytes(conn, batch)
                         stored += stats_result["stored"]
+                    skip_note = f"，跳过 {deleted_skipped + missing_skipped}" if (deleted_skipped or missing_skipped) else ""
                     add_task_log(
                         task_id,
-                        f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}",
+                        f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}{skip_note}",
                     )
                     if aborted_reason:
                         break
@@ -6353,17 +6364,20 @@ def run_image_backfill_task(
 
         refresh_note = f"，刷新 {refreshed_topic_count} 个话题链接" if refreshed_topic_count else ""
         deleted_note = f"，话题已删除跳过 {deleted_skipped}" if deleted_skipped else ""
+        missing_note = f"，图片已不存在跳过 {missing_skipped}" if missing_skipped else ""
         if aborted_reason:
             add_task_log(
                 task_id,
-                f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}{deleted_note}{refresh_note}）",
+                f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
+                f"{deleted_note}{missing_note}{refresh_note}）",
             )
             update_task(task_id, "failed", f"图片入库已中止：{aborted_reason}")
             return
 
         add_task_log(
             task_id,
-            f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}{deleted_note}{refresh_note}",
+            f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}"
+            f"{deleted_note}{missing_note}{refresh_note}",
         )
         update_task(task_id, "completed", f"图片入库完成：{stored} 张")
     except Exception as e:
