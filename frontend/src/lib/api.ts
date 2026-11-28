@@ -834,6 +834,11 @@ class ApiClient {
     return this.request(`/api/groups/${groupId}/images/backfill`, { method: 'POST' });
   }
 
+  // 重试已标记为不可恢复的图片：清零跳过标记后重新入库
+  async retrySkippedImages(groupId: string): Promise<{ message: string; cleared: number }> {
+    return this.request(`/api/groups/${groupId}/images/retry-skipped`, { method: 'POST' });
+  }
+
   // 清理已误入库的防盗链占位图
   async cleanPlaceholderBlobs(groupId: string): Promise<{ success: boolean; cleaned: Record<string, number>; total: number }> {
     return this.request(`/api/groups/${groupId}/images/clean-placeholders`, { method: 'POST' });

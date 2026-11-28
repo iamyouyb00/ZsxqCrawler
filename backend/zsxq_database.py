@@ -498,6 +498,51 @@ class ZSXQDatabase:
             traceback.print_exc()
             return False
 
+    def sync_existing_topic(self, topic_data: Dict[str, Any]) -> Dict[str, Any]:
+        """已入库话题的轻量同步：只刷新评论计数与图片元数据。
+
+        已入库话题不再重写正文/点赞等字段（同 id 直接跳过），只做三件事：
+        - 把 payload 里的 comments_count 落库，作为“评论是否增长”的判据；
+        - 导入 payload 内嵌的 show_comments（同一份响应里就有，零额外请求）；
+        - 按 payload 的图片列表 upsert，保证新增图片与过期签名链接跟随话题同步。
+
+        返回 {'found', 'comments_before', 'comments_after', 'comments_grew'}；
+        found=False 表示话题行已不存在（并发删除），调用方应回退到完整导入。
+        """
+        result: Dict[str, Any] = {
+            'found': False,
+            'comments_before': 0,
+            'comments_after': 0,
+            'comments_grew': False,
+        }
+        topic_id = topic_data.get('topic_id')
+        if not topic_id:
+            return result
+
+        self.cursor.execute('SELECT comments_count FROM topics WHERE topic_id = ?', (topic_id,))
+        row = self.cursor.fetchone()
+        if not row:
+            return result
+
+        before = int(row[0] or 0)
+        after = int(topic_data.get('comments_count') or 0)
+        result.update({
+            'found': True,
+            'comments_before': before,
+            'comments_after': after,
+            'comments_grew': after > before,
+        })
+
+        self.cursor.execute(
+            'UPDATE topics SET comments_count = ? WHERE topic_id = ?',
+            (after, topic_id),
+        )
+        show_comments = topic_data.get('show_comments')
+        if show_comments:
+            self._import_comments(topic_id, show_comments)
+        self._import_images(topic_id, topic_data)
+        return result
+
     def get_database_stats(self) -> Dict[str, Any]:
         """获取数据库统计信息"""
         stats = {}

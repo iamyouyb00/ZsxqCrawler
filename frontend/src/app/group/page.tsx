@@ -266,6 +266,7 @@ function GroupDetailPageContent() {
   const [cacheInfo, setCacheInfo] = useState<any>(null);
   const [blobStats, setBlobStats] = useState<Record<string, Record<string, number>> | null>(null);
   const [backfillingBlobs, setBackfillingBlobs] = useState(false);
+  const [retryingSkippedBlobs, setRetryingSkippedBlobs] = useState(false);
   const [repairingPlaceholders, setRepairingPlaceholders] = useState(false);
   const [clearingCache, setClearingCache] = useState(false);
   const [fileStatuses, setFileStatuses] = useState<Map<number, FileStatus>>(new Map());
@@ -1345,6 +1346,20 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       toast.error(error?.message || '启动图片入库失败');
     } finally {
       setBackfillingBlobs(false);
+    }
+  };
+
+  // 重试已标记不可恢复的图片（清零跳过标记后重新入库）
+  const handleRetrySkippedBlobs = async () => {
+    setRetryingSkippedBlobs(true);
+    try {
+      const result = await apiClient.retrySkippedImages(groupId.toString());
+      toast.success(result.message || '已重新启动图片入库');
+      setTimeout(() => void loadCacheInfo(), 3000);
+    } catch (error: any) {
+      toast.error(error?.message || '重试跳过图片失败');
+    } finally {
+      setRetryingSkippedBlobs(false);
     }
   };
 
@@ -2619,6 +2634,20 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   <p className="text-xs text-muted-foreground">
                     大图压缩为 WebP q90，压缩后仍超过 3MB 或动图会原样保存；图片列表不会读取二进制，不影响查询性能。
                   </p>
+                  <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    <div className="font-medium text-foreground">已跳过图片</div>
+                    <p>
+                      话题已删除、图片已不存在或连续抓取失败 3 次的图片会被标记为不可恢复，后续采集与自动入库都不再重复检测。如确认链接已恢复，可在此清零标记并重试一轮。
+                    </p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void handleRetrySkippedBlobs()}
+                      disabled={retryingSkippedBlobs}
+                    >
+                      {retryingSkippedBlobs ? '启动中...' : '重试跳过图片'}
+                    </Button>
+                  </div>
                   <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-900">
                     <div className="font-medium">防盗链占位图修复</div>
                     <p>

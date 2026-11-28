@@ -6119,8 +6119,8 @@ IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES = 20
 IMAGE_REFRESH_BLOCK_LIMIT = 6
 # 过期图片链接刷新的最小间隔（秒）：按话题粒度重新拉取详情，避免请求过密触发风控
 IMAGE_URL_REFRESH_INTERVAL = 0.6
-# 已确认不可恢复的图片多久后重新检查一次（天）：话题被恢复/重新采集后仍可自动补回
-IMAGE_SKIP_RETRY_DAYS = 7
+# 同一张图连续抓取失败多少次后标记为不可恢复（永久跳过），可在图片入库面板手动重试
+IMAGE_FAIL_MARK_LIMIT = 3
 
 
 def _image_url_expired(url: str) -> bool:
@@ -6216,21 +6216,22 @@ def run_image_backfill_task(
         deleted_skipped = 0
         missing_skipped = 0
         marked_unrecoverable = 0
+        marked_failed = 0
         blocked_streak = 0
         last_refresh_at = 0.0
-        # 已标记过不可恢复的图片在此时效内不再重复检查（仍保留过期后重试的机会）
+        # 已标记不可恢复的图片永久跳过，不再重复检测；需要重试时用“重试跳过图片”入口清零标记
         skipped_at = datetime.now().isoformat(timespec="seconds")
-        skip_before = (datetime.now() - timedelta(days=IMAGE_SKIP_RETRY_DAYS)).isoformat(timespec="seconds")
 
         def resolve_image_url(topic_id: str, image_id: int, current_url: str) -> Tuple[str, str]:
             """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。
 
             刷新成功但话题里已没有这张图片时，URL 为空字符串、状态仍为成功，
             调用方据此把图片记为“已不存在”而不是失败。
+            老库没有 topic_id 列时返回 no_topic，只能按普通失败重试，不能判定为永久缺失。
             """
             nonlocal refreshed_topic_count, last_refresh_at
             if not topic_id:
-                return "", "deleted"
+                return "", "no_topic"
             cached = topic_refresh.get(topic_id)
             if cached is None:
                 wait = IMAGE_URL_REFRESH_INTERVAL - (time.time() - last_refresh_at)
@@ -6264,13 +6265,13 @@ def run_image_backfill_task(
                         return
                     if topic_column:
                         pending = image_blob_module.list_pending_images_with_topic(
-                            conn, limit=BATCH, after_image_id=after_image_id, skip_before=skip_before
+                            conn, limit=BATCH, after_image_id=after_image_id, skip_marked=True
                         )
                     else:
                         pending = [
                             (image_id, url, "")
                             for image_id, url in image_blob_module.list_pending_images(
-                                conn, limit=BATCH, after_image_id=after_image_id, skip_before=skip_before
+                                conn, limit=BATCH, after_image_id=after_image_id, skip_marked=True
                             )
                         ]
                     if not pending:
@@ -6338,9 +6339,15 @@ def run_image_backfill_task(
                             failed += 1
                             consecutive_failures += 1
                             if refresh_status == "blocked":
+                                # 风控拦截与图片本身无关，不计入失败次数，下一轮继续尝试
                                 blocked_streak += 1
                             else:
                                 blocked_streak = 0
+                                # 同一张图连续失败达到阈值才标记永久跳过，偶发失败留给下轮
+                                if image_blob_module.mark_image_failure(
+                                    conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at
+                                ):
+                                    marked_failed += 1
                         processed += 1
                         if blocked_streak >= IMAGE_REFRESH_BLOCK_LIMIT:
                             aborted_reason = (
@@ -6382,9 +6389,10 @@ def run_image_backfill_task(
         refresh_note = f"，刷新 {refreshed_topic_count} 个话题链接" if refreshed_topic_count else ""
         deleted_note = f"，话题已删除跳过 {deleted_skipped}" if deleted_skipped else ""
         missing_note = f"，图片已不存在跳过 {missing_skipped}" if missing_skipped else ""
+        marked_total = marked_unrecoverable + marked_failed
         marked_note = (
-            f"，已标记不可恢复 {marked_unrecoverable} 张（{IMAGE_SKIP_RETRY_DAYS} 天后重试）"
-            if marked_unrecoverable
+            f"，已标记不可恢复 {marked_total} 张（后续不再重复检测，可手动重试）"
+            if marked_total
             else ""
         )
         if aborted_reason:
@@ -6411,6 +6419,31 @@ def run_image_backfill_task(
 # 图片入库任务防重：每个群组同时最多一个，避免采集频繁触发时堆叠线程
 _auto_backfill_lock = threading.Lock()
 _auto_backfill_active: set = set()
+
+
+def reset_image_skip_marks(group_id: str) -> int:
+    """清除三库 images 表的“不可恢复/永久跳过”标记，返回重置图片数。"""
+    path_manager = get_db_path_manager()
+    cleared = 0
+    for getter in (
+        path_manager.get_topics_db_path,
+        path_manager.get_files_db_path,
+        path_manager.get_columns_db_path,
+    ):
+        db_path = getter(group_id)
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            image_blob_module.migrate_images_columns(conn)
+            cleared += image_blob_module.clear_skip_marks(conn)
+        except sqlite3.Error:
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    return cleared
 
 
 def trigger_auto_image_backfill(
@@ -6629,6 +6662,24 @@ async def backfill_image_blobs(group_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建图片入库任务失败: {str(e)}")
+
+
+@app.post("/api/groups/{group_id}/images/retry-skipped")
+async def retry_skipped_images(group_id: str):
+    """清除“已跳过”标记并重新入库，用于手动重试历史判定不可恢复的图片。"""
+    try:
+        cleared = reset_image_skip_marks(group_id)
+        started = trigger_auto_image_backfill(group_id, label="手动重试跳过")
+        if not started:
+            raise HTTPException(status_code=409, detail="该群组已有图片入库任务在运行")
+        return {
+            "message": f"已重置 {cleared} 张图片的跳过标记，图片入库任务已创建",
+            "cleared": cleared,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"重试跳过图片失败: {str(e)}")
 
 
 @app.get("/api/cache/images/info/{group_id}")

@@ -9,7 +9,8 @@
 三库 images 表统一新增列（可空，兼容旧库）：
     image_data BLOB, content_type TEXT, image_hash TEXT, stored_hash TEXT,
     original_size INTEGER, stored_size INTEGER, compression TEXT,
-    oversized INTEGER, stored_at TIMESTAMP, blob_skip_at TEXT
+    oversized INTEGER, stored_at TIMESTAMP,
+    blob_skip_at TEXT（已判定不可恢复，永久跳过）, blob_fail_count INTEGER（连续失败次数）
 """
 
 from __future__ import annotations
@@ -46,8 +47,10 @@ BLOB_COLUMNS: Dict[str, str] = {
     "compression": "TEXT",
     "oversized": "INTEGER DEFAULT 0",
     "stored_at": "TIMESTAMP",
-    # 已确认不可恢复（话题已删除/图片已不存在）的时间，用于跳过重复检查
+    # 已确认不可恢复（话题已删除/图片已不存在/多次抓取失败）的时间，标记后永久跳过
     "blob_skip_at": "TEXT",
+    # 连续抓取失败次数，达到阈值才标记 blob_skip_at
+    "blob_fail_count": "INTEGER DEFAULT 0",
 }
 
 # 读取图片详情时必须排除的 BLOB 列（防止列表查询把二进制拉进内存）
@@ -289,15 +292,28 @@ def store_image(
         return False
     prepared = prepare_for_storage(raw, source_content_type)
     values = prepared.columns()
-    assignments = ", ".join(f"{key}=?" for key in values)
+    base_assignments = ", ".join(f"{key}=?" for key in values)
     params = list(values.values()) + [image_id]
+    # 入库成功即视为已恢复：同时清掉失败计数与“永久跳过”标记
     try:
         conn.execute(
-            f"UPDATE {table} SET {assignments} WHERE image_id=?",
+            f"UPDATE {table} SET {base_assignments}, "
+            f"blob_skip_at=NULL, blob_fail_count=0 WHERE image_id=?",
             params,
         )
         conn.commit()
         return True
+    except sqlite3.OperationalError:
+        # 旧库尚未迁移出 blob_skip_at/blob_fail_count 列：退回只写 BLOB 列
+        try:
+            conn.execute(
+                f"UPDATE {table} SET {base_assignments} WHERE image_id=?",
+                params,
+            )
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            return False
     except sqlite3.Error:
         return False
 
@@ -353,13 +369,13 @@ def list_pending_images(
     limit: int = 100,
     table: str = "images",
     after_image_id: int = 0,
-    skip_before: str = "",
+    skip_marked: bool = False,
 ) -> List[Tuple[int, str]]:
     """列出尚未入库且有原图 URL 的图片，供批量补入库使用。
 
     按 image_id 升序稳定分页。after_image_id 用于游标推进：调用方处理完一批后
     把最后一条 image_id 作为下一轮的起点，避免持续失败的图片被反复选中导致死循环。
-    ``skip_before`` 非空时，跳过在该时间点之后被标记为不可恢复的图片。
+    ``skip_marked=True`` 时排除已标记不可恢复（blob_skip_at 非空）的图片，即永久跳过。
     """
     where = [
         "image_data IS NULL",
@@ -368,9 +384,8 @@ def list_pending_images(
         f"{url_column} != ''",
     ]
     params: List[Any] = [after_image_id]
-    if skip_before:
-        where.append("(blob_skip_at IS NULL OR blob_skip_at < ?)")
-        params.append(skip_before)
+    if skip_marked:
+        where.append("blob_skip_at IS NULL")
     params.append(limit)
     try:
         return [
@@ -391,7 +406,7 @@ def list_pending_images_with_topic(
     limit: int = 100,
     after_image_id: int = 0,
     table: str = "images",
-    skip_before: str = "",
+    skip_marked: bool = False,
 ) -> List[Tuple[int, str, str]]:
     """列出尚未入库的图片并带出所属话题，返回 (image_id, url, topic_id)。
 
@@ -406,9 +421,8 @@ def list_pending_images_with_topic(
         "original_url != ''",
     ]
     params: List[Any] = [after_image_id]
-    if skip_before:
-        where.append("(blob_skip_at IS NULL OR blob_skip_at < ?)")
-        params.append(skip_before)
+    if skip_marked:
+        where.append("blob_skip_at IS NULL")
     params.append(limit)
     try:
         return [
@@ -431,7 +445,7 @@ def mark_images_unrecoverable(
     topic_id: str = "",
     table: str = "images",
 ) -> int:
-    """把确认取不到的图片标记为不可恢复（blob_skip_at），后续补齐时按时效跳过。
+    """把确认取不到的图片标记为不可恢复（blob_skip_at），后续补齐时永久跳过。
 
     传 topic_id 时批量标记该话题下所有待入库图片（话题已删除场景），
     传 image_id 时只标记单张（话题仍在但图片已不存在）。
@@ -452,6 +466,56 @@ def mark_images_unrecoverable(
                 f"WHERE image_id=? AND image_data IS NULL",
                 (skipped_at, image_id),
             )
+        conn.commit()
+        return cursor.rowcount or 0
+    except sqlite3.Error:
+        return 0
+
+
+def mark_image_failure(
+    conn: sqlite3.Connection,
+    image_id: int,
+    fail_limit: int,
+    skipped_at: str,
+    table: str = "images",
+) -> bool:
+    """记录一次抓取失败，连续失败达到 fail_limit 次后标记为永久跳过。
+
+    单次失败（网络抖动、偶发 403）不计入跳过，避免把可恢复的图片钉死；
+    返回 True 表示本次已写入 blob_skip_at。
+    """
+    if fail_limit <= 0 or not image_id:
+        return False
+    try:
+        conn.execute(
+            f"UPDATE {table} SET blob_fail_count = COALESCE(blob_fail_count, 0) + 1 "
+            f"WHERE image_id=? AND image_data IS NULL",
+            (image_id,),
+        )
+        row = conn.execute(
+            f"SELECT blob_fail_count FROM {table} WHERE image_id=?", (image_id,)
+        ).fetchone()
+        count = int(row[0] or 0) if row else 0
+        if count >= fail_limit:
+            conn.execute(
+                f"UPDATE {table} SET blob_skip_at=? WHERE image_id=? AND image_data IS NULL",
+                (skipped_at, image_id),
+            )
+            conn.commit()
+            return True
+        conn.commit()
+        return False
+    except sqlite3.Error:
+        return False
+
+
+def clear_skip_marks(conn: sqlite3.Connection, table: str = "images") -> int:
+    """清除“永久跳过”标记，供手动重试入口使用，返回重置行数。"""
+    try:
+        cursor = conn.execute(
+            f"UPDATE {table} SET blob_skip_at=NULL, blob_fail_count=0 "
+            f"WHERE blob_skip_at IS NOT NULL OR COALESCE(blob_fail_count, 0) > 0"
+        )
         conn.commit()
         return cursor.rowcount or 0
     except sqlite3.Error:

@@ -670,21 +670,32 @@ class ZSXQInteractiveCrawler:
 
         return None
     
-    def store_batch_data(self, data: Dict[str, Any]) -> Dict[str, int]:
-        """批量存储数据到数据库"""
+    def store_batch_data(self, data: Dict[str, Any], light_sync: bool = False) -> Dict[str, int]:
+        """批量存储数据到数据库。
+
+        light_sync=True 用于增量采集：已入库话题不再重复导入正文/点赞，
+        只同步评论计数与图片（新增图片、过期签名链接），评论数增长才补抓完整评论。
+        """
+        empty_stats = {
+            'new_topics': 0,
+            'updated_topics': 0,
+            'errors': 0,
+            'skipped_topics': 0,
+        }
+
         # 在数据存储前检查停止标志
         if self.is_stopped():
             self.log("🛑 数据存储前检测到停止信号")
-            return {'new_topics': 0, 'updated_topics': 0, 'errors': 0}
+            return empty_stats
 
         if not data or not data.get('succeeded'):
-            return {'new_topics': 0, 'updated_topics': 0, 'errors': 0}
+            return empty_stats
 
         topics = data.get('resp_data', {}).get('topics', [])
         if not topics:
-            return {'new_topics': 0, 'updated_topics': 0, 'errors': 0}
+            return empty_stats
 
-        stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0}
+        stats = dict(empty_stats)
 
         for topic_data in topics:
             # 在处理每个话题前检查停止标志
@@ -698,6 +709,33 @@ class ZSXQInteractiveCrawler:
                 # 检查是否已存在
                 self.db.cursor.execute('SELECT topic_id FROM topics WHERE topic_id = ?', (topic_id,))
                 exists = self.db.cursor.fetchone()
+
+                if exists and light_sync:
+                    synced = self.db.sync_existing_topic(topic_data)
+                    if not synced['found']:
+                        # 查询后话题行消失（并发删除）：退回完整导入
+                        self.db.import_topic_data(topic_data)
+                        stats['new_topics'] += 1
+                        continue
+
+                    comments_count = topic_data.get('comments_count', 0)
+                    if synced['comments_grew'] and comments_count > 8:
+                        self.log(
+                            f"📝 话题 {topic_id} 评论由 {synced['comments_before']} 增至 "
+                            f"{comments_count}，补抓完整评论..."
+                        )
+                        try:
+                            additional_comments = self.fetch_all_comments(topic_id, comments_count)
+                            if additional_comments:
+                                self.db.import_additional_comments(topic_id, additional_comments)
+                                self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
+                            else:
+                                self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
+                        except Exception as e:
+                            self.log(f"⚠️ 话题 {topic_id} 获取评论时出错: {e}")
+
+                    stats['skipped_topics'] += 1
+                    continue
 
                 # 导入数据
                 self.db.import_topic_data(topic_data)
@@ -1339,14 +1377,19 @@ class ZSXQInteractiveCrawler:
                     
                     # 判断是否需要停止
                     if existing_count == len(topics):
-                        # 整页话题已存在：仍需刷新内容（正文编辑、评论/点赞变化、新增图片等）
-                        self.log(f"   ♻️ 整页话题已存在，刷新这 {len(topics)} 个话题的内容...")
-                        refresh_stats = self.store_batch_data(data)
+                        # 整页已入库：跳过重复导入，只同步评论计数与图片（新增图片/过期链接）
+                        self.log(
+                            f"   ⏭️ 整页 {len(topics)} 个话题均已入库，跳过重复导入"
+                            f"（仅同步图片与评论计数）..."
+                        )
+                        refresh_stats = self.store_batch_data(data, light_sync=True)
                         total_stats['new_topics'] += refresh_stats['new_topics']
                         total_stats['updated_topics'] += refresh_stats['updated_topics']
                         total_stats['errors'] += refresh_stats['errors']
                         total_stats['pages'] += 1
-                        self.log(f"   💾 刷新完成: 更新{refresh_stats['updated_topics']}个话题")
+                        self.log(
+                            f"   💾 同步完成: 跳过入库 {refresh_stats['skipped_topics']} 个话题"
+                        )
                         self.log(f"\n🎉 获取最新记录完成总结:")
                         self.log(f"   📄 检查页数: {total_stats['pages']}")
                         self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
@@ -1369,9 +1412,9 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   💾 整页存储: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
                     
                     else:
-                        # 部分话题是新的：整页重新导入，确保已存在话题的内容变化也同步
-                        self.log(f"   💾 部分存储: 刷新全部{len(topics)}个话题（新增{len(new_topics_list)}个）")
-                        page_stats = self.store_batch_data(data)
+                        # 部分话题是新的：新话题完整入库，已存在话题只同步图片/评论计数
+                        self.log(f"   💾 部分存储: 新增{len(new_topics_list)}个，其余{existing_count}个跳过重复导入")
+                        page_stats = self.store_batch_data(data, light_sync=True)
                         self.log(f"   💾 存储结果: 新增{page_stats['new_topics']}, 更新{page_stats['updated_topics']}")
                         total_stats['new_topics'] += page_stats['new_topics']
                         total_stats['updated_topics'] += page_stats['updated_topics']
