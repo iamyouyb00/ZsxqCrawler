@@ -26,6 +26,7 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 from .zsxq_file_database import ZSXQFileDatabase
+from .crawl_pacing import CrawlPacer, load_crawl_settings
 from .zsxq_request_profiles import (
     build_zsxq_file_stream_headers,
     build_zsxq_mobile_headers,
@@ -194,10 +195,11 @@ class ZSXQFileDownloader:
         self.stop_check_func = None
         self.stop_flag = False  # 本地停止标志
 
-        # 反检测设置
+        # 反检测设置：请求间隔取自系统设置（config.toml [crawl]），见 _crawl_pacing()
         self.min_delay = 2.0  # 最小延迟（秒）
         self.max_delay = 5.0  # 最大延迟（秒）
         self.long_delay_interval = 5  # 每N个文件进行长休眠
+        self._crawl_pacer: Optional[CrawlPacer] = None
 
         # 统计
         self.request_count = 0
@@ -376,12 +378,31 @@ class ZSXQFileDownloader:
 
         return headers
 
+    def _crawl_pacing(self) -> CrawlPacer:
+        """文件列表采集的节奏器：每次调用都重新读取系统设置，改配置后无需重启。"""
+        settings = load_crawl_settings()
+        pacer = self._crawl_pacer
+        if pacer is None or pacer.settings != settings:
+            pacer = CrawlPacer(settings)
+            self._crawl_pacer = pacer
+            self.min_delay = pacer.interval_min
+            self.max_delay = pacer.interval_max
+        return pacer
+
     def smart_delay(self):
-        """智能延迟"""
-        delay = random.uniform(self.min_delay, self.max_delay)
+        """按系统设置（config.toml [crawl]）等待；请求数满一批后长休眠。"""
+        pacer = self._crawl_pacing()
+        delay = pacer.next_delay()
         if self.debug_mode:
             print(f"   ⏱️ 延迟 {delay:.1f}秒")
         time.sleep(delay)
+        if pacer.should_long_sleep():
+            long_delay = pacer.long_sleep_delay()
+            print(
+                f"🛌 文件采集长休眠: {long_delay:.0f}秒 ({long_delay/60:.1f}分钟) "
+                f"[系统设置，已请求 {pacer.request_count} 次]"
+            )
+            time.sleep(long_delay)
 
     def download_delay(self):
         """下载间隔延迟"""
@@ -849,7 +870,7 @@ class ZSXQFileDownloader:
             if next_index and should_continue:
                 current_index = next_index
                 self.log(f"📄 准备获取下一页: {next_index}")
-                time.sleep(2)  # 页面间短暂延迟
+                # 翻页请求间隔由 fetch_file_list 内的 smart_delay() 按系统设置节流
             else:
                 break
 
@@ -953,8 +974,7 @@ class ZSXQFileDownloader:
                 # 准备下一页
                 if next_index:
                     current_index = next_index
-                    # 页面间短暂延迟
-                    time.sleep(random.uniform(2, 5))
+                    # 页间隔已由 smart_delay() 按系统设置节流，这里不再额外等待
                 else:
                     break
 
@@ -1227,8 +1247,7 @@ class ZSXQFileDownloader:
                 if next_index:
                     current_index = next_index
                     self.log(f"   ⏭️ 下一页时间戳: {current_index}")
-                    # 页面间短暂延迟
-                    time.sleep(random.uniform(2, 5))
+                    # 页间隔已由 smart_delay() 按系统设置节流，这里不再额外等待
                 else:
                     self.log("📭 已到达最后一页")
                     break

@@ -438,6 +438,86 @@ def list_pending_images_with_topic(
         return []
 
 
+def has_table(conn: sqlite3.Connection, name: str) -> bool:
+    """判断库里是否存在指定表（文件库/专栏库不一定有 topics 表）。"""
+    try:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.Error:
+        return False
+
+
+def has_column(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    """判断表是否有指定列。"""
+    try:
+        return any(row[1] == column for row in conn.execute(f"PRAGMA table_info({table})"))
+    except sqlite3.Error:
+        return False
+
+
+def list_pending_images_recent(
+    conn: sqlite3.Connection,
+    limit: int = 50,
+    after_create_time: str = "",
+    after_image_id: int = 0,
+    table: str = "images",
+    skip_marked: bool = True,
+) -> List[Tuple[int, str, str, str]]:
+    """按话题创建时间倒序取待入库图片（新话题优先），返回 (image_id, url, topic_id, create_time)。
+
+    image_id 并非时间序（知识星球的 id 区间与时间无关），按它升序会让新话题图片
+    永远排在数千张历史死链之后。这里改为按所属话题的 create_time 倒序，
+    以 (create_time, image_id) 作为游标稳定翻页；没有 topics 表或没有该列时
+    退化为 image_id 倒序（仍是「尽量新」的顺序）。
+    """
+    where = ["i.image_data IS NULL", "i.original_url IS NOT NULL", "i.original_url != ''"]
+    if skip_marked:
+        where.append("i.blob_skip_at IS NULL")
+
+    use_topic_time = (
+        has_table(conn, "topics")
+        and has_table(conn, table)
+        and has_column(conn, "topics", "create_time")
+    )
+    topic_expr = "COALESCE(i.topic_id, '')" if has_column(conn, table, "topic_id") else "''"
+
+    params: List[Any] = []
+    if use_topic_time:
+        select = (
+            f"SELECT i.image_id, i.original_url, {topic_expr}, "
+            f"COALESCE(t.create_time, '') FROM {table} i "
+            f"LEFT JOIN topics t ON t.topic_id = i.topic_id"
+        )
+        if after_create_time:
+            where.append(
+                "(COALESCE(t.create_time,'') < ? OR "
+                "(COALESCE(t.create_time,'') = ? AND i.image_id < ?))"
+            )
+            params.extend([after_create_time, after_create_time, after_image_id])
+        order = "ORDER BY COALESCE(t.create_time,'') DESC, i.image_id DESC"
+    else:
+        select = f"SELECT i.image_id, i.original_url, {topic_expr}, '' FROM {table} i"
+        if after_image_id:
+            where.append("i.image_id < ?")
+            params.append(after_image_id)
+        order = "ORDER BY i.image_id DESC"
+
+    params.append(limit)
+    try:
+        return [
+            (int(row[0]), str(row[1] or ""), str(row[2] or ""), str(row[3] or ""))
+            for row in conn.execute(
+                f"{select} WHERE {' AND '.join(where)} {order} LIMIT ?", params
+            )
+        ]
+    except sqlite3.Error:
+        return []
+
+
 def mark_images_unrecoverable(
     conn: sqlite3.Connection,
     skipped_at: str,

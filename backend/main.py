@@ -58,6 +58,12 @@ if project_root not in sys.path:
 
 # 导入现有的业务逻辑模块
 from .zsxq_interactive_crawler import ZSXQInteractiveCrawler, load_config
+from .crawl_pacing import (
+    CRAWL_SETTING_DEFAULTS,
+    CRAWL_SETTING_LIMITS,
+    CrawlPacer,
+    load_crawl_settings,
+)
 from .zsxq_database import ZSXQDatabase
 from .zsxq_file_database import ZSXQFileDatabase
 from .db_path_manager import get_db_path_manager
@@ -6113,14 +6119,28 @@ async def get_image_blob_stats(group_id: str):
         raise HTTPException(status_code=500, detail=f"统计图片入库失败: {str(e)}")
 
 
-# 图片入库连续失败熔断：链接大量过期/被风控时及时中止，避免长时间占用任务槽
+# 单次运行内连续失败/风控达到阈值后先冷却，再继续（不再整任务中止）
 IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES = 20
-# 连续多少个话题的链接刷新被风控拦截后中止（code 1059，继续请求只会加重风控）
+# 连续多少个话题的链接刷新被风控拦截后进入冷却（code 1059，继续请求只会加重风控）
 IMAGE_REFRESH_BLOCK_LIMIT = 6
-# 过期图片链接刷新的最小间隔（秒）：按话题粒度重新拉取详情，避免请求过密触发风控
-IMAGE_URL_REFRESH_INTERVAL = 0.6
 # 同一张图连续抓取失败多少次后标记为不可恢复（永久跳过），可在图片入库面板手动重试
 IMAGE_FAIL_MARK_LIMIT = 3
+# 单次运行最多冷却几次：超过则保留进度正常结束，等下一次任务继续
+IMAGE_BACKFILL_MAX_COOLDOWNS = 3
+# 采集后自动触发的单次入库上限（张）：配合系统设置的间隔，避免一次跑几小时又被风控打断
+IMAGE_AUTO_BACKFILL_LIMIT = 300
+
+
+def _interruptible_sleep(task_id: str, seconds: float) -> bool:
+    """可被任务停止打断的等待；返回 False 表示任务已停止。"""
+    deadline = time.time() + max(float(seconds), 0.0)
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return True
+        if is_task_stopped(task_id):
+            return False
+        time.sleep(min(0.5, remaining))
 
 
 def _image_url_expired(url: str) -> bool:
@@ -6193,7 +6213,8 @@ def run_image_backfill_task(
     stored = 0
     failed = 0
     consecutive_failures = 0
-    aborted_reason = ""
+    cooldowns = 0
+    stop_reason = ""
     try:
         update_task(task_id, "running", "开始图片入库")
         path_manager = get_db_path_manager()
@@ -6210,6 +6231,25 @@ def run_image_backfill_task(
             ("columns", path_manager.get_columns_db_path(group_id)),
         ]
 
+        # 请求节奏跟随系统设置（config.toml [crawl]）：每次请求等待、每满一批长休眠
+        pacing = CrawlPacer(load_crawl_settings(load_config))
+        add_task_log(task_id, f"⏱️ 按系统设置节流：{pacing.describe()}")
+
+        def wait_between_requests() -> bool:
+            """按系统设置等待一次请求间隔；返回 False 表示任务已停止。"""
+            if not _interruptible_sleep(task_id, pacing.next_delay()):
+                return False
+            if pacing.should_long_sleep():
+                long_delay = pacing.long_sleep_delay()
+                add_task_log(
+                    task_id,
+                    f"🛌 已请求 {pacing.request_count} 次，按系统设置长休眠 "
+                    f"{long_delay/60:.1f} 分钟",
+                )
+                if not _interruptible_sleep(task_id, long_delay):
+                    return False
+            return True
+
         # 话题级刷新缓存：同一话题的多张图片只请求一次详情；失败的话题本次不再重试
         topic_refresh: Dict[str, Tuple[Dict[str, str], str]] = {}
         refreshed_topic_count = 0
@@ -6218,7 +6258,6 @@ def run_image_backfill_task(
         marked_unrecoverable = 0
         marked_failed = 0
         blocked_streak = 0
-        last_refresh_at = 0.0
         # 已标记不可恢复的图片永久跳过，不再重复检测；需要重试时用“重试跳过图片”入口清零标记
         skipped_at = datetime.now().isoformat(timespec="seconds")
 
@@ -6229,16 +6268,14 @@ def run_image_backfill_task(
             调用方据此把图片记为“已不存在”而不是失败。
             老库没有 topic_id 列时返回 no_topic，只能按普通失败重试，不能判定为永久缺失。
             """
-            nonlocal refreshed_topic_count, last_refresh_at
+            nonlocal refreshed_topic_count
             if not topic_id:
                 return "", "no_topic"
             cached = topic_refresh.get(topic_id)
             if cached is None:
-                wait = IMAGE_URL_REFRESH_INTERVAL - (time.time() - last_refresh_at)
-                if wait > 0:
-                    time.sleep(wait)
+                if not wait_between_requests():
+                    return "", "stopped"
                 cached = _fetch_topic_image_urls(topic_id, backfill_cookie or "")
-                last_refresh_at = time.time()
                 if cached[1] == "":
                     refreshed_topic_count += 1
                 topic_refresh[topic_id] = cached
@@ -6255,30 +6292,27 @@ def run_image_backfill_task(
             try:
                 conn = sqlite3.connect(db_path, check_same_thread=False)
                 image_blob_module.migrate_images_columns(conn)
-                topic_column = image_blob_module.has_topic_column(conn)
-                # 用 image_id 游标推进：即使某批图片持续失败也不会被反复选中，
-                # 保证任务一定能遍历完当前库并正常结束、释放群锁。
+                # 按话题创建时间倒序（新话题优先）取待入库，游标为 (create_time, image_id)；
+                # 即使某批图片持续失败也不会被反复选中，遍历完即结束并释放群锁。
+                after_create_time = ""
                 after_image_id = 0
                 while True:
                     if is_task_stopped(task_id):
                         add_task_log(task_id, "🛑 图片入库任务已停止")
                         return
-                    if topic_column:
-                        pending = image_blob_module.list_pending_images_with_topic(
-                            conn, limit=BATCH, after_image_id=after_image_id, skip_marked=True
-                        )
-                    else:
-                        pending = [
-                            (image_id, url, "")
-                            for image_id, url in image_blob_module.list_pending_images(
-                                conn, limit=BATCH, after_image_id=after_image_id, skip_marked=True
-                            )
-                        ]
+                    pending = image_blob_module.list_pending_images_recent(
+                        conn,
+                        limit=BATCH,
+                        after_create_time=after_create_time,
+                        after_image_id=after_image_id,
+                        skip_marked=True,
+                    )
                     if not pending:
                         break
                     batch = []
-                    for image_id, url, topic_id in pending:
-                        after_image_id = max(after_image_id, image_id)
+                    for image_id, url, topic_id, create_time in pending:
+                        after_image_id = image_id
+                        after_create_time = create_time
                         if is_task_stopped(task_id):
                             break
                         raw = None
@@ -6300,13 +6334,22 @@ def run_image_backfill_task(
                         refresh_status = ""
                         fresh_url = ""
                         if raw is None and not _image_url_expired(url):
+                            if not wait_between_requests():
+                                add_task_log(task_id, "🛑 图片入库任务已停止")
+                                return
                             fetched = image_blob_module.fetch_url(url, cookie=backfill_cookie)
                             if fetched:
                                 raw, content_type = fetched
                         if raw is None:
                             fresh_url, refresh_status = resolve_image_url(topic_id, image_id, url)
+                            if refresh_status == "stopped":
+                                add_task_log(task_id, "🛑 图片入库任务已停止")
+                                return
                             if fresh_url and fresh_url != url:
                                 image_blob_module.update_image_url(conn, image_id, fresh_url)
+                                if not wait_between_requests():
+                                    add_task_log(task_id, "🛑 图片入库任务已停止")
+                                    return
                                 fetched = image_blob_module.fetch_url(fresh_url, cookie=backfill_cookie)
                                 if fetched:
                                     raw, content_type = fetched
@@ -6350,17 +6393,37 @@ def run_image_backfill_task(
                                     marked_failed += 1
                         processed += 1
                         if blocked_streak >= IMAGE_REFRESH_BLOCK_LIMIT:
-                            aborted_reason = (
-                                f"连续 {blocked_streak} 个话题的图片链接刷新被风控拦截（code 1059），"
-                                "已自动中止本次图片入库，建议稍后重试"
+                            # 风控不是“这张图坏了”，冷却后继续，不丢弃整轮进度
+                            cooldowns += 1
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 连续 {blocked_streak} 个话题的链接刷新被风控拦截（code 1059），"
+                                f"按系统设置长休眠后继续（第 {cooldowns}/{IMAGE_BACKFILL_MAX_COOLDOWNS} 次）",
                             )
-                            break
+                            blocked_streak = 0
+                            consecutive_failures = 0
+                            if cooldowns >= IMAGE_BACKFILL_MAX_COOLDOWNS:
+                                stop_reason = "风控持续拦截，本次先到这里，剩余留待下次"
+                                break
+                            if not _interruptible_sleep(task_id, pacing.long_sleep_delay()):
+                                add_task_log(task_id, "🛑 图片入库任务已停止")
+                                return
+                            continue
                         if consecutive_failures >= IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES:
-                            aborted_reason = (
-                                f"连续 {consecutive_failures} 张图片抓取失败（链接刷新后仍不可用），"
-                                "已自动中止本次图片入库，建议稍后重试"
+                            cooldowns += 1
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 连续 {consecutive_failures} 张图片抓取失败，"
+                                f"按系统设置长休眠后继续（第 {cooldowns}/{IMAGE_BACKFILL_MAX_COOLDOWNS} 次）",
                             )
-                            break
+                            consecutive_failures = 0
+                            if cooldowns >= IMAGE_BACKFILL_MAX_COOLDOWNS:
+                                stop_reason = "连续抓取失败较多，本次先到这里，剩余留待下次"
+                                break
+                            if not _interruptible_sleep(task_id, pacing.long_sleep_delay()):
+                                add_task_log(task_id, "🛑 图片入库任务已停止")
+                                return
+                            continue
                         if limit and processed >= limit:
                             break
                     if batch:
@@ -6371,7 +6434,7 @@ def run_image_backfill_task(
                         task_id,
                         f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}{skip_note}",
                     )
-                    if aborted_reason:
+                    if stop_reason:
                         break
                     if limit and processed >= limit:
                         break
@@ -6381,7 +6444,7 @@ def run_image_backfill_task(
             finally:
                 if conn is not None:
                     conn.close()
-            if aborted_reason:
+            if stop_reason:
                 break
             if limit and processed >= limit:
                 break
@@ -6395,18 +6458,21 @@ def run_image_backfill_task(
             if marked_total
             else ""
         )
-        if aborted_reason:
+        limit_note = f"，本次上限 {limit} 张" if limit and processed >= limit else ""
+        if stop_reason:
             add_task_log(
                 task_id,
-                f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
-                f"{deleted_note}{missing_note}{marked_note}{refresh_note}）",
+                f"⏸️ {stop_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
+                f"{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}）",
             )
-            update_task(task_id, "failed", f"图片入库已中止：{aborted_reason}")
+            update_task(task_id, "completed", f"图片入库暂停：本次入库 {stored} 张，剩余留待下次")
             return
 
+        reached_limit = bool(limit) and processed >= limit
         add_task_log(
             task_id,
-            f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}"
+            f"{'⏸️ 已达本次上限，剩余留待下次' if reached_limit else '✅ 图片入库完成'}"
+            f"：处理 {processed}，入库 {stored}，失败 {failed}"
             f"{deleted_note}{missing_note}{marked_note}{refresh_note}",
         )
         update_task(task_id, "completed", f"图片入库完成：{stored} 张")
@@ -6451,8 +6517,15 @@ def trigger_auto_image_backfill(
     source_task_id: str = "",
     log_callback=None,
     label: str = "采集后自动",
+    limit: Optional[int] = None,
 ) -> Optional[str]:
-    """在独立线程触发图片入库；该群已有入库任务在跑时跳过。返回任务ID或None。"""
+    """在独立线程触发图片入库；该群已有入库任务在跑时跳过。返回任务ID或None。
+
+    limit 为单次处理上限（张）：自动触发默认走 IMAGE_AUTO_BACKFILL_LIMIT，
+    手动触发传 0 表示不限量、按系统设置的节奏一直跑到遍历完。
+    """
+    if limit is None:
+        limit = IMAGE_AUTO_BACKFILL_LIMIT
     with _auto_backfill_lock:
         if group_id in _auto_backfill_active:
             return None
@@ -6468,7 +6541,7 @@ def trigger_auto_image_backfill(
         try:
             task_id = create_task("image_backfill", f"图片入库 ({group_id}，{label})", group_id)
             emit(f"🖼️ {label}启动图片入库任务: {task_id}")
-            run_image_backfill_task(task_id, group_id, True, 0)
+            run_image_backfill_task(task_id, group_id, True, limit)
         finally:
             with _auto_backfill_lock:
                 _auto_backfill_active.discard(group_id)
@@ -6654,7 +6727,7 @@ async def repair_placeholder_blobs(group_id: str, limit: int = 0):
 async def backfill_image_blobs(group_id: str):
     """启动把群组历史图片补入数据库的后台任务。"""
     try:
-        started = trigger_auto_image_backfill(group_id, label="手动")
+        started = trigger_auto_image_backfill(group_id, label="手动", limit=0)
         if not started:
             raise HTTPException(status_code=409, detail="该群组已有图片入库任务在运行")
         return {"message": "图片入库任务已创建"}
@@ -6669,7 +6742,7 @@ async def retry_skipped_images(group_id: str):
     """清除“已跳过”标记并重新入库，用于手动重试历史判定不可恢复的图片。"""
     try:
         cleared = reset_image_skip_marks(group_id)
-        started = trigger_auto_image_backfill(group_id, label="手动重试跳过")
+        started = trigger_auto_image_backfill(group_id, label="手动重试跳过", limit=0)
         if not started:
             raise HTTPException(status_code=409, detail="该群组已有图片入库任务在运行")
         return {
@@ -6778,14 +6851,17 @@ async def get_local_video(group_id: str, video_path: str):
         raise HTTPException(status_code=500, detail=f"获取视频失败: {str(e)}")
 
 
-_DEFAULT_CRAWL_SETTINGS = {
-    "crawl_interval_min": 2.0,
-    "crawl_interval_max": 5.0,
-    "long_sleep_interval_min": 180.0,
-    "long_sleep_interval_max": 300.0,
-    "pages_per_batch": 15,
-    # 增量采集的轻量同步窗口（天）：更早的已入库话题不再同步图片/评论计数
-    "light_sync_days": 5,
+# 与 backend/crawl_pacing.py 共用同一份默认值，避免面板与实际节奏不一致
+_DEFAULT_CRAWL_SETTINGS = dict(CRAWL_SETTING_DEFAULTS)
+
+# 采集设置字段的中文名；取值范围统一取自 CRAWL_SETTING_LIMITS
+_CRAWL_SETTING_LABELS = {
+    "crawl_interval_min": "最小爬取间隔（秒）",
+    "crawl_interval_max": "最大爬取间隔（秒）",
+    "long_sleep_interval_min": "最小长休眠（秒）",
+    "long_sleep_interval_max": "最大长休眠（秒）",
+    "pages_per_batch": "每批页数",
+    "light_sync_days": "轻量同步天数",
 }
 
 
@@ -6820,18 +6896,16 @@ async def update_crawl_settings(settings: dict):
             except (TypeError, ValueError):
                 raise HTTPException(status_code=400, detail=f"{key} 不是有效数值")
 
-        if values["crawl_interval_min"] < 0.1 or values["crawl_interval_max"] > 60:
-            raise HTTPException(status_code=400, detail="爬取间隔需在 0.1~60 秒之间")
+        for key, (low, high) in CRAWL_SETTING_LIMITS.items():
+            if not low <= values[key] <= high:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{_CRAWL_SETTING_LABELS[key]}需在 {low:g}~{high:g} 之间",
+                )
         if values["crawl_interval_min"] >= values["crawl_interval_max"]:
             raise HTTPException(status_code=400, detail="最小爬取间隔必须小于最大爬取间隔")
-        if values["long_sleep_interval_min"] < 60 or values["long_sleep_interval_max"] > 7200:
-            raise HTTPException(status_code=400, detail="长休眠时间需在 60~7200 秒之间")
         if values["long_sleep_interval_min"] >= values["long_sleep_interval_max"]:
             raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
-        if values["pages_per_batch"] < 5 or values["pages_per_batch"] > 50:
-            raise HTTPException(status_code=400, detail="每批页数需在 5~50 之间")
-        if values["light_sync_days"] < 1 or values["light_sync_days"] > 365:
-            raise HTTPException(status_code=400, detail="轻量同步天数需在 1~365 之间")
 
         config_path = _get_writable_config_path()
         config_content = _read_config_text(config_path)

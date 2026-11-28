@@ -49,7 +49,7 @@ export default function SettingsPage() {
         <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Activity className="h-4 w-4" />采集设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数与轻量同步窗口，保存后写入配置。</p>
+            <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数与轻量同步窗口，保存后写入配置；话题、评论、文件与图片入库都按这里的节奏请求。</p>
             <Button variant="outline" onClick={() => setCrawlOpen(true)}>编辑采集设置</Button>
           </CardContent>
         </Card>

@@ -13,6 +13,11 @@ from .zsxq_database import ZSXQDatabase
 from .zsxq_file_downloader import ZSXQFileDownloader
 from .db_path_manager import get_db_path_manager
 from .logger_config import log_error, log_info, log_warning
+from .crawl_pacing import (
+    CRAWL_SETTING_DEFAULTS,
+    CRAWL_SETTING_LIMITS,
+    load_crawl_settings,
+)
 from .zsxq_retry import (
     ensure_global_max_retries,
     is_global_retry_code,
@@ -60,13 +65,16 @@ class ZSXQInteractiveCrawler:
         self.base_url = "https://api.zsxq.com"
         self.api_endpoint = f"/v2/groups/{group_id}/topics"
 
-        # 反检测配置
+        # 反检测配置：默认值取自 config.toml 的 [crawl]，与「系统设置 → 采集设置」一致
         self.request_count = 0
         self.page_count = 0  # 成功处理的页面数
         self.last_request_time = 0
-        self.min_delay = 2.0  # 最小延迟
-        self.max_delay = 5.0  # 最大延迟
-        self.long_delay_interval = 15  # 每15个页面进行长延迟
+        self.crawl_settings = load_crawl_settings(load_config)
+        self.min_delay = float(self.crawl_settings["crawl_interval_min"])  # 最小延迟
+        self.max_delay = float(self.crawl_settings["crawl_interval_max"])  # 最大延迟
+        self.long_delay_min = float(self.crawl_settings["long_sleep_interval_min"])
+        self.long_delay_max = float(self.crawl_settings["long_sleep_interval_max"])
+        self.long_delay_interval = int(self.crawl_settings["pages_per_batch"])  # 每 N 页长休眠
         self.debug_mode = False  # 调试模式
         self.timestamp_offset_ms = 1  # 时间戳减去的毫秒数
 
@@ -81,6 +89,10 @@ class ZSXQInteractiveCrawler:
         self.log(f"🚀 知识星球交互式采集器初始化完成")
         self.log(f"📊 目标群组: {group_id}")
         self.log(f"💾 数据库: {db_path}")
+        self.log(
+            f"⏱️ 请求节奏（系统设置）: {self.min_delay:g}-{self.max_delay:g} 秒/次，"
+            f"每 {self.long_delay_interval} 页长休眠 {self.long_delay_min/60:.1f}-{self.long_delay_max/60:.1f} 分钟"
+        )
 
         # 显示当前数据库状态
         self.show_database_status()
@@ -293,11 +305,8 @@ class ZSXQInteractiveCrawler:
                 delay = random.uniform(min_delay, max_delay)
             self.log(f"⏱️ 页面间隔: {delay:.2f}秒 [自定义范围: {min_delay}-{max_delay}秒]")
         else:
-            # 使用默认间隔
-            if is_historical:
-                delay = random.uniform(self.min_delay + 1.0, self.max_delay + 2.0)  # 历史爬取稍长
-            else:
-                delay = random.uniform(self.min_delay, self.max_delay)
+            # 使用系统设置（config.toml [crawl]）的区间，历史与增量一致，避免超出面板上限
+            delay = random.uniform(self.min_delay, self.max_delay)
             if self.debug_mode:
                 self.log(f"   ⏱️ 延迟: {delay:.2f}秒 (请求#{self.request_count})")
 
@@ -323,8 +332,11 @@ class ZSXQInteractiveCrawler:
                 long_delay = random.uniform(self.custom_long_delay_min, self.custom_long_delay_max)
                 self.log(f"🛌 长休眠开始: {long_delay:.1f}秒 ({long_delay/60:.1f}分钟) [自定义范围: {self.custom_long_delay_min/60:.1f}-{self.custom_long_delay_max/60:.1f}分钟]")
             else:
-                long_delay = random.uniform(180, 300)  # 3-5分钟长休眠
-                self.log(f"🛌 长休眠开始: {long_delay:.1f}秒 ({long_delay/60:.1f}分钟) [默认范围: 3-5分钟]")
+                long_delay = random.uniform(self.long_delay_min, self.long_delay_max)
+                self.log(
+                    f"🛌 长休眠开始: {long_delay:.1f}秒 ({long_delay/60:.1f}分钟) "
+                    f"[系统设置: {self.long_delay_min/60:.1f}-{self.long_delay_max/60:.1f}分钟]"
+                )
 
             start_time = datetime.datetime.now()
             end_time = start_time + datetime.timedelta(seconds=long_delay)
@@ -479,8 +491,8 @@ class ZSXQInteractiveCrawler:
 
             page += 1
 
-            # 添加延迟避免请求过快
-            time.sleep(1)
+            # 评论翻页间隔跟随系统设置（config.toml [crawl]）
+            self.smart_delay()
 
         return all_comments
 
@@ -1812,8 +1824,8 @@ def load_config():
 
 
 # 轻量同步窗口默认天数：超出窗口的已入库话题不再同步（正文/图片/评论计数都不动）
-DEFAULT_LIGHT_SYNC_DAYS = 5
-LIGHT_SYNC_DAYS_RANGE = (1, 365)
+DEFAULT_LIGHT_SYNC_DAYS = int(CRAWL_SETTING_DEFAULTS["light_sync_days"])
+LIGHT_SYNC_DAYS_RANGE = CRAWL_SETTING_LIMITS["light_sync_days"]
 
 
 def get_light_sync_days(default: int = DEFAULT_LIGHT_SYNC_DAYS) -> int:
@@ -1821,14 +1833,11 @@ def get_light_sync_days(default: int = DEFAULT_LIGHT_SYNC_DAYS) -> int:
 
     未配置、无法解析或超出 1~365 时回退到默认 5 天；读取失败不影响采集。
     """
+    settings = load_crawl_settings(load_config)
     try:
-        config = load_config() or {}
-        raw = (config.get('crawl') or {}).get('light_sync_days', default)
-        days = int(raw)
-    except (TypeError, ValueError):
+        return int(settings["light_sync_days"])
+    except (KeyError, TypeError, ValueError):
         return default
-    low, high = LIGHT_SYNC_DAYS_RANGE
-    return days if low <= days <= high else default
 
 
 def main():
