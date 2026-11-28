@@ -372,6 +372,56 @@ def list_pending_images(
         return []
 
 
+def list_pending_images_with_topic(
+    conn: sqlite3.Connection,
+    limit: int = 100,
+    after_image_id: int = 0,
+    table: str = "images",
+) -> List[Tuple[int, str, str]]:
+    """列出尚未入库的图片并带出所属话题，返回 (image_id, url, topic_id)。
+
+    与 list_pending_images 分页规则一致；额外的 topic_id 供调用方在图片链接
+    过期（知识星球签名 URL 的 e 参数过期）时重新拉取话题详情刷新链接。
+    表结构没有 topic_id 列时返回空列表，由调用方回退到旧查询。
+    """
+    try:
+        return [
+            (int(row[0]), str(row[1] or ""), str(row[2] or ""))
+            for row in conn.execute(
+                f"SELECT image_id, original_url, topic_id FROM {table} "
+                f"WHERE image_data IS NULL AND image_id > ? "
+                f"AND original_url IS NOT NULL AND original_url != '' "
+                f"ORDER BY image_id ASC LIMIT ?",
+                (after_image_id, limit),
+            )
+        ]
+    except sqlite3.Error:
+        return []
+
+
+def has_topic_column(conn: sqlite3.Connection, table: str = "images") -> bool:
+    """判断图片表是否存在 topic_id 列，用于选择带话题的待入库查询。"""
+    try:
+        return any(row[1] == "topic_id" for row in conn.execute(f"PRAGMA table_info({table})"))
+    except sqlite3.Error:
+        return False
+
+
+def update_image_url(conn: sqlite3.Connection, image_id: int, url: str, table: str = "images") -> bool:
+    """把图片的原图 URL 更新为最新链接（刷新过期签名）。"""
+    if not url:
+        return False
+    try:
+        cursor = conn.execute(
+            f"UPDATE {table} SET original_url=? WHERE image_id=?",
+            (url, image_id),
+        )
+        conn.commit()
+        return cursor.rowcount > 0
+    except sqlite3.Error:
+        return False
+
+
 def find_image_ids_by_url(conn: sqlite3.Connection, url: str, table: str = "images") -> List[int]:
     """按 URL（original/large/thumbnail 任一）查找尚未入库的图片 ID。"""
     if not url:

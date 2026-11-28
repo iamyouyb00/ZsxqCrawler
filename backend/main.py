@@ -15,7 +15,7 @@ import sqlite3
 import tempfile
 import threading
 import zipfile
-from typing import Dict, Any, Optional, List, Literal
+from typing import Dict, Any, Optional, List, Literal, Tuple
 from datetime import datetime
 from contextlib import asynccontextmanager
 import json
@@ -31,7 +31,7 @@ import uvicorn
 import mimetypes
 import random
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 
 async def async_requests_get(url, headers=None, timeout=30, **kwargs):
@@ -6115,6 +6115,66 @@ async def get_image_blob_stats(group_id: str):
 
 # 图片入库连续失败熔断：链接大量过期/被风控时及时中止，避免长时间占用任务槽
 IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES = 20
+# 连续多少个话题的链接刷新被风控拦截后中止（code 1059，继续请求只会加重风控）
+IMAGE_REFRESH_BLOCK_LIMIT = 6
+# 过期图片链接刷新的最小间隔（秒）：按话题粒度重新拉取详情，避免请求过密触发风控
+IMAGE_URL_REFRESH_INTERVAL = 0.6
+
+
+def _image_url_expired(url: str) -> bool:
+    """判断图片签名 URL 的 e 参数是否已过期（无法解析时按未过期处理）。"""
+    try:
+        expiry = parse_qs(urlparse(url).query).get("e")
+        if not expiry:
+            return False
+        return int(expiry[0]) < int(time.time())
+    except (TypeError, ValueError):
+        return False
+
+
+def _collect_image_urls_from_node(node: Any, acc: Dict[str, str]) -> None:
+    """递归收集话题 JSON 里的 image_id -> 最新原图 URL 映射。"""
+    if isinstance(node, dict):
+        if "image_id" in node:
+            url = ""
+            for key in ("original", "large", "thumbnail"):
+                url = (node.get(key) or {}).get("url") or url
+                if url:
+                    break
+            if url:
+                acc[str(node["image_id"])] = url
+        for value in node.values():
+            _collect_image_urls_from_node(value, acc)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_image_urls_from_node(item, acc)
+
+
+def _fetch_topic_image_urls(topic_id: str, cookie: str) -> Tuple[Dict[str, str], str]:
+    """重新拉取话题详情，返回 ({image_id: 最新原图 URL}, 状态)。
+
+    状态 ``""`` 表示成功，``deleted`` 表示话题已删除（图片永久不可用），
+    ``blocked`` 表示被风控或网络异常（可稍后重试）。
+    """
+    if not topic_id:
+        return {}, "deleted"
+    try:
+        response = requests.get(
+            f"https://api.zsxq.com/v2/topics/{topic_id}",
+            headers=build_stealth_headers(cookie or ""),
+            timeout=20,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except Exception:
+        return {}, "blocked"
+    if not payload.get("succeeded"):
+        if payload.get("code") == 1007:  # 主题不存在或已被删除
+            return {}, "deleted"
+        return {}, "blocked"
+    urls: Dict[str, str] = {}
+    _collect_image_urls_from_node((payload.get("resp_data") or {}).get("topic") or {}, urls)
+    return urls, ""
 
 
 def run_image_backfill_task(
@@ -6148,6 +6208,34 @@ def run_image_backfill_task(
             ("columns", path_manager.get_columns_db_path(group_id)),
         ]
 
+        # 话题级刷新缓存：同一话题的多张图片只请求一次详情；失败的话题本次不再重试
+        topic_refresh: Dict[str, Tuple[Dict[str, str], str]] = {}
+        refreshed_topic_count = 0
+        deleted_skipped = 0
+        blocked_streak = 0
+        last_refresh_at = 0.0
+
+        def resolve_image_url(topic_id: str, image_id: int, current_url: str) -> Tuple[str, str]:
+            """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。"""
+            nonlocal refreshed_topic_count, last_refresh_at
+            if not topic_id:
+                return "", "deleted"
+            cached = topic_refresh.get(topic_id)
+            if cached is None:
+                wait = IMAGE_URL_REFRESH_INTERVAL - (time.time() - last_refresh_at)
+                if wait > 0:
+                    time.sleep(wait)
+                cached = _fetch_topic_image_urls(topic_id, backfill_cookie or "")
+                last_refresh_at = time.time()
+                if cached[1] == "":
+                    refreshed_topic_count += 1
+                topic_refresh[topic_id] = cached
+            urls, status = cached
+            if status:
+                return "", status
+            fresh = urls.get(str(image_id), "")
+            return ("" if fresh == current_url else fresh), ""
+
         BATCH = 50
         for db_name, db_path in db_paths:
             if not db_path or not os.path.isfile(db_path):
@@ -6156,6 +6244,7 @@ def run_image_backfill_task(
             try:
                 conn = sqlite3.connect(db_path, check_same_thread=False)
                 image_blob_module.migrate_images_columns(conn)
+                topic_column = image_blob_module.has_topic_column(conn)
                 # 用 image_id 游标推进：即使某批图片持续失败也不会被反复选中，
                 # 保证任务一定能遍历完当前库并正常结束、释放群锁。
                 after_image_id = 0
@@ -6163,13 +6252,21 @@ def run_image_backfill_task(
                     if is_task_stopped(task_id):
                         add_task_log(task_id, "🛑 图片入库任务已停止")
                         return
-                    pending = image_blob_module.list_pending_images(
-                        conn, limit=BATCH, after_image_id=after_image_id
-                    )
+                    if topic_column:
+                        pending = image_blob_module.list_pending_images_with_topic(
+                            conn, limit=BATCH, after_image_id=after_image_id
+                        )
+                    else:
+                        pending = [
+                            (image_id, url, "")
+                            for image_id, url in image_blob_module.list_pending_images(
+                                conn, limit=BATCH, after_image_id=after_image_id
+                            )
+                        ]
                     if not pending:
                         break
                     batch = []
-                    for image_id, url in pending:
+                    for image_id, url, topic_id in pending:
                         after_image_id = max(after_image_id, image_id)
                         if is_task_stopped(task_id):
                             break
@@ -6188,18 +6285,47 @@ def run_image_backfill_task(
                                         content_type = mimetypes.guess_type(str(cached))[0] or ""
                                 except OSError:
                                     raw = None
-                        if raw is None:
+                        # 签名已过期的链接只会返回 403 占位图，直接走刷新，省掉两次无效请求
+                        refresh_status = ""
+                        if raw is None and not _image_url_expired(url):
                             fetched = image_blob_module.fetch_url(url, cookie=backfill_cookie)
                             if fetched:
                                 raw, content_type = fetched
+                        if raw is None:
+                            fresh_url, refresh_status = resolve_image_url(topic_id, image_id, url)
+                            if fresh_url:
+                                image_blob_module.update_image_url(conn, image_id, fresh_url)
+                                fetched = image_blob_module.fetch_url(fresh_url, cookie=backfill_cookie)
+                                if fetched:
+                                    raw, content_type = fetched
                         if raw and image_blob_module.looks_like_image(raw):
                             batch.append((image_id, raw, content_type))
                             consecutive_failures = 0
+                            blocked_streak = 0
+                        elif refresh_status == "deleted":
+                            # 话题已删除：图片永久不可用，跳过而不计入失败/熔断
+                            deleted_skipped += 1
+                            consecutive_failures = 0
+                            blocked_streak = 0
                         else:
                             failed += 1
                             consecutive_failures += 1
+                            if refresh_status == "blocked":
+                                blocked_streak += 1
+                            else:
+                                blocked_streak = 0
                         processed += 1
+                        if blocked_streak >= IMAGE_REFRESH_BLOCK_LIMIT:
+                            aborted_reason = (
+                                f"连续 {blocked_streak} 个话题的图片链接刷新被风控拦截（code 1059），"
+                                "已自动中止本次图片入库，建议稍后重试"
+                            )
+                            break
                         if consecutive_failures >= IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES:
+                            aborted_reason = (
+                                f"连续 {consecutive_failures} 张图片抓取失败（链接刷新后仍不可用），"
+                                "已自动中止本次图片入库，建议稍后重试"
+                            )
                             break
                         if limit and processed >= limit:
                             break
@@ -6210,11 +6336,7 @@ def run_image_backfill_task(
                         task_id,
                         f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}",
                     )
-                    if consecutive_failures >= IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES:
-                        aborted_reason = (
-                            f"连续 {consecutive_failures} 张图片抓取失败（链接可能已过期或被风控），"
-                            "已自动中止本次图片入库"
-                        )
+                    if aborted_reason:
                         break
                     if limit and processed >= limit:
                         break
@@ -6229,12 +6351,20 @@ def run_image_backfill_task(
             if limit and processed >= limit:
                 break
 
+        refresh_note = f"，刷新 {refreshed_topic_count} 个话题链接" if refreshed_topic_count else ""
+        deleted_note = f"，话题已删除跳过 {deleted_skipped}" if deleted_skipped else ""
         if aborted_reason:
-            add_task_log(task_id, f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}）")
+            add_task_log(
+                task_id,
+                f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}{deleted_note}{refresh_note}）",
+            )
             update_task(task_id, "failed", f"图片入库已中止：{aborted_reason}")
             return
 
-        add_task_log(task_id, f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}")
+        add_task_log(
+            task_id,
+            f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}{deleted_note}{refresh_note}",
+        )
         update_task(task_id, "completed", f"图片入库完成：{stored} 张")
     except Exception as e:
         if not is_task_stopped(task_id):
