@@ -9,7 +9,7 @@
 三库 images 表统一新增列（可空，兼容旧库）：
     image_data BLOB, content_type TEXT, image_hash TEXT, stored_hash TEXT,
     original_size INTEGER, stored_size INTEGER, compression TEXT,
-    oversized INTEGER, stored_at TIMESTAMP
+    oversized INTEGER, stored_at TIMESTAMP, blob_skip_at TEXT
 """
 
 from __future__ import annotations
@@ -46,6 +46,8 @@ BLOB_COLUMNS: Dict[str, str] = {
     "compression": "TEXT",
     "oversized": "INTEGER DEFAULT 0",
     "stored_at": "TIMESTAMP",
+    # 已确认不可恢复（话题已删除/图片已不存在）的时间，用于跳过重复检查
+    "blob_skip_at": "TEXT",
 }
 
 # 读取图片详情时必须排除的 BLOB 列（防止列表查询把二进制拉进内存）
@@ -351,21 +353,33 @@ def list_pending_images(
     limit: int = 100,
     table: str = "images",
     after_image_id: int = 0,
+    skip_before: str = "",
 ) -> List[Tuple[int, str]]:
     """列出尚未入库且有原图 URL 的图片，供批量补入库使用。
 
     按 image_id 升序稳定分页。after_image_id 用于游标推进：调用方处理完一批后
     把最后一条 image_id 作为下一轮的起点，避免持续失败的图片被反复选中导致死循环。
+    ``skip_before`` 非空时，跳过在该时间点之后被标记为不可恢复的图片。
     """
+    where = [
+        "image_data IS NULL",
+        "image_id > ?",
+        f"{url_column} IS NOT NULL",
+        f"{url_column} != ''",
+    ]
+    params: List[Any] = [after_image_id]
+    if skip_before:
+        where.append("(blob_skip_at IS NULL OR blob_skip_at < ?)")
+        params.append(skip_before)
+    params.append(limit)
     try:
         return [
             (row[0], row[1])
             for row in conn.execute(
                 f"SELECT image_id, {url_column} FROM {table} "
-                f"WHERE image_data IS NULL AND image_id > ? "
-                f"AND {url_column} IS NOT NULL AND {url_column} != '' "
+                f"WHERE {' AND '.join(where)} "
                 f"ORDER BY image_id ASC LIMIT ?",
-                (after_image_id, limit),
+                params,
             )
         ]
     except sqlite3.Error:
@@ -377,6 +391,7 @@ def list_pending_images_with_topic(
     limit: int = 100,
     after_image_id: int = 0,
     table: str = "images",
+    skip_before: str = "",
 ) -> List[Tuple[int, str, str]]:
     """列出尚未入库的图片并带出所属话题，返回 (image_id, url, topic_id)。
 
@@ -384,19 +399,63 @@ def list_pending_images_with_topic(
     过期（知识星球签名 URL 的 e 参数过期）时重新拉取话题详情刷新链接。
     表结构没有 topic_id 列时返回空列表，由调用方回退到旧查询。
     """
+    where = [
+        "image_data IS NULL",
+        "image_id > ?",
+        "original_url IS NOT NULL",
+        "original_url != ''",
+    ]
+    params: List[Any] = [after_image_id]
+    if skip_before:
+        where.append("(blob_skip_at IS NULL OR blob_skip_at < ?)")
+        params.append(skip_before)
+    params.append(limit)
     try:
         return [
             (int(row[0]), str(row[1] or ""), str(row[2] or ""))
             for row in conn.execute(
                 f"SELECT image_id, original_url, topic_id FROM {table} "
-                f"WHERE image_data IS NULL AND image_id > ? "
-                f"AND original_url IS NOT NULL AND original_url != '' "
+                f"WHERE {' AND '.join(where)} "
                 f"ORDER BY image_id ASC LIMIT ?",
-                (after_image_id, limit),
+                params,
             )
         ]
     except sqlite3.Error:
         return []
+
+
+def mark_images_unrecoverable(
+    conn: sqlite3.Connection,
+    skipped_at: str,
+    image_id: int = 0,
+    topic_id: str = "",
+    table: str = "images",
+) -> int:
+    """把确认取不到的图片标记为不可恢复（blob_skip_at），后续补齐时按时效跳过。
+
+    传 topic_id 时批量标记该话题下所有待入库图片（话题已删除场景），
+    传 image_id 时只标记单张（话题仍在但图片已不存在）。
+    返回受影响行数；标记失败（列不存在等）返回 0，由调用方继续按原有逻辑处理。
+    """
+    if not skipped_at or (not image_id and not topic_id):
+        return 0
+    try:
+        if topic_id:
+            cursor = conn.execute(
+                f"UPDATE {table} SET blob_skip_at=? "
+                f"WHERE topic_id=? AND image_data IS NULL",
+                (skipped_at, topic_id),
+            )
+        else:
+            cursor = conn.execute(
+                f"UPDATE {table} SET blob_skip_at=? "
+                f"WHERE image_id=? AND image_data IS NULL",
+                (skipped_at, image_id),
+            )
+        conn.commit()
+        return cursor.rowcount or 0
+    except sqlite3.Error:
+        return 0
 
 
 def has_topic_column(conn: sqlite3.Connection, table: str = "images") -> bool:

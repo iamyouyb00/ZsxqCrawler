@@ -16,7 +16,7 @@ import tempfile
 import threading
 import zipfile
 from typing import Dict, Any, Optional, List, Literal, Tuple
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 import json
 import re
@@ -6119,6 +6119,8 @@ IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES = 20
 IMAGE_REFRESH_BLOCK_LIMIT = 6
 # 过期图片链接刷新的最小间隔（秒）：按话题粒度重新拉取详情，避免请求过密触发风控
 IMAGE_URL_REFRESH_INTERVAL = 0.6
+# 已确认不可恢复的图片多久后重新检查一次（天）：话题被恢复/重新采集后仍可自动补回
+IMAGE_SKIP_RETRY_DAYS = 7
 
 
 def _image_url_expired(url: str) -> bool:
@@ -6213,8 +6215,12 @@ def run_image_backfill_task(
         refreshed_topic_count = 0
         deleted_skipped = 0
         missing_skipped = 0
+        marked_unrecoverable = 0
         blocked_streak = 0
         last_refresh_at = 0.0
+        # 已标记过不可恢复的图片在此时效内不再重复检查（仍保留过期后重试的机会）
+        skipped_at = datetime.now().isoformat(timespec="seconds")
+        skip_before = (datetime.now() - timedelta(days=IMAGE_SKIP_RETRY_DAYS)).isoformat(timespec="seconds")
 
         def resolve_image_url(topic_id: str, image_id: int, current_url: str) -> Tuple[str, str]:
             """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。
@@ -6258,13 +6264,13 @@ def run_image_backfill_task(
                         return
                     if topic_column:
                         pending = image_blob_module.list_pending_images_with_topic(
-                            conn, limit=BATCH, after_image_id=after_image_id
+                            conn, limit=BATCH, after_image_id=after_image_id, skip_before=skip_before
                         )
                     else:
                         pending = [
                             (image_id, url, "")
                             for image_id, url in image_blob_module.list_pending_images(
-                                conn, limit=BATCH, after_image_id=after_image_id
+                                conn, limit=BATCH, after_image_id=after_image_id, skip_before=skip_before
                             )
                         ]
                     if not pending:
@@ -6308,12 +6314,23 @@ def run_image_backfill_task(
                             consecutive_failures = 0
                             blocked_streak = 0
                         elif refresh_status == "deleted":
-                            # 话题已删除：图片永久不可用，跳过而不计入失败/熔断
+                            # 话题已删除：图片永久不可用，标记后跳过（不计失败、不触发熔断）
+                            if topic_id:
+                                marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
+                                    conn, skipped_at, topic_id=topic_id
+                                )
+                            else:
+                                marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
+                                    conn, skipped_at, image_id=image_id
+                                )
                             deleted_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
                         elif refresh_status == "" and not fresh_url:
-                            # 话题还在但详情里已经没有这张图片：永久缺失，跳过而不计入失败
+                            # 话题还在但详情里已经没有这张图片：永久缺失，同样标记后跳过
+                            marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
+                                conn, skipped_at, image_id=image_id
+                            )
                             missing_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
@@ -6365,11 +6382,16 @@ def run_image_backfill_task(
         refresh_note = f"，刷新 {refreshed_topic_count} 个话题链接" if refreshed_topic_count else ""
         deleted_note = f"，话题已删除跳过 {deleted_skipped}" if deleted_skipped else ""
         missing_note = f"，图片已不存在跳过 {missing_skipped}" if missing_skipped else ""
+        marked_note = (
+            f"，已标记不可恢复 {marked_unrecoverable} 张（{IMAGE_SKIP_RETRY_DAYS} 天后重试）"
+            if marked_unrecoverable
+            else ""
+        )
         if aborted_reason:
             add_task_log(
                 task_id,
                 f"⛔ {aborted_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
-                f"{deleted_note}{missing_note}{refresh_note}）",
+                f"{deleted_note}{missing_note}{marked_note}{refresh_note}）",
             )
             update_task(task_id, "failed", f"图片入库已中止：{aborted_reason}")
             return
@@ -6377,7 +6399,7 @@ def run_image_backfill_task(
         add_task_log(
             task_id,
             f"✅ 图片入库完成：处理 {processed}，入库 {stored}，失败 {failed}"
-            f"{deleted_note}{missing_note}{refresh_note}",
+            f"{deleted_note}{missing_note}{marked_note}{refresh_note}",
         )
         update_task(task_id, "completed", f"图片入库完成：{stored} 张")
     except Exception as e:
