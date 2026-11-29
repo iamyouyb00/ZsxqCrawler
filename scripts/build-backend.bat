@@ -26,9 +26,18 @@ if errorlevel 1 goto :error
 
 REM 安装依赖
 echo 安装依赖...
-python -m pip install -q pyinstaller
+python -m pip install -q pyinstaller pytest pytest-asyncio ruff
 if errorlevel 1 goto :error
 python -m pip install -q -e .
+if errorlevel 1 goto :error
+
+REM 质量门禁：后端测试与 Ruff 必须通过
+echo 执行后端测试...
+python -m pytest tests -q
+if errorlevel 1 goto :error
+
+echo 执行 Ruff 检查...
+python -m ruff check .
 if errorlevel 1 goto :error
 
 REM 打包（使用 spec，统一输出到 backend\dist）

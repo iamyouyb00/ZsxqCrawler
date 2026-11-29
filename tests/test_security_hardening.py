@@ -324,7 +324,7 @@ def test_schedule_run_now_passes_all_groups_to_worker(backend_main, monkeypatch)
     monkeypatch.setattr(backend_main, "_scheduled_target_groups", lambda _settings: ["112233", "445566"])
     spawn = Mock()
     monkeypatch.setattr(backend_main, "_spawn_task_worker", spawn)
-    result = asyncio.run(backend_main.run_schedule_now())
+    result = backend_main.run_schedule_now()
     task_id = result["task_id"]
     try:
         assert backend_main.current_tasks[task_id]["group_ids"] == ["112233", "445566"]

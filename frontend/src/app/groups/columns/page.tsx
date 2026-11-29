@@ -11,11 +11,12 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { 
   ArrowLeft, BookOpen, FileText, Download, RefreshCw, 
   File, FileImage, Clock, Heart, MessageCircle,
-  Users, FolderOpen, Play, Settings, Trash2, Loader2
+  Users, FolderOpen, Play, Settings, Trash2, Loader2, Star
 } from 'lucide-react';
 import { apiClient, ColumnInfo, ColumnTopic, ColumnTopicDetail, ColumnsStats, ColumnsFetchSettings } from '@/lib/api';
 import { toast } from 'sonner';
 import ImageGallery from '@/components/ImageGallery';
+import Avatar from '@/components/Avatar';
 import TaskLogViewer from '@/components/TaskLogViewer';
 import { createSafeHtml } from '@/lib/zsxq-content-renderer';
 import { createSerialPoller } from '@/lib/serial-poller';
@@ -35,6 +36,8 @@ function ColumnsPageContent() {
 
   // 状态
   const [columns, setColumns] = useState<ColumnInfo[]>([]);
+  /** 全量专栏（不受「必看」筛选影响，供标记弹窗使用） */
+  const [allColumns, setAllColumns] = useState<ColumnInfo[]>([]);
   const [stats, setStats] = useState<ColumnsStats | null>(null);
   const [selectedColumn, setSelectedColumn] = useState<ColumnInfo | null>(null);
   const [columnTopics, setColumnTopics] = useState<ColumnTopic[]>([]);
@@ -61,6 +64,13 @@ function ColumnsPageContent() {
   // 删除确认对话框
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+
+  // 必看专栏：平台 columns 接口不支持按必看过滤，这里是本机标记
+  const [mustReadOnly, setMustReadOnly] = useState(false);
+  const [mustReadCount, setMustReadCount] = useState(0);
+  const [markDialogOpen, setMarkDialogOpen] = useState(false);
+  const [markSaving, setMarkSaving] = useState(false);
+  const [markSelection, setMarkSelection] = useState<Set<string>>(new Set());
 
   // 日志面板宽度（可拖拽调整）
   const [logPanelWidth, setLogPanelWidth] = useState(384); // 默认 w-96 = 384px
@@ -313,8 +323,15 @@ function ColumnsPageContent() {
         timeoutMs: 12_000,
       });
       if (!isCurrent()) return;
-      const nextColumns = data.columns || [];
+      const allColumns = data.columns || [];
+      const nextColumns = mustReadOnly ? allColumns.filter((item) => item.is_must_read) : allColumns;
       setColumns(nextColumns);
+      setAllColumns(allColumns);
+      setMustReadCount(
+        typeof data.must_read_count === 'number'
+          ? data.must_read_count
+          : allColumns.filter((item) => item.is_must_read).length,
+      );
       setStats(data.stats);
 
       if (nextColumns.length === 0) {
@@ -353,7 +370,14 @@ function ColumnsPageContent() {
       if (columnsRequestRef.current === controller) columnsRequestRef.current = null;
       if (isCurrent() && !silent) setLoading(false);
     }
-  }, [groupId, loadColumnTopics, readSavedSelection]);
+  }, [groupId, loadColumnTopics, readSavedSelection, mustReadOnly]);
+
+  // 切换「只看必看」时重新加载目录（服务端过滤，避免前端重复筛选）
+  useEffect(() => {
+    if (!mustReadOnly) return;
+    void loadColumns({ silent: true, preserveSelection: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mustReadOnly]);
 
   // 获取完整评论
   const handleFetchMoreComments = async () => {
@@ -382,6 +406,47 @@ function ColumnsPageContent() {
       toast.error('获取完整评论失败');
     } finally {
       if (generation === commentsGenerationRef.current) setLoadingComments(false);
+    }
+  };
+
+  // 打开「设置必看」弹窗，用当前标记初始化勾选
+  const openMarkDialog = () => {
+    setMarkSelection(new Set(
+      (allColumns.length > 0 ? allColumns : columns)
+        .filter((item) => item.is_must_read)
+        .map((item) => String(item.column_id)),
+    ));
+    setMarkDialogOpen(true);
+  };
+
+  const toggleMarkSelection = (columnId: string) => {
+    setMarkSelection((previous) => {
+      const next = new Set(previous);
+      if (next.has(columnId)) next.delete(columnId);
+      else next.add(columnId);
+      return next;
+    });
+  };
+
+  // 保存必看清单（整体覆盖）
+  const handleSaveMustRead = async () => {
+    if (markSaving) return;
+    setMarkSaving(true);
+    try {
+      const result = await apiClient.setMustReadColumns(groupId, Array.from(markSelection));
+      const { marked, missing } = result.result;
+      setMustReadCount(result.must_read_columns.length);
+      const missingTip = missing > 0 ? `，${missing} 个专栏尚未采集已忽略` : '';
+      toast.success(`已保存必看专栏：${marked} 个${missingTip}`);
+      setMarkDialogOpen(false);
+      await loadColumns({ silent: true, preserveSelection: true });
+      // 若此刻正开必看筛选且清空后无内容，回落到全部专栏
+      if (mustReadOnly && result.must_read_columns.length === 0) setMustReadOnly(false);
+    } catch (error) {
+      console.error('更新必看专栏失败:', error);
+      toast.error('更新必看专栏失败');
+    } finally {
+      setMarkSaving(false);
     }
   };
 
@@ -560,7 +625,11 @@ function ColumnsPageContent() {
             }`}
           >
             <div className="flex items-center gap-2 min-w-0">
-              <FolderOpen className="h-4 w-4 flex-shrink-0" />
+              {column.is_must_read ? (
+                <Star className="h-4 w-4 flex-shrink-0 fill-amber-400 text-amber-500" />
+              ) : (
+                <FolderOpen className="h-4 w-4 flex-shrink-0" />
+              )}
               <span className="truncate text-sm">{column.name}</span>
             </div>
             <Badge variant="secondary" className="flex-shrink-0 text-xs">
@@ -671,13 +740,10 @@ function ColumnsPageContent() {
           <div className="flex items-center gap-4 mb-6 pb-4 border-b border-gray-200">
             {selectedTopic.owner && (
               <div className="flex items-center gap-2">
-                <img
+                <Avatar
                   src={apiClient.getProxyImageUrl(selectedTopic.owner.avatar_url || '', groupId)}
-                  alt={selectedTopic.owner.name}
-                  className="w-8 h-8 rounded-full object-cover"
-                  onError={(e) => {
-                    e.currentTarget.src = '/default-avatar.png';
-                  }}
+                  name={selectedTopic.owner.name}
+                  className="h-8 w-8"
                 />
                 <span className="text-sm font-medium text-gray-700">
                   {selectedTopic.owner.name}
@@ -954,15 +1020,10 @@ function ColumnsPageContent() {
                   <div key={comment.comment_id} className="bg-gray-50 rounded-lg p-2">
                     <div className="flex items-center gap-2 mb-1">
                       {comment.owner && (
-                        <img
+                        <Avatar
                           src={apiClient.getProxyImageUrl(comment.owner.avatar_url || '', groupId)}
-                          alt={comment.owner.name}
-                          loading="lazy"
-                          decoding="async"
-                          className="w-4 h-4 rounded-full object-cover block"
-                          onError={(e) => {
-                            (e.currentTarget as HTMLImageElement).style.display = 'none';
-                          }}
+                          name={comment.owner.name}
+                          className="h-4 w-4"
                         />
                       )}
                       <span className="text-xs font-medium text-gray-700">
@@ -1005,15 +1066,10 @@ function ColumnsPageContent() {
                           <div key={reply.comment_id} className="bg-white rounded p-2">
                             <div className="flex items-center gap-2 mb-1">
                               {reply.owner && (
-                                <img
+                                <Avatar
                                   src={apiClient.getProxyImageUrl(reply.owner.avatar_url || '', groupId)}
-                                  alt={reply.owner.name}
-                                  loading="lazy"
-                                  decoding="async"
-                                  className="w-3 h-3 rounded-full object-cover block"
-                                  onError={(e) => {
-                                    (e.currentTarget as HTMLImageElement).style.display = 'none';
-                                  }}
+                                  name={reply.owner.name}
+                                  className="h-3 w-3"
                                 />
                               )}
                               <span className="text-xs font-medium text-gray-600">
@@ -1161,6 +1217,70 @@ function ColumnsPageContent() {
               </DialogContent>
             </Dialog>
             
+            {/* 设置必看专栏 */}
+            <Dialog open={markDialogOpen} onOpenChange={setMarkDialogOpen}>
+              <DialogContent className="sm:max-w-[520px]">
+                <DialogHeader>
+                  <DialogTitle className="flex items-center gap-2">
+                    <Star className="h-5 w-5 text-amber-500" />
+                    设置必看专栏
+                  </DialogTitle>
+                  <DialogDescription>
+                    知识星球没有「必看」筛选接口，这里保存的是本机标记；取消勾选即移除。
+                  </DialogDescription>
+                </DialogHeader>
+
+                <div className="max-h-[50vh] overflow-y-auto py-2">
+                  {allColumns.length === 0 ? (
+                    <div className="py-8 text-center text-sm text-gray-500">
+                      还没有采集到专栏，请先执行「采集全部专栏」
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {allColumns.map((column) => {
+                        const id = String(column.column_id);
+                        const checked = markSelection.has(id);
+                        return (
+                          <label
+                            key={id}
+                            className={`flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2 transition-colors ${
+                              checked
+                                ? 'border-amber-200 bg-amber-50'
+                                : 'border-gray-200 hover:bg-gray-50'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleMarkSelection(id)}
+                              className="h-4 w-4 accent-amber-500"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-sm text-gray-800">{column.name}</div>
+                              <div className="text-xs text-gray-400">{column.topics_count} 篇</div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <DialogFooter>
+                  <Button variant="outline" onClick={() => setMarkDialogOpen(false)}>
+                    取消
+                  </Button>
+                  <Button
+                    onClick={handleSaveMustRead}
+                    disabled={markSaving || allColumns.length === 0}
+                    className="bg-amber-500 hover:bg-amber-600 text-white"
+                  >
+                    {markSaving ? '保存中...' : `保存（已选 ${markSelection.size}）`}
+                  </Button>
+                </DialogFooter>
+              </DialogContent>
+            </Dialog>
+
             {/* 采集设置对话框 */}
             <Dialog open={settingsDialogOpen} onOpenChange={setSettingsDialogOpen}>
               <DialogTrigger asChild>
@@ -1335,18 +1455,61 @@ function ColumnsPageContent() {
         <div className="w-64 flex-shrink-0 border-r border-gray-200 bg-white">
           <div className="h-full flex flex-col">
             <div className="p-4 border-b border-gray-200">
-              <h2 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
-                <FolderOpen className="h-4 w-4" />
-                专栏目录
-              </h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-gray-700 flex items-center gap-2">
+                  <FolderOpen className="h-4 w-4" />
+                  专栏目录
+                </h2>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-6 px-2 text-xs text-amber-600"
+                  onClick={openMarkDialog}
+                  title="设置本机的「必看」专栏标记"
+                >
+                  <Star className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-1.5">
+                <Button
+                  variant={mustReadOnly ? 'outline' : 'default'}
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setMustReadOnly(false)}
+                >
+                  全部
+                  <span className="ml-auto text-[10px] opacity-70">{allColumns.length}</span>
+                </Button>
+                <Button
+                  variant={mustReadOnly ? 'default' : 'outline'}
+                  size="sm"
+                  className="h-7 text-xs"
+                  onClick={() => setMustReadOnly(true)}
+                  title="只看本机标记为必看的专栏"
+                >
+                  <Star className={`h-3.5 w-3.5 ${mustReadOnly ? 'fill-current' : ''}`} />
+                  必看
+                  <span className="ml-auto text-[10px] opacity-70">{mustReadCount}</span>
+                </Button>
+              </div>
             </div>
             <ScrollArea className="flex-1">
               <div className="p-2">
                 {columns.length === 0 ? (
                   <div className="text-center text-gray-400 py-8 text-sm">
-                    暂无专栏数据
-                    <br />
-                    请先采集专栏内容
+                    {mustReadOnly ? (
+                      <>
+                        还没有必看专栏
+                        <br />
+                        点击上方 ★ 设置
+                      </>
+                    ) : (
+                      <>
+                        暂无专栏数据
+                        <br />
+                        请先采集专栏内容
+                      </>
+                    )}
                   </div>
                 ) : (
                   renderColumnList()

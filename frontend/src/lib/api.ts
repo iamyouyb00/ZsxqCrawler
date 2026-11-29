@@ -211,8 +211,14 @@ export interface Topic {
   reading_count: number;
   type: string;
   imported_at?: string;
-  /** 是否已加入“本地收藏”（仅本地数据库，与知识星球平台收藏无关） */
+  /** 是否已加入“本地收藏”（仅本地数据库） */
   is_local_favorite?: boolean;
+  /** 是否被知识星球平台收藏（来自平台收藏同步缓存） */
+  is_platform_favorite?: boolean;
+  /** 收藏来源：local / platform / local+platform */
+  favorite_source?: 'local' | 'platform' | 'local+platform' | null;
+  /** 收藏时间（本地或平台，取其中较晚者用于排序） */
+  favorite_time?: string | null;
 }
 
 export interface TopicsPdfExportRequest {
@@ -223,6 +229,10 @@ export interface TopicsPdfExportRequest {
   search?: string;
   tag_id?: number | null;
   include_comments?: boolean;
+  /** 导出格式：pdf（默认）或 docx */
+  format?: 'pdf' | 'docx';
+  /** 是否把话题图片嵌入文档；仅 docx 支持，默认关闭 */
+  include_images?: boolean;
 }
 
 export interface FileItem {
@@ -324,6 +334,8 @@ export interface Group {
 export interface GroupStats {
   group_id: number;
   topics_count: number;
+  /** 本地已入库的精华话题数量（平台 digested=true） */
+  digest_count?: number;
   users_count: number;
   latest_topic_time?: string;
   earliest_topic_time?: string;
@@ -459,6 +471,8 @@ export interface ScheduleSettings {
   run_download: boolean;
   keep_logs: boolean;
   runs_per_window: number;
+  /** 启动时补跑当天已错过且未执行过的时段 */
+  catch_up_missed_windows: boolean;
 }
 
 export interface ScheduleRunLog {
@@ -479,6 +493,10 @@ export interface ScheduleStatus {
   session_runs: number;
   session_done: boolean;
   session_skipped: boolean;
+  /** 本次启动补跑过的时段（window@date） */
+  catch_up_windows: string[];
+  /** 是否仍有错过的时段待补跑（有活跃任务/无群组时置位） */
+  catch_up_pending: boolean;
   logs: ScheduleRunLog[];
 }
 
@@ -990,24 +1008,25 @@ class ApiClient {
     const requestBody: any = {
       max_files: maxFiles,
       sort_by: sortBy,
-      download_interval: downloadInterval,
-      long_sleep_interval: longSleepInterval,
-      files_per_batch: filesPerBatch
     };
 
-    // 如果提供了随机间隔范围参数，则添加到请求中
-    if (downloadIntervalMin !== undefined) {
-      requestBody.download_interval_min = downloadIntervalMin;
-      requestBody.download_interval_max = downloadIntervalMax;
-      requestBody.long_sleep_interval_min = longSleepIntervalMin;
-      requestBody.long_sleep_interval_max = longSleepIntervalMax;
+    // 未显式提供的节奏参数一律不发送，让后端回落到 config.toml [crawl]。
+    // 固定间隔仅在「随机区间未启用」时才发送。
+    if (downloadIntervalMin === undefined) {
+      requestBody.download_interval = downloadInterval;
+      requestBody.long_sleep_interval = longSleepInterval;
     }
+    if (downloadIntervalMin !== undefined) requestBody.download_interval_min = downloadIntervalMin;
+    if (downloadIntervalMax !== undefined) requestBody.download_interval_max = downloadIntervalMax;
+    if (longSleepIntervalMin !== undefined) requestBody.long_sleep_interval_min = longSleepIntervalMin;
+    if (longSleepIntervalMax !== undefined) requestBody.long_sleep_interval_max = longSleepIntervalMax;
+    if (filesPerBatch !== undefined) requestBody.files_per_batch = filesPerBatch;
 
     if (timeRange) {
-      if (timeRange.collectMode) requestBody.collect_mode = timeRange.collectMode;
-      if (timeRange.startTime) requestBody.start_time = timeRange.startTime;
-      if (timeRange.endTime) requestBody.end_time = timeRange.endTime;
-      if (timeRange.lastDays) requestBody.last_days = timeRange.lastDays;
+      if (timeRange.collectMode !== undefined) requestBody.collect_mode = timeRange.collectMode;
+      if (timeRange.startTime !== undefined) requestBody.start_time = timeRange.startTime;
+      if (timeRange.endTime !== undefined) requestBody.end_time = timeRange.endTime;
+      if (timeRange.lastDays !== undefined) requestBody.last_days = timeRange.lastDays;
       if (timeRange.statusFilter !== undefined) requestBody.status_filter = timeRange.statusFilter;
       if (timeRange.fileIds !== undefined) requestBody.file_ids = timeRange.fileIds;
     }
@@ -1100,8 +1119,18 @@ class ApiClient {
     });
   }
 
-  async getGroups(options: RequestOptions = {}): Promise<{groups: Group[], total: number}> {
+  async getGroups(options: RequestOptions = {}): Promise<{groups: Group[], total: number, local_only?: boolean}> {
     return this.request('/api/groups', options);
+  }
+
+  /** 只要本地目录群（毫秒级，不触发账号探测），用于社群页冷启动秒开。 */
+  async getLocalGroups(options: RequestOptions = {}): Promise<{groups: Group[], total: number, local_only?: boolean}> {
+    return this.request('/api/groups?include_remote=false', options);
+  }
+
+  /** 单群本地元信息（group_meta.json + 本地库），毫秒级。 */
+  async getGroupMeta(groupId: number | string, options: RequestOptions = {}): Promise<Partial<Group>> {
+    return this.request(`/api/groups/${groupId}/meta`, options);
   }
 
   async getGroupTopics(groupId: number | string, page: number = 1, perPage: number = 20, search?: string): Promise<PaginatedResponse<Topic>> {
@@ -1287,9 +1316,9 @@ class ApiClient {
     };
   }
 
-  // ==================== 本地收藏（仅本地数据库，与平台收藏无关） ====================
+  // ==================== 收藏（本地 ∪ 平台） ====================
 
-  async getLocalFavoriteTopics(groupId: number | string, page: number = 1, perPage: number = 20): Promise<PaginatedResponse<Topic>> {
+  async getFavoriteTopics(groupId: number | string, page: number = 1, perPage: number = 20): Promise<PaginatedResponse<Topic>> {
     const params = new URLSearchParams({
       page: page.toString(),
       per_page: perPage.toString(),
@@ -1302,16 +1331,56 @@ class ApiClient {
     };
   }
 
+  /** 兼容旧调用名：列表已是「本地 ∪ 平台」合集 */
+  async getLocalFavoriteTopics(groupId: number | string, page: number = 1, perPage: number = 20): Promise<PaginatedResponse<Topic>> {
+    return this.getFavoriteTopics(groupId, page, perPage);
+  }
+
+  async getFavoriteStats(groupId: number | string): Promise<{
+    count: number;
+    local_count: number;
+    platform_count: number;
+    platform_last_sync: string | null;
+  }> {
+    const response = await this.request<{
+      count: number;
+      local_count: number;
+      platform_count: number;
+      platform_last_sync: string | null;
+    }>(`/api/groups/${groupId}/favorites/count`);
+    return {
+      count: response.count || 0,
+      local_count: response.local_count || 0,
+      platform_count: response.platform_count || 0,
+      platform_last_sync: response.platform_last_sync ?? null,
+    };
+  }
+
+  /** 兼容旧调用名：返回收藏合计数量 */
   async getLocalFavoriteCount(groupId: number | string): Promise<number> {
-    const response = await this.request<{ count: number }>(`/api/groups/${groupId}/favorites/count`);
-    return response.count || 0;
+    const stats = await this.getFavoriteStats(groupId);
+    return stats.count;
+  }
+
+  /** 从知识星球同步平台收藏到本地缓存 */
+  async syncPlatformFavorites(groupId: number | string): Promise<{
+    success: boolean;
+    synced: number;
+    favorites_count: number;
+    platform_last_sync: string | null;
+  }> {
+    return this.request(`/api/groups/${groupId}/favorites/sync-platform`, { method: 'POST' });
   }
 
   async addLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {
     return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'POST' });
   }
 
-  async removeLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {
+  async removeLocalFavorite(groupId: number | string, topicId: number | string): Promise<{
+    success: boolean;
+    favorites_count: number;
+    is_platform_favorite?: boolean;
+  }> {
     return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'DELETE' });
   }
 
@@ -1486,8 +1555,51 @@ class ApiClient {
   async getGroupColumns(groupId: number | string, options: RequestOptions = {}): Promise<{
     columns: ColumnInfo[];
     stats: ColumnsStats;
+    must_read_count?: number;
   }> {
     return this.request(`/api/groups/${groupId}/columns`, options);
+  }
+
+  /** 只取本机标记为「必看」的专栏（服务端过滤，避免前端再筛一遍）。 */
+  async getMustReadColumns(groupId: number | string, options: RequestOptions = {}): Promise<{
+    columns: ColumnInfo[];
+    stats: ColumnsStats;
+    must_read_count?: number;
+  }> {
+    return this.request(`/api/groups/${groupId}/columns?must_read_only=true`, options);
+  }
+
+  /** 整体覆盖必看专栏清单；传空数组即清空。 */
+  async setMustReadColumns(groupId: number | string, columnIds: Array<number | string>): Promise<{
+    success: boolean;
+    result: { marked: number; cleared: number; missing: number };
+    must_read_columns: ColumnInfo[];
+  }> {
+    return this.request(`/api/groups/${groupId}/columns/must-read`, {
+      method: 'POST',
+      body: JSON.stringify({ column_ids: columnIds.map((id) => String(id)) }),
+    });
+  }
+
+  /** 读取本地已入库的精华主题（平台 marked digested=true 的话题）。 */
+  async getGroupDigests(groupId: number | string, page: number = 1, perPage: number = 20): Promise<{
+    topics: Topic[];
+    pagination: { page: number; per_page: number; total: number; pages: number };
+    digest_count: number;
+  }> {
+    return this.request(`/api/groups/${groupId}/digests?page=${page}&per_page=${perPage}`);
+  }
+
+  /** 触发精华主题采集（后台任务，走官方 scope=digests）。 */
+  async fetchGroupDigests(groupId: number | string, settings?: DigestFetchSettings): Promise<{
+    success: boolean;
+    task_id: string;
+    message: string;
+  }> {
+    return this.request(`/api/groups/${groupId}/digests/fetch`, {
+      method: 'POST',
+      body: JSON.stringify(settings || {}),
+    });
   }
 
   // 获取专栏下的文章列表
@@ -1572,6 +1684,8 @@ export interface ColumnInfo {
   create_time?: string;
   last_topic_attach_time?: string;
   imported_at?: string;
+  /** 本机标记的「必看」专栏（平台接口无此过滤能力） */
+  is_must_read?: boolean;
 }
 
 export interface ColumnTopic {
@@ -1732,6 +1846,14 @@ export interface ColumnsFetchSettings {
   /** 兼容旧后端/旧前端字段，语义同 downloadImages */
   cacheImages?: boolean;
   incrementalMode?: boolean;
+}
+
+export interface DigestFetchSettings {
+  crawlIntervalMin?: number;
+  crawlIntervalMax?: number;
+  longSleepIntervalMin?: number;
+  longSleepIntervalMax?: number;
+  itemsPerBatch?: number;
 }
 
 // 导出单例实例

@@ -1,0 +1,105 @@
+# -*- coding: utf-8 -*-
+"""群组列表缓存与事件循环不阻塞的回归测试。"""
+
+import asyncio
+import importlib
+import os
+import time
+
+import pytest
+
+
+@pytest.fixture(scope="module")
+def backend_main(tmp_path_factory):
+    data_dir = tmp_path_factory.mktemp("group_cache")
+    old_data = os.environ.get("ZSXQ_DATA_DIR")
+    old_logs = os.environ.get("ZSXQ_LOG_DIR")
+    os.environ["ZSXQ_DATA_DIR"] = str(data_dir)
+    os.environ["ZSXQ_LOG_DIR"] = str(data_dir / "logs")
+    try:
+        return importlib.import_module("backend.main")
+    finally:
+        if old_data is None:
+            os.environ.pop("ZSXQ_DATA_DIR", None)
+        else:
+            os.environ["ZSXQ_DATA_DIR"] = old_data
+        if old_logs is None:
+            os.environ.pop("ZSXQ_LOG_DIR", None)
+        else:
+            os.environ["ZSXQ_LOG_DIR"] = old_logs
+
+
+def test_local_group_scan_is_cached_within_ttl(backend_main, monkeypatch):
+    calls = []
+
+    def fake_scan(output_dir=None, limit=None):
+        calls.append(1)
+        backend_main._local_groups_cache["ids"] = {1}
+        backend_main._local_groups_cache["scanned_at"] = time.time()
+        return {1}
+
+    monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
+    backend_main.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
+    backend_main.get_cached_local_group_ids(force_refresh=True)
+    backend_main.get_cached_local_group_ids()
+    backend_main.get_cached_local_group_ids()
+    assert len(calls) == 1
+
+
+def test_local_group_scan_refreshes_after_ttl(backend_main, monkeypatch):
+    calls = []
+
+    def fake_scan(output_dir=None, limit=None):
+        calls.append(1)
+        backend_main._local_groups_cache["ids"] = {1}
+        backend_main._local_groups_cache["scanned_at"] = time.time()
+        return {1}
+
+    monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
+    backend_main.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
+    backend_main.get_cached_local_group_ids(force_refresh=True)
+    backend_main._local_groups_cache["scanned_at"] = time.time() - 120
+    backend_main.get_cached_local_group_ids()
+    assert len(calls) == 2
+
+
+def test_cached_ids_cannot_be_mutated_by_caller(backend_main, monkeypatch):
+    def fake_scan(output_dir=None, limit=None):
+        backend_main._local_groups_cache["ids"] = {1, 2}
+        backend_main._local_groups_cache["scanned_at"] = time.time()
+        return {1, 2}
+
+    monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
+    ids = backend_main.get_cached_local_group_ids(force_refresh=True)
+    ids.clear()
+    assert backend_main._local_groups_cache["ids"] == {1, 2}
+
+
+def test_storage_sizes_cached_until_invalidated(backend_main, monkeypatch):
+    walks = []
+
+    def fake_size(group_id):
+        walks.append(group_id)
+        return 1024
+
+    monkeypatch.setattr(backend_main, "_get_group_storage_size", fake_size)
+    monkeypatch.setattr(backend_main, "_group_storage_cache", {"built_at": 0.0, "sizes": {}})
+    backend_main.GROUP_STORAGE_CACHE_TTL_SECONDS = 60
+
+    first = backend_main._group_storage_sizes_for({1001, 1002})
+    second = backend_main._group_storage_sizes_for({1001, 1002})
+    assert first == {1001: 1024, 1002: 1024}
+    assert second == first
+    # 第二次命中缓存，不再遍历目录
+    assert sorted(walks) == ["1001", "1002"]
+
+    backend_main._invalidate_group_storage_cache()
+    backend_main._group_storage_sizes_for({1001, 1002})
+    assert len(walks) == 4
+
+
+def test_async_group_routes_are_not_coroutines(backend_main):
+    """路由改为同步 def 后由 FastAPI 线程池执行，避免同步 IO 卡住事件循环。"""
+    for name in ("get_groups", "get_group_topics", "get_image_blob", "get_image_blob_stats", "get_local_image"):
+        handler = getattr(backend_main, name)
+        assert not asyncio.iscoroutinefunction(handler), f"{name} still async"

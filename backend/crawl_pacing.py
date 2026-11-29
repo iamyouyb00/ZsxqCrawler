@@ -31,6 +31,11 @@ CRAWL_SETTING_DEFAULTS: Dict[str, Any] = {
     "long_sleep_interval_max": 300.0,
     "pages_per_batch": 15,
     "light_sync_days": 5,
+    # 文件下载节奏：此前只存在于内存单例里，重启即丢且对 Web 下载任务无效。
+    # 统一放进 [crawl]，让「系统设置 → 下载设置」真正作用于后台下载任务。
+    "download_interval_min": 15.0,
+    "download_interval_max": 30.0,
+    "download_files_per_batch": 10,
 }
 
 # 配置项允许范围：越界视为非法，回退默认值
@@ -41,7 +46,19 @@ CRAWL_SETTING_LIMITS: Dict[str, tuple] = {
     "long_sleep_interval_max": (60.0, 7200.0),
     "pages_per_batch": (5, 50),
     "light_sync_days": (1, 365),
+    "download_interval_min": (1.0, 300.0),
+    "download_interval_max": (1.0, 600.0),
+    "download_files_per_batch": (1, 100),
 }
+
+# 下载节奏相关键（下载器与设置面板共用，避免两处各写一份默认值）
+DOWNLOAD_SETTING_KEYS = (
+    "download_interval_min",
+    "download_interval_max",
+    "long_sleep_interval_min",
+    "long_sleep_interval_max",
+    "download_files_per_batch",
+)
 
 # 图片/文件类任务按多少请求折算 1 页
 REQUESTS_PER_PAGE = 20
@@ -69,6 +86,9 @@ def parse_crawl_settings(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     if result["long_sleep_interval_min"] >= result["long_sleep_interval_max"]:
         result["long_sleep_interval_min"] = CRAWL_SETTING_DEFAULTS["long_sleep_interval_min"]
         result["long_sleep_interval_max"] = CRAWL_SETTING_DEFAULTS["long_sleep_interval_max"]
+    if result["download_interval_min"] >= result["download_interval_max"]:
+        result["download_interval_min"] = CRAWL_SETTING_DEFAULTS["download_interval_min"]
+        result["download_interval_max"] = CRAWL_SETTING_DEFAULTS["download_interval_max"]
     return result
 
 

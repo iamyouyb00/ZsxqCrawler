@@ -9,7 +9,6 @@ import sqlite3
 import re
 import sys
 from typing import Dict, List, Any, Optional
-from datetime import datetime
 from urllib.parse import unquote
 
 from .image_blob_store import migrate_images_columns, preferred_image_url, tune_sqlite_conn
@@ -132,6 +131,10 @@ class ZSXQColumnsDatabase:
                 imported_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+
+        # 兼容旧库：新增「必看」标记列。平台 columns 接口无法按必看过滤
+        # （未知 scope 被忽略），所以「必看专栏」是本地标记，需独立存储。
+        self._ensure_column_flag()
         
         # 2. 专栏文章表 (column_topics) - 存储文章列表信息
         self.cursor.execute('''
@@ -321,6 +324,80 @@ class ZSXQColumnsDatabase:
             pass
         print(f"✅ 专栏数据库初始化完成: {self.db_path}")
     
+    # ==================== 必看专栏标记 ====================
+
+    def _ensure_column_flag(self) -> None:
+        """为 columns 表补 ``is_must_read`` 列（旧库幂等迁移）。"""
+        try:
+            self.cursor.execute("PRAGMA table_info(columns)")
+            existing = {row[1] for row in self.cursor.fetchall()}
+            if "is_must_read" not in existing:
+                self.cursor.execute(
+                    "ALTER TABLE columns ADD COLUMN is_must_read INTEGER NOT NULL DEFAULT 0"
+                )
+        except sqlite3.Error as exc:
+            print(f"⚠️ 专栏必看列迁移失败（不影响其它功能）: {exc}")
+
+    def set_must_read_columns(self, group_id: int, column_ids: List[Any]) -> Dict[str, int]:
+        """整体覆盖某群的「必看专栏」标记。
+
+        平台 columns 接口无法按必看过滤（未知 scope 会被忽略并返回全部），
+        因此必看是本机标记：这里先清零该群所有标记，再点亮传入的 column_id。
+        只影响已入库的专栏；未采集的专栏留待采集后再次标记。
+
+        返回 ``{'marked', 'cleared', 'missing'}``：
+        - marked  本次成功标记的数量
+        - cleared 之前是必看、本次被取消的数量
+        - missing 传入但本地库里不存在的 column_id 数量
+        """
+        wanted = []
+        for raw in column_ids or []:
+            text = str(raw).strip()
+            if text and text not in wanted:
+                wanted.append(text)
+        try:
+            self.cursor.execute(
+                "SELECT column_id FROM columns WHERE group_id = ? AND is_must_read = 1",
+                (group_id,),
+            )
+            previously = {str(row[0]) for row in self.cursor.fetchall()}
+
+            marked = 0
+            missing = 0
+            for column_id in wanted:
+                self.cursor.execute(
+                    "SELECT 1 FROM columns WHERE group_id = ? AND CAST(column_id AS TEXT) = ?",
+                    (group_id, column_id),
+                )
+                if self.cursor.fetchone() is None:
+                    missing += 1
+                    continue
+                self.cursor.execute(
+                    "UPDATE columns SET is_must_read = 1 "
+                    "WHERE group_id = ? AND CAST(column_id AS TEXT) = ?",
+                    (group_id, column_id),
+                )
+                marked += self.cursor.rowcount or 0
+
+            # 取消本次未选中的旧标记
+            stale = [cid for cid in previously if cid not in wanted]
+            for column_id in stale:
+                self.cursor.execute(
+                    "UPDATE columns SET is_must_read = 0 "
+                    "WHERE group_id = ? AND CAST(column_id AS TEXT) = ?",
+                    (group_id, column_id),
+                )
+            self.conn.commit()
+            return {
+                "marked": marked,
+                "cleared": len(stale),
+                "missing": missing,
+            }
+        except sqlite3.Error as exc:
+            self.conn.rollback()
+            print(f"❌ 更新必看专栏标记失败: {exc}")
+            return {"marked": 0, "cleared": 0, "missing": len(wanted)}
+    
     # ==================== 专栏目录操作 ====================
     
     def insert_column(self, group_id: int, column_data: Dict[str, Any]) -> Optional[int]:
@@ -329,11 +406,20 @@ class ZSXQColumnsDatabase:
             return None
         
         statistics = column_data.get('statistics', {})
-        
+
+        # 不用 INSERT OR REPLACE：那会连主键行一起重建，抹掉 is_must_read 标记。
+        # 这里只刷新元数据列，保留本机标记。
         self.cursor.execute('''
-            INSERT OR REPLACE INTO columns 
+            INSERT INTO columns
             (column_id, group_id, name, cover_url, topics_count, create_time, last_topic_attach_time)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(column_id) DO UPDATE SET
+                group_id=excluded.group_id,
+                name=excluded.name,
+                cover_url=excluded.cover_url,
+                topics_count=excluded.topics_count,
+                create_time=excluded.create_time,
+                last_topic_attach_time=excluded.last_topic_attach_time
         ''', (
             column_data.get('column_id'),
             group_id,
@@ -347,10 +433,10 @@ class ZSXQColumnsDatabase:
         return column_data.get('column_id')
     
     def get_columns(self, group_id: int) -> List[Dict[str, Any]]:
-        """获取群组的所有专栏目录"""
+        """获取群组的所有专栏目录（含本机「必看」标记）"""
         self.cursor.execute('''
             SELECT column_id, group_id, name, cover_url, topics_count, 
-                   create_time, last_topic_attach_time, imported_at
+                   create_time, last_topic_attach_time, imported_at, is_must_read
             FROM columns 
             WHERE group_id = ?
             ORDER BY create_time DESC
@@ -366,15 +452,16 @@ class ZSXQColumnsDatabase:
                 'topics_count': row[4],
                 'create_time': row[5],
                 'last_topic_attach_time': row[6],
-                'imported_at': row[7]
+                'imported_at': row[7],
+                'is_must_read': bool(row[8]) if row[8] is not None else False,
             })
         return columns
     
     def get_column(self, column_id: Any) -> Optional[Dict[str, Any]]:
-        """获取单个专栏目录"""
+        """获取单个专栏目录（含本机「必看」标记）"""
         self.cursor.execute('''
             SELECT column_id, group_id, name, cover_url, topics_count,
-                   create_time, last_topic_attach_time, imported_at
+                   create_time, last_topic_attach_time, imported_at, is_must_read
             FROM columns WHERE column_id = ?
         ''', (column_id,))
         
@@ -388,7 +475,8 @@ class ZSXQColumnsDatabase:
                 'topics_count': row[4],
                 'create_time': row[5],
                 'last_topic_attach_time': row[6],
-                'imported_at': row[7]
+                'imported_at': row[7],
+                'is_must_read': bool(row[8]) if row[8] is not None else False,
             }
         return None
     

@@ -5,7 +5,6 @@
   "scripts": {
     "dev": "next dev -p 3060",
     "build": "next build",
-    "start": "next start",
     "typecheck": "tsc --noEmit",
     "test": "node --test",
     "lint": "eslint ."
@@ -20,7 +19,6 @@
     "@radix-ui/react-select": "^2.2.5",
     "@radix-ui/react-slot": "^1.2.3",
     "@radix-ui/react-tabs": "^1.1.12",
-    "@tailwindcss/typography": "^0.5.16",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.525.0",
@@ -33,6 +31,7 @@
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
+    "@tailwindcss/typography": "^0.5.16",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",

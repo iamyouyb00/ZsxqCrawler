@@ -16,9 +16,10 @@ import socket
 import sqlite3
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import zipfile
-from typing import Dict, Any, Optional, List, Literal, NamedTuple, Tuple
-from datetime import datetime, timedelta
+from typing import Dict, Any, Iterable, Optional, List, Literal, NamedTuple, Tuple
+from datetime import datetime
 from contextlib import asynccontextmanager
 import json
 import re
@@ -66,15 +67,22 @@ from .crawl_pacing import (
     CRAWL_SETTING_LIMITS,
     CrawlPacer,
     load_crawl_settings,
+    parse_crawl_settings,
 )
 from .zsxq_database import ZSXQDatabase
 from .zsxq_file_database import ZSXQFileDatabase
 from .db_path_manager import get_db_path_manager
+from .task_params_store import (
+    delete_task_params,
+    get_task_params,
+    save_task_params,
+)
 from . import accounts_sql_manager as accounts_sql_module
 from . import account_info_db as account_info_module
 from . import image_cache_manager as image_cache_module
 from .image_cache_manager import get_image_cache_manager
 from . import image_blob_store as image_blob_module
+from . import image_backfill_progress as image_backfill_progress
 # 使用SQL账号管理器
 from .accounts_sql_manager import get_accounts_sql_manager
 from .account_info_db import get_account_info_db
@@ -113,7 +121,9 @@ from .zsxq_markdown_exporter import (
     write_temp_markdown_file,
     write_temp_topic_archive,
 )
+from .download_paths import download_path_candidates, resolve_download_path
 from .zsxq_pdf_exporter import build_topics_pdf
+from .zsxq_docx_exporter import build_topics_docx
 from .license_manager import (
     activate_license,
     deactivate_license,
@@ -161,6 +171,12 @@ async def lifespan(app: FastAPI):
         log_info("应用启动: 定时调度器已启动")
     except Exception as e:
         log_error(f"应用启动: 定时调度器启动失败: {e}", exception=e)
+
+    # 续跑上次没跑完的图片入库：进程被重启时剩余图片需要自动接着入库
+    try:
+        await asyncio.to_thread(resume_incomplete_image_backfills)
+    except Exception as e:
+        log_error(f"应用启动: 图片入库续跑失败: {e}", exception=e)
 
     try:
         yield
@@ -257,6 +273,15 @@ task_counter = 0
 task_state_lock = threading.Lock()
 task_logs: Dict[str, List[str]] = {}  # 存储任务日志
 task_log_sequences: Dict[str, int] = {}  # SSE 单调递增日志序号
+# 内存日志窗口前方被裁剪掉的条数（用于还原绝对序号）
+task_log_offsets: Dict[str, int] = {}
+# 单个任务在内存中保留的日志上限；完整日志已按任务落盘到 output/logs/tasks，
+# 内存只保留尾部窗口，避免长跑任务的列表无限增长。
+TASK_LOG_MEMORY_LIMIT = 2000
+# 任务终态后保留在 current_tasks 的数量上限（历史任务元数据来自磁盘）
+MAX_RETAINED_FINISHED_TASKS = 200
+# 从磁盘恢复的历史任务日志条数上限（与 TASK_LOG_MEMORY_LIMIT 保持一致）
+RESTORED_TASK_LOG_LIMIT = TASK_LOG_MEMORY_LIMIT
 # 从磁盘恢复的历史任务元数据（current_tasks 里没有这些任务，避免误显示为运行中）
 task_log_metadata: Dict[str, Dict[str, Any]] = {}
 
@@ -315,6 +340,7 @@ file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
 _GROUP_EXCLUSIVE_TASK_TYPES = {
     "crawl_historical", "crawl_all", "crawl_incremental", "crawl_latest_until_complete",
     "crawl_time_range", "collect_files", "download_files", "download_file", "download_single_file", "columns_fetch",
+    "digest_fetch",
     "image_backfill", "image_repair",
 }
 _active_group_tasks: Dict[str, str] = {}
@@ -349,6 +375,18 @@ _local_groups_cache = {
     "ids": set(),     # set[int]
     "scanned_at": 0.0 # epoch 秒
 }
+# 目录扫描 TTL：首页刷新不必每次都列目录
+try:
+    LOCAL_GROUPS_CACHE_TTL_SECONDS = float(os.environ.get("LOCAL_GROUPS_CACHE_TTL", "15"))
+except Exception:
+    LOCAL_GROUPS_CACHE_TTL_SECONDS = 15.0
+# 群目录占用统计缓存（os.walk 代价高，写入类操作会主动失效）
+try:
+    GROUP_STORAGE_CACHE_TTL_SECONDS = float(os.environ.get("GROUP_STORAGE_CACHE_TTL", "60"))
+except Exception:
+    GROUP_STORAGE_CACHE_TTL_SECONDS = 60.0
+_group_storage_cache: Dict[str, Any] = {"built_at": 0.0, "sizes": {}}
+_group_storage_cache_lock = threading.Lock()
 
 
 def _safe_listdir(path: str):
@@ -419,25 +457,66 @@ def scan_local_groups(output_dir: str = None, limit: int = None) -> set:
 
         ids = set(ids_primary) | set(ids_secondary)
 
-        # 更新缓存
-        _local_groups_cache["ids"] = ids
+        # 更新缓存（写入新集合对象，避免与正在遍历的读者共享同一个 set）
+        _local_groups_cache["ids"] = set(ids)
         _local_groups_cache["scanned_at"] = time.time()
 
         return ids
     except Exception as e:
         print(f"⚠️ 本地群扫描异常: {e}")
         # 安全降级为旧缓存
-        return _local_groups_cache.get("ids", set())
+        return set(_local_groups_cache.get("ids", set()))
 
 
 def get_cached_local_group_ids(force_refresh: bool = False) -> set:
     """
     获取缓存中的本地群ID集合；可选强制刷新。
-    未扫描过或要求强更时触发同步扫描。
+    未扫描过、要求强更，或缓存超过 TTL 时触发同步扫描。
     """
-    if force_refresh or not _local_groups_cache.get("ids"):
+    scanned_at = float(_local_groups_cache.get("scanned_at") or 0.0)
+    stale = (time.time() - scanned_at) > LOCAL_GROUPS_CACHE_TTL_SECONDS
+    if force_refresh or stale or not _local_groups_cache.get("ids"):
         return scan_local_groups()
-    return _local_groups_cache.get("ids", set())
+    return set(_local_groups_cache.get("ids", set()))
+
+
+def _group_storage_sizes_for(local_ids: Iterable, allow_walk: bool = True) -> Dict[int, int]:
+    """按 TTL 缓存每个群的磁盘占用，避免首页每次刷新都整目录遍历。
+
+    体积统计需要 `os.walk` 整棵群目录（图片 BLOB、视频、下载文件），代价随数据量线性增长。
+    采集/下载会改变占用，因此写入类操作调用 `_invalidate_group_storage_cache()` 主动失效。
+
+    allow_walk=False 时只用已有缓存、缺失的记 0：用于「本地优先」的冷启动快照，
+    先把界面画出来，具体占用等后台完整刷新补上。
+    """
+    now = time.time()
+    with _group_storage_cache_lock:
+        if now - float(_group_storage_cache.get("built_at") or 0.0) <= GROUP_STORAGE_CACHE_TTL_SECONDS:
+            cached: Dict[int, int] = dict(_group_storage_cache.get("sizes") or {})
+            missing = [int(gid) for gid in local_ids if int(gid) not in cached]
+            if not missing:
+                return cached
+            if not allow_walk:
+                return {**{int(gid): 0 for gid in local_ids}, **cached}
+        else:
+            if not allow_walk:
+                return {int(gid): 0 for gid in local_ids}
+            cached = {}
+            missing = [int(gid) for gid in local_ids]
+
+        sizes = dict(cached)
+        for gid in missing:
+            sizes[gid] = _get_group_storage_size(str(gid))
+        _group_storage_cache["sizes"] = sizes
+        _group_storage_cache["built_at"] = time.time()
+        return sizes
+
+
+def _invalidate_group_storage_cache() -> None:
+    """群组目录内容发生变化后，让占用统计在下一次请求时重算。"""
+    with _group_storage_cache_lock:
+        _group_storage_cache["built_at"] = 0.0
+        _group_storage_cache["sizes"] = {}
 
 
 # Pydantic模型定义
@@ -549,9 +628,9 @@ class FileDownloadRequest(BaseModel):
     start_time: Optional[str] = Field(default=None, description="按时间下载的开始时间，支持 YYYY-MM-DD 或 ISO8601")
     end_time: Optional[str] = Field(default=None, description="按时间下载的结束时间，默认当前时间")
     last_days: Optional[int] = Field(default=None, ge=1, le=3650, description="按时间下载最近N天")
-    download_interval: float = Field(default=1.0, ge=0.1, le=300.0, description="单次下载间隔（秒）")
-    long_sleep_interval: float = Field(default=60.0, ge=10.0, le=3600.0, description="长休眠间隔（秒）")
-    files_per_batch: int = Field(default=10, ge=1, le=100, description="下载多少文件后触发长休眠")
+    download_interval: Optional[float] = Field(default=None, ge=0.1, le=300.0, description="单次下载间隔（秒）；留空则跟随系统设置")
+    long_sleep_interval: Optional[float] = Field(default=None, ge=10.0, le=3600.0, description="长休眠间隔（秒）；留空则跟随系统设置")
+    files_per_batch: Optional[int] = Field(default=None, ge=1, le=100, description="下载多少文件后触发长休眠；留空则跟随系统设置")
     # 随机间隔范围参数（可选）
     download_interval_min: Optional[float] = Field(default=None, ge=1.0, le=300.0, description="随机下载间隔最小值（秒）")
     download_interval_max: Optional[float] = Field(default=None, ge=1.0, le=300.0, description="随机下载间隔最大值（秒）")
@@ -583,6 +662,10 @@ class ScheduleSettingsRequest(BaseModel):
     run_download: bool = Field(default=True, description="是否下载")
     keep_logs: bool = Field(default=True, description="是否保留每次采集的日志")
     runs_per_window: int = Field(default=1, ge=1, le=100, description="每个时段采集次数")
+    catch_up_missed_windows: bool = Field(
+        default=True,
+        description="启动时补跑当天已错过且未执行过的时段",
+    )
 
 
 class ColumnsSettingsRequest(BaseModel):
@@ -597,6 +680,29 @@ class ColumnsSettingsRequest(BaseModel):
     downloadImages: Optional[bool] = Field(default=None, description="是否下载图片")
     cacheImages: Optional[bool] = Field(default=None, description="兼容旧字段，语义同 downloadImages")
     incrementalMode: Optional[bool] = Field(default=False, description="增量模式：跳过已存在的文章详情")
+
+class DigestFetchRequest(BaseModel):
+    """精华主题采集设置。
+
+    精华主题由平台侧标记（topic.digested=true），只能通过 ``scope=digests``
+    读取；这里只需要节奏参数，复用与专栏采集一致的范围校验。
+    """
+    crawlIntervalMin: Optional[float] = Field(default=2.0, ge=1.0, le=60.0, description="采集间隔最小值(秒)")
+    crawlIntervalMax: Optional[float] = Field(default=5.0, ge=1.0, le=60.0, description="采集间隔最大值(秒)")
+    longSleepIntervalMin: Optional[float] = Field(default=30.0, ge=10.0, le=600.0, description="长休眠间隔最小值(秒)")
+    longSleepIntervalMax: Optional[float] = Field(default=60.0, ge=10.0, le=600.0, description="长休眠间隔最大值(秒)")
+    itemsPerBatch: Optional[int] = Field(default=10, ge=3, le=50, description="每批次处理数量")
+
+
+class MustReadColumnsRequest(BaseModel):
+    """必看专栏清单更新请求。
+
+    平台 ``columns`` 接口不支持按「必看」过滤，实测未知 scope 会被忽略并返回
+    全部专栏（用 ``scope=__nonsense__`` 对照确认），因此「必看」只能作为本地
+    标记保存：这里只提交被选中的 column_id 列表。
+    """
+    column_ids: List[str] = Field(default_factory=list, max_length=200, description="被标记为必看的专栏ID列表")
+
 
 class AccountCreateRequest(BaseModel):
     cookie: str = Field(..., description="账号Cookie")
@@ -616,6 +722,8 @@ class TopicsPdfExportRequest(BaseModel):
     search: Optional[str] = Field(default=None, description="按当前搜索词筛选打印范围")
     tag_id: Optional[int] = Field(default=None, description="按当前标签筛选打印范围")
     include_comments: bool = Field(default=True, description="是否包含话题下的回答/评论")
+    format: Literal["pdf", "docx"] = Field(default="pdf", description="导出格式：pdf 或 docx")
+    include_images: bool = Field(default=False, description="是否把话题图片嵌入文档（仅 docx 支持）")
 
     @field_validator("group_id", mode="before")
     @classmethod
@@ -748,8 +856,13 @@ def create_task(
     group_id: Optional[str] = None,
     group_ids: Optional[List[str]] = None,
     reserve_groups: bool = True,
+    params: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """创建新任务；同群采集/下载任务原子互斥，返回 409 而非静默并发。"""
+    """创建新任务；同群采集/下载任务原子互斥，返回 409 而非静默并发。
+
+    `params` 为该任务的完整请求参数（可传 Pydantic 模型或 dict）。它会被写入
+    配置库的 `task_params` 表，使重启后仍能回答「上次用的什么参数」。
+    """
     global task_counter
     normalized_group_id: Optional[str] = None
     if group_id is not None:
@@ -813,6 +926,9 @@ def create_task(
         }
         if all_group_ids:
             current_tasks[task_id]["group_ids"] = all_group_ids
+        # 参数同时进内存与数据库：内存供本次运行查询，数据库供重启后追溯
+        if params is not None:
+            current_tasks[task_id]["params"] = params
         task_logs[task_id] = []
         task_log_sequences[task_id] = 0
         task_stop_flags[task_id] = False
@@ -823,13 +939,26 @@ def create_task(
             for exclusive_group_id in exclusive_group_ids:
                 _active_group_tasks[exclusive_group_id] = task_id
         else:
-            # 采集完成后自动入库复用父任务的群组租约，避免父任务退出后出现并发空窗。
+            # 采集完成后自动入库复用父任务的群租约，避免父任务退出后出现并发空窗。
             for group in all_group_ids:
                 owner_id = _active_group_tasks.get(group)
                 owner = current_tasks.get(owner_id, {})
                 if owner_id and owner.get("status") in {"pending", "running", "paused", "stopping"}:
                     if group in {str(item) for item in (owner.get("group_ids") or [])}:
                         _active_group_tasks[group] = task_id
+
+    # 参数落库放在锁外：SQLite 写入不应延长任务状态锁的持有时间
+    if params is not None:
+        try:
+            save_task_params(
+                task_id,
+                task_type,
+                params=params,
+                group_id=normalized_group_id,
+                group_ids=all_group_ids,
+            )
+        except Exception as exc:
+            log_warning(f"写入任务参数失败: task_id={task_id}, error={exc}")
 
     add_task_log(task_id, f"任务创建: {description}")
     return task_id
@@ -926,9 +1055,11 @@ def add_task_log(task_id: str, log_message: str, group_id: Optional[str] = None)
     with task_state_lock:
         logs = task_logs.setdefault(task_id, [])
         logs.append(formatted_log)
-        task_log_sequences[task_id] = task_log_sequences.get(task_id, len(logs) - 1) + 1
+        # 绝对序号 = 该任务累计写入条数（内存可能已被裁剪，不能用 len(logs) 推算）
+        task_log_sequences[task_id] = task_log_sequences.get(task_id, 0) + 1
         task_info = current_tasks.get(task_id, {})
         _update_task_progress_from_log(task_id, log_message)
+        _trim_task_log_memory_locked(task_id)
 
     log_level = _infer_task_log_level(log_message)
     try:
@@ -948,7 +1079,11 @@ def add_task_log(task_id: str, log_message: str, group_id: Optional[str] = None)
 
 
 def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
-    """启动时从磁盘恢复最近任务日志，避免重启后历史日志与历史入口全部为空。"""
+    """启动时从磁盘恢复最近任务日志，避免重启后历史日志与历史入口全部为空。
+
+    每个任务只载入最后 `RESTORED_TASK_LOG_LIMIT` 条，避免历史日志把内存撑满；
+    `task_log_sequences` 记录该任务的真实总条数，SSE 仍按绝对序号续传。
+    """
     restored = 0
     try:
         for task_id, _path, mtime in list_task_log_files(days=days, limit=limit):
@@ -960,11 +1095,11 @@ def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
 
             task_logs[task_id] = []
             task_log_sequences[task_id] = 0
-            for entry in entries:
+            for entry in entries[-RESTORED_TASK_LOG_LIMIT:]:
                 ts = entry.get("timestamp", "")
                 short_ts = ts[11:19] if len(ts) >= 19 else datetime.fromtimestamp(mtime).strftime("%H:%M:%S")
                 task_logs[task_id].append(f"[{short_ts}] {entry['message']}")
-                task_log_sequences[task_id] += 1
+            task_log_sequences[task_id] = len(entries)
 
             metadata = next(
                 (entry for entry in entries if entry.get("group_id") not in (None, "", "-")),
@@ -997,12 +1132,28 @@ def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
 _restore_task_logs_from_disk()
 
 
+_COUNTED_FAILURE_PATTERN = re.compile(r"(?:失败|错误)\s*[:：=]?\s*(\d+)")
+
+
 def _infer_task_log_level(log_message: str) -> str:
-    """根据任务日志内容推断日志级别，便于错误文件聚合。"""
+    """根据任务日志内容推断日志级别，便于错误文件聚合。
+
+    「失败 0」这类统计行（例如「已处理 50，入库 50，失败 0」）只是汇总，
+    只有失败数量大于 0 时才判定为错误，避免正常完成的任务污染错误日志。
+    """
     message = str(log_message)
-    if any(marker in message for marker in ("❌", "失败", "异常", "错误", "failed", "error")):
+    lowered = message.lower()
+    counted_failures = [int(count) for count in _COUNTED_FAILURE_PATTERN.findall(message)]
+    has_error = any(marker in message for marker in ("❌", "异常", "traceback")) or any(
+        marker in lowered for marker in ("failed", "error")
+    )
+    if not has_error and any(marker in message for marker in ("失败", "错误")):
+        has_error = not counted_failures or any(count > 0 for count in counted_failures)
+    if has_error:
         return "ERROR"
-    if any(marker in message for marker in ("⚠️", "警告", "重试", "warning", "retry")):
+    if any(marker in message for marker in ("⚠️", "警告", "重试")) or any(
+        marker in lowered for marker in ("warning", "retry")
+    ):
         return "WARNING"
     return "INFO"
 
@@ -1010,6 +1161,42 @@ def broadcast_log(task_id: str, log_message: str):
     """广播日志到SSE连接"""
     # 这个函数现在主要用于存储日志，实际的SSE广播在stream端点中实现
     pass
+
+def _trim_task_log_memory_locked(task_id: str) -> None:
+    """把单任务的内存日志裁剪到尾部窗口（调用方需持有 task_state_lock）。
+
+    完整日志仍由 `log_task_event` 落到磁盘（`output/logs/tasks/<task_id>.log`）。
+    裁剪掉的前缀条数记录在 `task_log_offsets` 里，SSE 用「偏移 + 下标」还原绝对序号，
+    因此裁剪不会造成重复或跳号。
+    """
+    logs = task_logs.get(task_id)
+    if logs is None or len(logs) <= TASK_LOG_MEMORY_LIMIT:
+        return
+    overflow = len(logs) - TASK_LOG_MEMORY_LIMIT
+    del logs[:overflow]
+    task_log_offsets[task_id] = task_log_offsets.get(task_id, 0) + overflow
+
+
+def _log_absolute_range(task_id: str) -> Tuple[List[str], int]:
+    """返回 (内存中的日志窗口, 窗口首条的绝对序号-1)。调用方需持有 task_state_lock。"""
+    logs = list(task_logs.get(task_id, []))
+    return logs, task_log_offsets.get(task_id, 0)
+
+
+def _retire_finished_tasks_locked() -> None:
+    """终态任务太多时，把最老的从内存移出（历史日志仍可从磁盘恢复）。调用方需持有 task_state_lock。"""
+    if len(current_tasks) <= MAX_RETAINED_FINISHED_TASKS:
+        return
+    finished = [
+        (str(task.get("updated_at") or task.get("created_at") or ""), task_id)
+        for task_id, task in current_tasks.items()
+        if task.get("status") in {"completed", "failed", "cancelled"}
+    ]
+    overflow = len(current_tasks) - MAX_RETAINED_FINISHED_TASKS
+    for _stamp, task_id in sorted(finished)[:max(overflow, 0)]:
+        current_tasks.pop(task_id, None)
+        # 保留 task_logs/task_log_metadata，历史日志入口仍可列出并查看
+
 
 def build_stealth_headers(cookie: str) -> Dict[str, str]:
     """构造更接近官网的请求头，提升成功率"""
@@ -1061,6 +1248,8 @@ def update_task(
         task = current_tasks.get(task_id)
         if not task:
             return
+        # 任何状态更新都是回收终态任务的时机，避免 current_tasks 长期只增不减
+        _retire_finished_tasks_locked()
         previous_status = task.get("status")
         if previous_status in {"completed", "failed", "cancelled"}:
             return
@@ -1088,6 +1277,10 @@ def update_task(
             if progress.get("total"):
                 progress["current"] = progress["total"]
             task["progress"] = progress
+
+        if status in {"completed", "failed", "cancelled"}:
+            # 终态任务只保留最近若干个，避免长跑后 current_tasks 无限增长
+            _retire_finished_tasks_locked()
 
     add_task_log(task_id, f"状态更新: {message}")
 
@@ -1335,6 +1528,8 @@ def _release_group_task(task_id: str) -> None:
         for exclusive_group_id in group_ids:
             if _active_group_tasks.get(exclusive_group_id) == task_id:
                 _active_group_tasks.pop(exclusive_group_id, None)
+    # 采集/下载/入库任务结束往往改变了群目录内容，让其占用统计下次重新计算
+    _invalidate_group_storage_cache()
 
 
 def _background_task_done(task: asyncio.Task) -> None:
@@ -2626,12 +2821,12 @@ def _extract_import_archive(archive_bytes: bytes, strategy: str = "skip") -> Dic
 
 # API路由定义
 @app.get("/")
-async def root():
+def root():
     """根路径"""
     return {"message": "知识星球数据采集器 API 服务", "version": "1.0.0"}
 
 @app.get("/api/health")
-async def health_check():
+def health_check():
     """健康检查"""
     return {"status": "healthy", "timestamp": datetime.now()}
 
@@ -2773,7 +2968,7 @@ args = [
 
 
 @app.get("/api/assets/mcp.svg")
-async def get_mcp_icon():
+def get_mcp_icon():
     """读取项目根目录下的 MCP 图标。"""
     icon_path = os.path.join(project_root, "mcp.svg")
     if not os.path.isfile(icon_path):
@@ -2782,7 +2977,7 @@ async def get_mcp_icon():
 
 
 @app.get("/api/mcp/prompt")
-async def get_mcp_prompt():
+def get_mcp_prompt():
     """生成用于接入 MCP 的复制提示词。"""
     script_path = os.path.join(project_root, "zsxq_mcp.py")
     database_path = _find_default_mcp_database_path()
@@ -2966,7 +3161,7 @@ def _start_export_background(coroutine) -> bool:
 
 
 @app.post("/api/export/all/start")
-async def start_all_export():
+def start_all_export():
     """启动后台全量导出任务，立即返回。"""
     if not _reserve_export("all_output"):
         with export_state_lock:
@@ -3002,7 +3197,7 @@ async def start_groups_export(request: Request):
 
 
 @app.get("/api/export/progress")
-async def get_export_progress():
+def get_export_progress():
     with export_state_lock:
         data = dict(export_state)
     data.pop("zip_path", None)
@@ -3010,7 +3205,7 @@ async def get_export_progress():
 
 
 @app.get("/api/export/all/progress")
-async def get_all_export_progress():
+def get_all_export_progress():
     with export_state_lock:
         data = dict(export_state)
     data.pop("zip_path", None)
@@ -3019,7 +3214,7 @@ async def get_all_export_progress():
 
 @app.get("/api/export/download")
 @app.get("/api/export/all/download")
-async def download_all_export():
+def download_all_export():
     with export_state_lock:
         zip_path = export_state.get("zip_path")
         filename = export_state.get("filename") or "zsxq_output.zip"
@@ -3141,14 +3336,14 @@ async def confirm_import_archive(request: Request):
 
 
 @app.get("/api/import/progress")
-async def get_import_progress():
+def get_import_progress():
     """返回最近一次导入的进度快照。"""
     with import_progress_lock:
         return dict(import_progress)
 
 
 @app.get("/api/import/reports")
-async def list_import_reports():
+def list_import_reports():
     """列出最近的导入报告摘要。"""
     reports_dir = os.path.join(data_dir, "output", "logs", "imports")
     if not os.path.isdir(reports_dir):
@@ -3177,7 +3372,7 @@ async def list_import_reports():
 
 
 @app.get("/api/import/reports/{report_id}")
-async def get_import_report(report_id: str):
+def get_import_report(report_id: str):
     """读取单个导入报告。"""
     if os.path.sep in report_id or os.path.altsep and os.path.altsep in report_id:
         raise HTTPException(status_code=400, detail="非法的报告 ID")
@@ -3192,17 +3387,17 @@ async def get_import_report(report_id: str):
 
 
 @app.get("/api/license/status")
-async def api_get_license_status():
+def api_get_license_status():
     return get_license_status()
 
 
 @app.get("/api/license/machine-code")
-async def api_get_machine_code():
+def api_get_machine_code():
     return {"machine_code": get_machine_code()}
 
 
 @app.post("/api/license/activate")
-async def api_activate_license(payload: LicenseActivateRequest):
+def api_activate_license(payload: LicenseActivateRequest):
     try:
         return activate_license(payload.license_key)
     except ValueError as exc:
@@ -3212,22 +3407,22 @@ async def api_activate_license(payload: LicenseActivateRequest):
 
 
 @app.post("/api/license/deactivate")
-async def api_deactivate_license():
+def api_deactivate_license():
     return deactivate_license()
 
 
 @app.post("/api/license/refresh")
-async def api_refresh_license():
+def api_refresh_license():
     return get_license_status()
 
 
 @app.get("/api/license/debug")
-async def api_license_debug():
+def api_license_debug():
     return license_debug_info()
 
 
 @app.get("/api/config")
-async def get_config():
+def get_config():
     """获取当前配置"""
     try:
         config = load_config() or {}
@@ -3253,7 +3448,7 @@ async def get_config():
         raise HTTPException(status_code=500, detail=f"获取配置失败: {str(e)}")
 
 @app.post("/api/config")
-async def update_config(config: ConfigModel):
+def update_config(config: ConfigModel):
     """更新配置（字段级合并，避免覆盖未提交的隐藏配置）"""
     global crawler_instance
     try:
@@ -3296,7 +3491,7 @@ async def update_config(config: ConfigModel):
 
 
 @app.get("/api/settings/schedule")
-async def get_schedule_settings():
+def get_schedule_settings():
     """获取定时采集+下载配置与运行状态"""
     try:
         if _schedule_manager is None:
@@ -3311,7 +3506,7 @@ async def get_schedule_settings():
 
 
 @app.post("/api/settings/schedule")
-async def update_schedule_settings(request: ScheduleSettingsRequest):
+def update_schedule_settings(request: ScheduleSettingsRequest):
     """保存定时采集+下载配置（独立文件，立即生效）"""
     try:
         settings = ScheduleSettings(
@@ -3324,6 +3519,7 @@ async def update_schedule_settings(request: ScheduleSettingsRequest):
             run_download=request.run_download,
             keep_logs=request.keep_logs,
             runs_per_window=request.runs_per_window,
+            catch_up_missed_windows=request.catch_up_missed_windows,
         )
         if _schedule_manager:
             saved = _schedule_manager.update_settings(settings)
@@ -3336,7 +3532,7 @@ async def update_schedule_settings(request: ScheduleSettingsRequest):
 
 
 @app.post("/api/schedule/run-now")
-async def run_schedule_now():
+def run_schedule_now():
     """立即执行一次定时采集+下载（用于测试/手动触发）"""
     active = get_active_task_ids()
     if active:
@@ -3358,7 +3554,7 @@ async def run_schedule_now():
 
 
 @app.post("/api/schedule/skip-current")
-async def skip_current_schedule_session():
+def skip_current_schedule_session():
     """停止当日当前时段的定时采集（下一时段自动恢复）。"""
     try:
         if _schedule_manager is None:
@@ -3385,7 +3581,7 @@ def _ensure_no_active_tasks() -> None:
 
 
 @app.delete("/api/local-data/reset")
-async def reset_all_local_data():
+def reset_all_local_data():
     _ensure_no_active_tasks()
     try:
         details = {
@@ -3477,14 +3673,15 @@ async def reset_all_local_data():
 
         _local_groups_cache["ids"] = set()
         _local_groups_cache["scanned_at"] = time.time()
-        _account_detect_cache["built_at"] = 0
-        _account_detect_cache["group_to_account"] = {}
-        _account_detect_cache["cookie_by_account"] = {}
+        _invalidate_group_storage_cache()
+        clear_account_detect_cache()
 
         global task_counter
         current_tasks.clear()
         task_logs.clear()
         task_log_sequences.clear()
+        task_log_offsets.clear()
+        task_log_metadata.clear()
         task_stop_flags.clear()
         task_pause_events.clear()
         sse_connections.clear()
@@ -3510,7 +3707,7 @@ async def reset_all_local_data():
 
 # 账号管理 API
 @app.get("/api/accounts")
-async def list_accounts():
+def list_accounts():
     """获取所有账号列表"""
     try:
         sql_mgr = get_accounts_sql_manager()
@@ -3520,7 +3717,7 @@ async def list_accounts():
         raise HTTPException(status_code=500, detail=f"Failed to retrieve account list: {str(e)}")
 
 @app.post("/api/accounts")
-async def create_account(request: AccountCreateRequest):
+def create_account(request: AccountCreateRequest):
     """创建新账号"""
     try:
         sql_mgr = get_accounts_sql_manager()
@@ -3541,7 +3738,7 @@ async def create_account(request: AccountCreateRequest):
         raise HTTPException(status_code=500, detail=f"Failed to create account: {str(e)}")
 
 @app.delete("/api/accounts/{account_id}")
-async def remove_account(account_id: str):
+def remove_account(account_id: str):
     """删除账号"""
     try:
         sql_mgr = get_accounts_sql_manager()
@@ -3557,7 +3754,7 @@ async def remove_account(account_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to delete account: {str(e)}")
 
 @app.post("/api/groups/{group_id}/assign-account")
-async def assign_account_to_group(group_id: str, request: AssignGroupAccountRequest):
+def assign_account_to_group(group_id: str, request: AssignGroupAccountRequest):
     """兼容旧接口：社群账号绑定已废弃，统一改为运行时自动匹配。"""
     try:
         return {
@@ -3570,7 +3767,8 @@ async def assign_account_to_group(group_id: str, request: AssignGroupAccountRequ
         raise HTTPException(status_code=500, detail=f"Failed to assign account: {str(e)}")
 
 @app.get("/api/groups/{group_id}/account")
-async def get_group_account(group_id: str):
+def get_group_account(group_id: str):
+    """获取群组当前自动匹配到的账号（同步 def，避免账号探测阻塞事件循环）。"""
     try:
         summary = get_account_summary_for_group_auto(group_id)
         return {"account": summary}
@@ -3611,7 +3809,7 @@ def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict
 
 
 @app.get("/api/accounts/{account_id}/self")
-async def get_account_self(account_id: str):
+def get_account_self(account_id: str):
     """仅返回数据库中已持久化的账号自我信息；若无则返回 None（请前端调用 refresh 主动刷新）。
 
     注意：此端点必须保持只读且快速，否则会阻塞 FastAPI 事件循环并拖慢账号管理页切换。
@@ -3646,7 +3844,7 @@ async def refresh_account_self(account_id: str):
         raise HTTPException(status_code=500, detail=f"Failed to refresh account info: {str(e)}")
 
 @app.get("/api/groups/{group_id}/self")
-async def get_group_account_self(group_id: str):
+def get_group_account_self(group_id: str):
     """仅返回群组当前使用账号的已持久化自我信息；若无则返回 None。
 
     注意：此端点只读，不会主动抓取 zsxq API，避免阻塞事件循环。
@@ -3664,8 +3862,11 @@ async def get_group_account_self(group_id: str):
 async def refresh_group_account_self(group_id: str):
     """强制抓取群组当前使用账号的自我信息并持久化（在线程池执行，不阻塞事件循环）"""
     try:
-        summary = get_account_summary_for_group_auto(group_id)
-        cookie = get_cookie_for_group(group_id)
+        # 账号探测与 Cookie 解析都是同步 IO，放到线程池里，避免冻结事件循环
+        summary, cookie = await asyncio.to_thread(
+            lambda: (get_account_summary_for_group_auto(group_id),
+                     get_cookie_for_group(group_id))
+        )
         account_id = (summary or {}).get('id', 'default')
 
         if not cookie:
@@ -3681,7 +3882,7 @@ async def refresh_group_account_self(group_id: str):
         raise HTTPException(status_code=500, detail=f"刷新群组账号信息失败: {str(e)}")
 
 @app.get("/api/database/stats")
-async def get_database_stats():
+def get_database_stats():
     """获取数据库统计信息"""
     try:
         configured = is_configured()
@@ -3799,20 +4000,42 @@ async def get_database_stats():
         raise HTTPException(status_code=500, detail=f"获取数据库统计失败: {str(e)}")
 
 @app.get("/api/tasks")
-async def get_tasks():
+def get_tasks():
     """获取所有任务状态"""
     return list(current_tasks.values())
 
-@app.get("/api/tasks/{task_id}")
-async def get_task(task_id: str):
-    """获取特定任务状态"""
-    if task_id not in current_tasks:
-        raise HTTPException(status_code=404, detail="任务不存在")
 
-    return current_tasks[task_id]
+@app.get("/api/tasks/{task_id}")
+def get_task(task_id: str):
+    """获取特定任务状态；重启后从 task_params 表恢复参数，状态由日志元数据兜底。"""
+    task = current_tasks.get(task_id)
+    if task is None:
+        # 重启后内存里没有该任务：用磁盘恢复的元数据 + 参数表拼一份只读结果
+        meta = task_log_metadata.get(task_id)
+        params_record = get_task_params(task_id)
+        if not meta and not params_record:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        task = dict(meta or {})
+        task.setdefault("task_id", task_id)
+        task.setdefault("status", "unknown")
+        task.setdefault("result", None)
+        task.setdefault("progress", None)
+        if params_record:
+            task.setdefault("type", params_record.get("task_type"))
+            task.setdefault("group_id", params_record.get("group_id"))
+            task["params"] = params_record.get("params") or {}
+            task["params_created_at"] = params_record.get("created_at")
+        return task
+
+    # 运行中的任务若内存里没有 params（例如由旧代码创建），回落到数据库
+    if not task.get("params"):
+        params_record = get_task_params(task_id)
+        if params_record:
+            task["params"] = params_record.get("params") or {}
+    return task
 
 @app.post("/api/tasks/{task_id}/stop")
-async def stop_task_api(task_id: str):
+def stop_task_api(task_id: str):
     """停止任务"""
     if stop_task(task_id):
         return {"message": "任务停止请求已发送", "task_id": task_id}
@@ -3821,7 +4044,7 @@ async def stop_task_api(task_id: str):
 
 
 @app.post("/api/tasks/{task_id}/pause")
-async def pause_task_api(task_id: str):
+def pause_task_api(task_id: str):
     """暂停任务（在下一个检查点生效）"""
     if pause_task(task_id):
         return {"message": "任务暂停请求已发送", "task_id": task_id}
@@ -3829,7 +4052,7 @@ async def pause_task_api(task_id: str):
 
 
 @app.post("/api/tasks/{task_id}/resume")
-async def resume_task_api(task_id: str):
+def resume_task_api(task_id: str):
     """继续已暂停的任务"""
     if resume_task(task_id):
         return {"message": "任务已继续", "task_id": task_id}
@@ -3912,8 +4135,8 @@ def run_crawl_historical_task(task_id: str, group_id: str, pages: int, per_page:
             update_task(task_id, "failed", f"爬取失败: {str(e)}")
 
 def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int], sort_by: str,
-                          download_interval: float = 1.0, long_sleep_interval: float = 60.0,
-                          files_per_batch: int = 10, download_interval_min: Optional[float] = None,
+                          download_interval: Optional[float] = None, long_sleep_interval: Optional[float] = None,
+                          files_per_batch: Optional[int] = None, download_interval_min: Optional[float] = None,
                           download_interval_max: Optional[float] = None,
                           long_sleep_interval_min: Optional[float] = None,
                           long_sleep_interval_max: Optional[float] = None,
@@ -3960,10 +4183,19 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         downloader.log_callback = log_callback
         downloader.stop_check_func = stop_check
 
-        add_task_log(task_id, f"⚙️ 下载配置:")
-        add_task_log(task_id, f"   ⏱️ 单次下载间隔: {download_interval}秒")
-        add_task_log(task_id, f"   😴 长休眠间隔: {long_sleep_interval}秒")
-        add_task_log(task_id, f"   📦 批次大小: {files_per_batch}个文件")
+        add_task_log(task_id, "⚙️ 下载配置:")
+        add_task_log(
+            task_id,
+            f"   ⏱️ 单次下载间隔: {download_interval if download_interval is not None else f'{download_interval_min}~{download_interval_max}（系统设置）'}秒",
+        )
+        add_task_log(
+            task_id,
+            f"   😴 长休眠间隔: {long_sleep_interval if long_sleep_interval is not None else f'{long_sleep_interval_min}~{long_sleep_interval_max}（系统设置）'}秒",
+        )
+        add_task_log(
+            task_id,
+            f"   📦 批次大小: {files_per_batch if files_per_batch is not None else '跟随系统设置'}个文件",
+        )
         if collect_mode:
             add_task_log(task_id, f"   🔄 文件列表刷新模式: {collect_mode}")
         add_task_log(task_id, f"   🔍 状态筛选: {status_filter}")
@@ -4031,7 +4263,7 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         if is_task_stopped(task_id):
             return
 
-        add_task_log(task_id, f"✅ 文件下载完成！")
+        add_task_log(task_id, "✅ 文件下载完成！")
         update_task(task_id, "completed", "文件下载完成", {"downloaded_files": result})
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -4062,10 +4294,12 @@ def _topic_time_reached_window(topic_time: str, window: str) -> bool:
 
 
 def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool, run_download: bool,
-                             window: str = "手动触发", report_to_schedule: bool = True) -> None:
+                             window: str = "手动触发", report_to_schedule: bool = True,
+                             session_key: str = "") -> None:
     """定时一轮：按顺序对每个群组执行采集与下载（复用现成任务执行体）。
 
     report_to_schedule=False 用于手动触发，避免污染定时时段的成功次数与排期。
+    session_key 非空时，任务完成后回报调度器该时段实例已执行，防止启动补跑重复触发。
     """
     run_lines: List[str] = []
     current_group: Optional[str] = None
@@ -4177,7 +4411,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
             result_summary += f"，{failed_items} 项失败"
             emit(f"❌ 定时任务失败：{result_summary}")
             if _schedule_manager and report_to_schedule:
-                _schedule_manager.report_run_result(False, window, result_summary, run_lines)
+                _schedule_manager.report_run_result(False, window, result_summary, run_lines, session_key=session_key)
             update_task(task_id, "failed", f"定时任务失败：{result_summary}")
         else:
             emit(f"✅ 定时任务完成：{result_summary}")
@@ -4185,7 +4419,8 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
             if empty_run:
                 emit("↻ 本轮未采集到新话题，本时段不消耗采集次数，将在随机间隔后重试")
             if _schedule_manager and report_to_schedule:
-                _schedule_manager.report_run_result(True, window, result_summary, run_lines, empty_run=empty_run)
+                _schedule_manager.report_run_result(True, window, result_summary, run_lines,
+                                                    empty_run=empty_run, session_key=session_key)
             update_task(task_id, "completed", "定时任务完成")
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -4193,15 +4428,17 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
             update_task(task_id, "failed", f"定时任务失败: {e}")
             if _schedule_manager and report_to_schedule:
                 _schedule_manager.report_run_result(
-                    False, window, f"失败: {e}", run_lines + [f"❌ 定时任务失败: {e}"]
+                    False, window, f"失败: {e}", run_lines + [f"❌ 定时任务失败: {e}"],
+                    session_key=session_key,
                 )
 
 
-def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> str:
+def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str, session_key: str = "") -> str:
     """调度器回调：创建后台任务执行一轮定时采集+下载。
 
     返回空字符串表示已启动；返回非空字符串表示本次未能启动的原因（供调度器
     记录到采集日志并按短间隔重试，而不是静默跳过整段窗口）。
+    session_key 用于把「该时段实例已执行」回报给调度器，避免启动补跑重复触发。
     """
     active = get_active_task_ids()
     if active:
@@ -4227,7 +4464,7 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> str:
     try:
         _spawn_task_worker(
             task_id, run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
-            settings.run_download, window_key,
+            settings.run_download, window_key, True, session_key,
         )
     except Exception as exc:
         log_error(f"定时任务启动失败: {exc}", exception=exc)
@@ -4321,11 +4558,7 @@ def run_single_file_download_task(task_id: str, group_id: str, file_id: int):
             actual_file_name = actual_file_info.get('name', f'file_{file_id}')
             actual_file_size = actual_file_info.get('size', 0)
 
-            import os
-            safe_filename = "".join(c for c in actual_file_name if c.isalnum() or c in '._-（）()[]{}')
-            if not safe_filename:
-                safe_filename = f"file_{file_id}"
-            local_path = os.path.join(downloader.download_dir, safe_filename)
+            local_path = downloader._resolve_download_target(file_id, actual_file_name, actual_file_size)
 
             if os.path.exists(local_path):
                 actual_file_size = os.path.getsize(local_path)
@@ -4358,11 +4591,7 @@ def run_single_file_download_task(task_id: str, group_id: str, file_id: int):
             actual_file_size = actual_file_info.get('size', 0)
 
             # 检查本地文件获取实际大小
-            import os
-            safe_filename = "".join(c for c in actual_file_name if c.isalnum() or c in '._-（）()[]{}')
-            if not safe_filename:
-                safe_filename = f"file_{file_id}"
-            local_path = os.path.join(downloader.download_dir, safe_filename)
+            local_path = downloader._resolve_download_target(file_id, actual_file_name, actual_file_size)
 
             if os.path.exists(local_path):
                 actual_file_size = os.path.getsize(local_path)
@@ -4494,11 +4723,7 @@ def run_single_file_download_task_with_info(task_id: str, group_id: str, file_id
             actual_file_name = actual_file_info.get('name', f'file_{file_id}')
             actual_file_size = actual_file_info.get('size', 0)
 
-            import os
-            safe_filename = "".join(c for c in actual_file_name if c.isalnum() or c in '._-（）()[]{}')
-            if not safe_filename:
-                safe_filename = f"file_{file_id}"
-            local_path = os.path.join(downloader.download_dir, safe_filename)
+            local_path = downloader._resolve_download_target(file_id, actual_file_name, actual_file_size)
 
             if os.path.exists(local_path):
                 actual_file_size = os.path.getsize(local_path)
@@ -4531,11 +4756,7 @@ def run_single_file_download_task_with_info(task_id: str, group_id: str, file_id
             actual_file_size = actual_file_info.get('size', 0)
 
             # 检查本地文件获取实际大小
-            import os
-            safe_filename = "".join(c for c in actual_file_name if c.isalnum() or c in '._-（）()[]{}')
-            if not safe_filename:
-                safe_filename = f"file_{file_id}"
-            local_path = os.path.join(downloader.download_dir, safe_filename)
+            local_path = downloader._resolve_download_target(file_id, actual_file_name, actual_file_size)
 
             if os.path.exists(local_path):
                 actual_file_size = os.path.getsize(local_path)
@@ -4693,24 +4914,49 @@ def fetch_groups_from_api(cookie: str) -> List[dict]:
 
     try:
         response = requests.get('https://api.zsxq.com/v2/groups', headers=headers, timeout=30)
-        response.raise_for_status()
-
-        data = response.json()
-        if data.get('succeeded'):
-            return data.get('resp_data', {}).get('groups', [])
-        else:
-            raise Exception(f"API返回失败: {data.get('error_message', '未知错误')}")
     except requests.RequestException as e:
         raise Exception(f"网络请求失败: {str(e)}")
-    except Exception as e:
-        raise Exception(f"获取群组列表失败: {str(e)}")
+
+    # 官方在 401/403 等情况下会带 JSON 说明（code/error）；先解析响应体再判断状态码，
+    # 这样「Cookie 失效」能明确写进错误信息，而不是只留一句 "401 Client Error"。
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+
+    if response.status_code >= 400 and not isinstance(data, dict):
+        raise Exception(f"网络请求失败: {response.status_code} Client Error")
+
+    if not isinstance(data, dict):
+        raise Exception("响应格式异常: 顶层不是对象")
+
+    if data.get('succeeded'):
+        resp_data = data.get('resp_data') or {}
+        if not isinstance(resp_data, dict):
+            raise Exception("响应格式异常: resp_data 不是对象")
+        groups = resp_data.get('groups')
+        return groups if isinstance(groups, list) else []
+
+    # 失败分支：官方在不同错误下返回的字段并不一致（如 401 只给 code/error），
+    # 之前只读 error_message，导致一律显示「未知错误」，无法判断是 Cookie 失效
+    # 还是风控 / 服务端异常。这里按优先级把 code 与可用的描述一起带出来。
+    error_code = data.get('code') or data.get('error_code') or response.status_code
+    error_text = (
+        data.get('error_message')
+        or data.get('error')
+        or data.get('message')
+        or ((data.get('info') or {}).get('message') if isinstance(data.get('info'), dict) else None)
+        or '接口未返回错误描述'
+    )
+    raise Exception(f"API返回失败: code={error_code if error_code is not None else '-'}, {error_text}")
 
 # 爬取相关API路由
 @app.post("/api/crawl/historical/{group_id}")
 async def crawl_historical(group_id: str, request: CrawlHistoricalRequest):
     """爬取历史数据"""
     try:
-        task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
+        task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id,
+                              params=request.model_dump())
         await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
         _spawn_task_worker(task_id, run_crawl_historical_task, task_id, group_id, request.pages, request.per_page, request)
 
@@ -4724,7 +4970,8 @@ async def crawl_historical(group_id: str, request: CrawlHistoricalRequest):
 async def crawl_all(group_id: str, request: CrawlSettingsRequest):
     """全量爬取所有历史数据"""
     try:
-        task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})", group_id)
+        task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})", group_id,
+                              params=request.model_dump())
         await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_all_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
@@ -4794,7 +5041,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest):
                     update_task(task_id, "failed", "会员已过期", {"expired": True, "code": result.get('code'), "message": result.get('message')})
                     return
 
-                add_task_log(task_id, f"🎉 全量爬取完成！")
+                add_task_log(task_id, "🎉 全量爬取完成！")
                 add_task_log(task_id, f"📊 最终统计: 新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}, 总页数: {result.get('pages', 0)}")
                 trigger_auto_image_backfill(group_id, source_task_id=task_id)
                 complete_crawl_task(task_id, group_id, "全量爬取完成", result)
@@ -4815,7 +5062,8 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest):
 async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest):
     """增量爬取历史数据"""
     try:
-        task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
+        task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id,
+                              params=request.model_dump())
         await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_incremental_task(task_id: str, group_id: str, pages: int, per_page: int, crawl_settings: CrawlHistoricalRequest = None):
@@ -4884,7 +5132,8 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest):
 async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsRequest):
     """获取最新记录：智能增量更新"""
     try:
-        task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})", group_id)
+        task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})", group_id,
+                              params=request.model_dump())
         await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_latest_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
@@ -4957,10 +5206,11 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
 
 # 文件相关API路由
 @app.post("/api/files/collect/{group_id}")
-async def collect_files(group_id: str, mode: Literal["latest", "incremental"] = "incremental"):
+def collect_files(group_id: str, mode: Literal["latest", "incremental"] = "incremental"):
     """收集文件列表"""
     try:
-        task_id = create_task("collect_files", "收集文件列表", group_id)
+        task_id = create_task("collect_files", "收集文件列表", group_id,
+                              params={"mode": mode})
 
         def run_collect_files_task(task_id: str, group_id: str, mode: str):
             try:
@@ -5005,7 +5255,7 @@ async def collect_files(group_id: str, mode: Literal["latest", "incremental"] = 
                 if is_task_stopped(task_id):
                     return
 
-                add_task_log(task_id, f"✅ 文件列表收集完成！")
+                add_task_log(task_id, "✅ 文件列表收集完成！")
                 update_task(task_id, "completed", "文件列表收集完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
@@ -5026,10 +5276,15 @@ async def collect_files(group_id: str, mode: Literal["latest", "incremental"] = 
         raise HTTPException(status_code=500, detail=f"创建文件收集任务失败: {str(e)}")
 
 @app.post("/api/files/download/{group_id}")
-async def download_files(group_id: str, request: FileDownloadRequest):
+def download_files(group_id: str, request: FileDownloadRequest):
     """下载文件"""
     try:
-        task_id = create_task("download_files", f"下载文件 (排序: {request.sort_by})", group_id)
+        task_id = create_task(
+            "download_files",
+            f"下载文件 (排序: {request.sort_by})",
+            group_id,
+            params=request.model_dump(),
+        )
 
         # 添加后台任务
         _spawn_task_worker(
@@ -5048,11 +5303,12 @@ async def download_files(group_id: str, request: FileDownloadRequest):
         raise HTTPException(status_code=500, detail=f"创建文件下载任务失败: {str(e)}")
 
 @app.post("/api/files/download-single/{group_id}/{file_id}")
-async def download_single_file(group_id: str, file_id: int,
+def download_single_file(group_id: str, file_id: int,
                               file_name: Optional[str] = None, file_size: Optional[int] = None):
     """下载单个文件"""
     try:
-        task_id = create_task("download_single_file", f"下载单个文件 (ID: {file_id})", group_id)
+        task_id = create_task("download_single_file", f"下载单个文件 (ID: {file_id})", group_id,
+                              params={"file_id": str(file_id), "file_name": file_name, "file_size": file_size})
 
         # 添加后台任务
         _spawn_task_worker(
@@ -5067,7 +5323,7 @@ async def download_single_file(group_id: str, file_id: int,
         raise HTTPException(status_code=500, detail=f"创建单个文件下载任务失败: {str(e)}")
 
 @app.get("/api/files/status/{group_id}/{file_id}")
-async def get_file_status(group_id: str, file_id: int):
+def get_file_status(group_id: str, file_id: int):
     """获取文件下载状态"""
     file_db = None
     try:
@@ -5102,15 +5358,11 @@ async def get_file_status(group_id: str, file_id: int):
 
         file_name, file_size, download_status = result
 
-        # 检查本地文件是否存在
-        import os
-        safe_filename = "".join(c for c in file_name if c.isalnum() or c in '._-（）()[]{}')
-        if not safe_filename:
-            safe_filename = f"file_{file_id}"
-
+        # 检查本地文件是否存在（可能与正常名或冲突后缀名任一匹配）
         path_manager = get_db_path_manager()
         download_dir = os.path.join(path_manager.get_group_dir(group_id), "downloads")
-        file_path = os.path.join(download_dir, safe_filename)
+        candidates = download_path_candidates(download_dir, file_name, file_id)
+        file_path = next((path for path in candidates if os.path.exists(path)), candidates[0])
 
         local_exists = os.path.exists(file_path)
         local_size = os.path.getsize(file_path) if local_exists else 0
@@ -5134,18 +5386,14 @@ async def get_file_status(group_id: str, file_id: int):
             file_db.close()
 
 @app.get("/api/files/check-local/{group_id}")
-async def check_local_file_status(group_id: str, file_name: str, file_size: int):
+def check_local_file_status(group_id: str, file_name: str, file_size: int):
     """检查本地文件状态（不依赖数据库）"""
     try:
-        # 清理文件名
-        import os
-        safe_filename = "".join(c for c in file_name if c.isalnum() or c in '._-（）()[]{}')
-        if not safe_filename:
-            safe_filename = file_name
-
+        # 清理文件名（与下载器同一份规则，避免状态查询与落地路径不一致）
         path_manager = get_db_path_manager()
         download_dir = os.path.join(path_manager.get_group_dir(group_id), "downloads")
-        file_path = os.path.join(download_dir, safe_filename)
+        file_path = resolve_download_path(download_dir, file_name)
+        safe_filename = os.path.basename(file_path)
 
         local_exists = os.path.exists(file_path)
         local_size = os.path.getsize(file_path) if local_exists else 0
@@ -5164,7 +5412,7 @@ async def check_local_file_status(group_id: str, file_name: str, file_size: int)
         raise HTTPException(status_code=500, detail=f"检查本地文件失败: {str(e)}")
 
 @app.get("/api/files/stats/{group_id}")
-async def get_file_stats(group_id: str):
+def get_file_stats(group_id: str):
     """获取指定群组的文件统计信息"""
     file_db = None
     try:
@@ -5179,13 +5427,16 @@ async def get_file_stats(group_id: str):
         columns = [col[1] for col in file_db.cursor.fetchall()]
 
         if 'download_status' in columns:
-            # 新版本数据库，有download_status列
+            # 新版本数据库，有download_status列。
+            # skipped 表示「本地已存在完整文件」——本质上是已下载成功，
+            # 必须计入 downloaded，否则 downloaded+pending+failed 永远凑不齐总数。
             file_db.cursor.execute("""
                 SELECT
                     COUNT(*) as total_files,
-                    COUNT(CASE WHEN download_status IN ('completed', 'downloaded') THEN 1 END) as downloaded,
+                    COUNT(CASE WHEN download_status IN ('completed', 'downloaded', 'skipped') THEN 1 END) as downloaded,
                     COUNT(CASE WHEN download_status = 'pending' THEN 1 END) as pending,
-                    COUNT(CASE WHEN download_status = 'failed' THEN 1 END) as failed
+                    COUNT(CASE WHEN download_status = 'failed' THEN 1 END) as failed,
+                    COUNT(CASE WHEN download_status = 'skipped' THEN 1 END) as skipped
                 FROM files
             """)
             download_stats = file_db.cursor.fetchone()
@@ -5193,7 +5444,7 @@ async def get_file_stats(group_id: str):
             # 旧版本数据库，没有download_status列，只统计总数
             file_db.cursor.execute("SELECT COUNT(*) FROM files")
             total_files = file_db.cursor.fetchone()[0]
-            download_stats = (total_files, 0, 0, 0)  # 总数, 已下载, 待下载, 失败
+            download_stats = (total_files, 0, 0, 0, 0)  # 总数, 已下载, 待下载, 失败, 跳过
 
         result = {
             "database_stats": stats,
@@ -5201,7 +5452,8 @@ async def get_file_stats(group_id: str):
                 "total_files": download_stats[0] if download_stats else 0,
                 "downloaded": download_stats[1] if download_stats else 0,
                 "pending": download_stats[2] if download_stats else 0,
-                "failed": download_stats[3] if download_stats else 0
+                "failed": download_stats[3] if download_stats else 0,
+                "skipped": download_stats[4] if download_stats and len(download_stats) > 4 else 0,
             }
         }
 
@@ -5215,6 +5467,7 @@ async def get_file_stats(group_id: str):
                     "downloaded": 0,
                     "pending": 0,
                     "failed": 0,
+                    "skipped": 0,
                 },
             }
         raise
@@ -5277,7 +5530,7 @@ async def clear_topic_database(group_id: str):
 
 # 数据查询API路由
 @app.get("/api/topics")
-async def get_topics(page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), search: Optional[str] = Query(None, max_length=200)):
+def get_topics(page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), search: Optional[str] = Query(None, max_length=200)):
     """获取话题列表"""
     try:
         validate_pagination(page, per_page)
@@ -5337,7 +5590,7 @@ async def get_topics(page: int = Query(1, ge=1, le=1_000_000), per_page: int = Q
         raise HTTPException(status_code=500, detail=f"获取话题列表失败: {str(e)}")
 
 @app.get("/api/files/{group_id}")
-async def get_files(group_id: str, page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), status: Optional[str] = Query(None, max_length=32)):
+def get_files(group_id: str, page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), status: Optional[str] = Query(None, max_length=32)):
     """获取指定群组的文件列表"""
     file_db = None
     try:
@@ -5417,6 +5670,103 @@ async def refresh_local_groups():
         # 不报错，返回降级结果
         return {"success": False, "count": len(cached), "groups": sorted(list(cached)), "error": str(e)}
 
+# 首页 /api/groups 拉取「当前账号群列表」的短缓存。
+# 首页会周期刷新，而 Cookie 失效时每次请求都要等一次 1~10s 的网络往返；
+# 成功结果缓存 60s，失败结果负缓存 30s，既挡住重复探测又能较快恢复。
+# 缓存按 Cookie 分桶：账号检测与首页共用同一份结果，避免同一个 Cookie 被探测多次。
+GROUPS_FETCH_CACHE_TTL_SECONDS = 60
+GROUPS_FETCH_FAILURE_TTL_SECONDS = 30
+_groups_fetch_cache: Dict[str, Dict[str, Any]] = {}
+_groups_fetch_locks: Dict[str, threading.Lock] = {}
+_groups_fetch_meta_lock = threading.Lock()
+
+# 兼容旧名字（首页语义）
+HOME_GROUPS_CACHE_TTL_SECONDS = GROUPS_FETCH_CACHE_TTL_SECONDS
+HOME_GROUPS_FAILURE_TTL_SECONDS = GROUPS_FETCH_FAILURE_TTL_SECONDS
+
+# 账号探测并发度：多账号时顺序探测会让首屏等 N 个网络往返。
+ACCOUNT_DETECT_MAX_WORKERS = 4
+
+
+def clear_home_groups_cache() -> None:
+    """失效群列表缓存（账号增删、重新登录后调用）。"""
+    with _groups_fetch_meta_lock:
+        _groups_fetch_cache.clear()
+
+
+def _lock_for_cookie(cookie: str) -> threading.Lock:
+    with _groups_fetch_meta_lock:
+        lock = _groups_fetch_locks.get(cookie)
+        if lock is None:
+            lock = threading.Lock()
+            _groups_fetch_locks[cookie] = lock
+        return lock
+
+
+def fetch_home_groups(cookie: str, force_refresh: bool = False) -> List[dict]:
+    """带 TTL / 负缓存 / 单飞的账号群列表拉取，首页与账号检测共用。
+
+    - 成功：GROUPS_FETCH_CACHE_TTL_SECONDS 内直接复用；
+    - 失败：GROUPS_FETCH_FAILURE_TTL_SECONDS 内直接抛出上次的错误，不再发网络请求；
+    - 同一 Cookie 并发调用只会有一条真正发出请求。
+    """
+    if not cookie:
+        return []
+    if force_refresh:
+        return fetch_groups_from_api(cookie)
+
+    lock = _lock_for_cookie(cookie)
+    with lock:
+        now_ts = time.time()
+        entry = _groups_fetch_cache.get(cookie) or {}
+        if entry.get("groups") is not None and now_ts - entry.get("built_at", 0.0) < GROUPS_FETCH_CACHE_TTL_SECONDS:
+            return entry["groups"]
+        if entry.get("failed_at") and now_ts - entry["failed_at"] < GROUPS_FETCH_FAILURE_TTL_SECONDS:
+            raise Exception(entry.get("error") or "账号群列表获取失败")
+
+        try:
+            groups = fetch_groups_from_api(cookie)
+        except Exception as exc:
+            _groups_fetch_cache[cookie] = {
+                "groups": None,
+                "error": str(exc),
+                "failed_at": time.time(),
+                "built_at": 0.0,
+            }
+            raise
+
+        _groups_fetch_cache[cookie] = {
+            "groups": groups,
+            "error": "",
+            "failed_at": 0.0,
+            "built_at": time.time(),
+        }
+        return groups
+
+
+# 「获取账号群」失败时的降噪状态：首页会周期刷新，同一原因只记一次日志。
+_account_groups_failure_state: Dict[str, Any] = {"reason": ""}
+
+
+def _report_account_groups_failure(reason: str) -> None:
+    """记录账号群拉取失败；仅在失败原因变化时写日志，避免刷屏。
+
+    401/Unauthorized 单独点名，因为这代表 Cookie 真的失效，需要用户去重新登录，
+    与网络抖动、风控等临时故障的处理方式不同。
+    """
+    normalized = reason.strip()
+    if _account_groups_failure_state.get("reason") == normalized:
+        return
+    _account_groups_failure_state["reason"] = normalized
+    lowered = normalized.lower()
+    hint = ""
+    if "401" in normalized or "unauthorized" in lowered:
+        hint = "；该 Cookie 已失效，请到「账号管理」重新登录或更换账号"
+    elif "403" in normalized:
+        hint = "；账号被风控拦截，请稍后重试或降低请求频率"
+    log_warning(f"获取账号群失败，已降级为本地群集合: {normalized}{hint}")
+
+
 def _persist_group_meta_local(group_id: int, info: Dict[str, Any]):
     """
     将群组的封面、名称、群主与时间等元信息持久化到本地目录。
@@ -5453,29 +5803,160 @@ def _persist_group_meta_local(group_id: int, info: Dict[str, Any]):
         print(f"⚠️ 写入本地群组元数据失败: {e}")
 
 
+def get_local_group_meta(gid_int: int) -> Dict[str, Any]:
+    """从本地读取单群元信息：优先 group_meta.json，其次本地话题库。
+
+    纯本地 IO（JSON 文件 + 一次 SQLite 查询），不触发网络请求与账号探测，
+    因此可作为详情页冷启动的「秒开」数据源。
+    """
+    local_name = f"本地群（{gid_int}）"
+    local_type = "local"
+    local_bg = ""
+    owner: Dict[str, Any] = {}
+    join_time = None
+    expiry_time = None
+    last_active_time = None
+    description = ""
+    statistics: Dict[str, Any] = {}
+
+    # 1. 优先读取本地元数据文件（如果之前有账号+本地时已经落盘）
+    try:
+        from pathlib import Path
+
+        path_manager = get_db_path_manager()
+        group_dir = path_manager.get_group_data_dir(str(gid_int))
+        meta_path = Path(group_dir) / "group_meta.json"
+        if meta_path.exists():
+            with meta_path.open("r", encoding="utf-8") as f:
+                meta = json.load(f)
+            local_name = meta.get("name", local_name)
+            local_type = meta.get("type", local_type)
+            local_bg = meta.get("background_url", local_bg)
+            owner = meta.get("owner", {}) or owner
+            statistics = meta.get("statistics", {}) or statistics
+            join_time = meta.get("join_time", join_time)
+            expiry_time = meta.get("expiry_time", expiry_time)
+            last_active_time = meta.get("last_active_time", last_active_time)
+            description = meta.get("description", description)
+    except Exception as e:
+        print(f"⚠️ 读取本地群组 {gid_int} 元数据文件失败: {e}")
+
+    # 2. 若元数据文件中仍缺少信息，再从本地数据库补充
+    try:
+        path_manager = get_db_path_manager()
+        db_paths = path_manager.list_group_databases(str(gid_int))
+        topics_db = db_paths.get("topics")
+        if topics_db and os.path.exists(topics_db):
+            db = ZSXQDatabase(topics_db)
+            try:
+                cur = db.cursor
+                # 群组基础信息
+                if not local_bg or local_name.startswith("本地群（"):
+                    cur.execute(
+                        "SELECT name, type, background_url FROM groups WHERE group_id = ? LIMIT 1",
+                        (gid_int,),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        if row[0]:
+                            local_name = row[0]
+                        if row[1]:
+                            local_type = row[1]
+                        if row[2]:
+                            local_bg = row[2]
+
+                # 本地数据时间范围（以话题时间替代"加入/过期时间"的近似）
+                if not join_time or not expiry_time:
+                    cur.execute(
+                        """
+                        SELECT MIN(create_time), MAX(create_time)
+                        FROM topics
+                        WHERE group_id = ? AND create_time IS NOT NULL AND create_time != ''
+                        """,
+                        (gid_int,),
+                    )
+                    trow = cur.fetchone()
+                    if trow:
+                        if not join_time:
+                            join_time = trow[0]
+                        if not expiry_time:
+                            expiry_time = trow[1]
+                        if not last_active_time:
+                            last_active_time = trow[1]
+
+                # 简单统计：话题数量
+                if not statistics:
+                    cur.execute(
+                        "SELECT COUNT(*) FROM topics WHERE group_id = ?",
+                        (gid_int,),
+                    )
+                    topics_count = cur.fetchone()[0] or 0
+                    statistics = {
+                        "topics": {
+                            "topics_count": topics_count,
+                            "answers_count": 0,
+                            "digests_count": 0,
+                        }
+                    }
+            finally:
+                db.close()
+    except Exception as e:
+        # 出错时降级为占位信息，不中断整个接口
+        print(f"⚠️ 读取本地群组 {gid_int} 元数据失败: {e}")
+
+    return {
+        "group_id": gid_int,
+        "name": local_name,
+        "type": local_type,
+        "background_url": local_bg,
+        "owner": owner,
+        "statistics": statistics,
+        "status": None,
+        "create_time": join_time,
+        "subscription_time": None,
+        "expiry_time": expiry_time,
+        "join_time": join_time,
+        "last_active_time": last_active_time,
+        "description": description,
+        "is_trial": False,
+        "trial_end_time": None,
+        "membership_end_time": None,
+        "account": None,
+        "source": "local",
+    }
+
+
 @app.get("/api/groups")
-async def get_groups():
-    """获取群组列表：账号群 ∪ 本地目录群（去重合并）"""
+def get_groups(include_remote: bool = True):
+    """获取群组列表：账号群 ∪ 本地目录群（去重合并）
+
+    `include_remote=false` 时只返回本地目录群（纯本地 SQLite/文件读取，毫秒级），
+    用于冷启动先把界面画出来；前端随后再请求完整版补上网络群。
+    这样即使 Cookie 失效（每次网络探测要 1~10s），点进社群也不会先卡一段空白。
+    """
     try:
         # 自动构建群组→账号映射（多账号支持）
-        group_account_map = build_account_group_detection()
-        # 首页需要实时展示本地占用大小，因此每次取群组列表时刷新本地目录索引。
-        local_ids = get_cached_local_group_ids(force_refresh=True)
-        local_storage_sizes = {
-            int(gid): _get_group_storage_size(str(gid))
-            for gid in (local_ids or [])
-        }
+        # 该函数会按账号探测官方接口，是最慢的一环，本地优先时必须跳过。
+        group_account_map = build_account_group_detection() if include_remote else {}
+        # 本地目录索引与占用统计都按 TTL 缓存；写入类操作会主动失效，
+        # 避免首页每次刷新都对每个群整目录 os.walk（图片/视频多时会把事件循环拖住）。
+        local_ids = get_cached_local_group_ids(force_refresh=False)
+        # 本地优先快照不遍历目录统计占用，先用缓存值/0，等完整请求再补齐
+        local_storage_sizes = _group_storage_sizes_for(local_ids or [], allow_walk=include_remote)
 
         # 获取"当前账号"的群列表（优先账号默认账号，其次config.toml；若未配置则视为空集合）
         groups_data: List[dict] = []
-        try:
-            primary_cookie = get_primary_cookie()
-            if primary_cookie:
-                groups_data = fetch_groups_from_api(primary_cookie)
-        except Exception as e:
-            # 不阻断，记录告警
-            print(f"⚠️ 获取账号群失败，降级为本地集合: {e}")
-            groups_data = []
+        if include_remote:
+            try:
+                primary_cookie = get_primary_cookie()
+                if primary_cookie:
+                    groups_data = fetch_home_groups(primary_cookie)
+                    _account_groups_failure_state["reason"] = ""
+            except Exception as e:
+                # 不阻断，降级为本地群集合。首页会周期性刷新，这里按「原因变化」去重，
+                # 避免同一个 Cookie 失效在日志里反复刷屏；恢复成功时重置状态。
+                _report_account_groups_failure(str(e))
+                groups_data = []
 
         # 组装账号侧群为字典（id -> info）
         by_id: Dict[int, dict] = {}
@@ -5494,7 +5975,11 @@ async def get_groups():
             if actual_expiry_time:
                 from datetime import datetime, timezone
                 try:
-                    end_time = datetime.fromisoformat(actual_expiry_time.replace('Z', '+00:00'))
+                    end_time = datetime.fromisoformat(str(actual_expiry_time).replace('Z', '+00:00'))
+                    # 接口可能返回不带时区的时间；naive 与 aware 相减会抛 TypeError 被静默吞掉，
+                    # 这里统一按 UTC 解释，保证状态能算出来而不是永远为 None。
+                    if end_time.tzinfo is None:
+                        end_time = end_time.replace(tzinfo=timezone.utc)
                     now = datetime.now(timezone.utc)
                     days_until_expiry = (end_time - now).days
                     if days_until_expiry < 0:
@@ -5503,8 +5988,9 @@ async def get_groups():
                         status = 'expiring_soon'
                     else:
                         status = 'active'
-                except Exception:
-                    pass
+                except (TypeError, ValueError) as exc:
+                    # 只接受解析失败，并把原因记进日志，避免再次出现无声失败
+                    log_warning(f"群组到期时间解析失败: value={actual_expiry_time!r}, error={exc}")
 
             gid = group.get('group_id')
             try:
@@ -5550,135 +6036,44 @@ async def get_groups():
                 _persist_group_meta_local(gid_int, by_id[gid_int])
             else:
                 # 仅存在于本地：优先从 group_meta.json 读取元信息，其次从本地数据库补全
-                local_name = f"本地群（{gid_int}）"
-                local_type = "local"
-                local_bg = ""
-                owner: Dict[str, Any] = {}
-                join_time = None
-                expiry_time = None
-                last_active_time = None
-                description = ""
-                statistics: Dict[str, Any] = {}
-
-                # 1. 优先读取本地元数据文件（如果之前有账号+本地时已经落盘）
-                try:
-                    from pathlib import Path
-
-                    path_manager = get_db_path_manager()
-                    group_dir = path_manager.get_group_data_dir(str(gid_int))
-                    meta_path = Path(group_dir) / "group_meta.json"
-                    if meta_path.exists():
-                        with meta_path.open("r", encoding="utf-8") as f:
-                            meta = json.load(f)
-                        local_name = meta.get("name", local_name)
-                        local_type = meta.get("type", local_type)
-                        local_bg = meta.get("background_url", local_bg)
-                        owner = meta.get("owner", {}) or owner
-                        statistics = meta.get("statistics", {}) or statistics
-                        join_time = meta.get("join_time", join_time)
-                        expiry_time = meta.get("expiry_time", expiry_time)
-                        last_active_time = meta.get("last_active_time", last_active_time)
-                        description = meta.get("description", description)
-                except Exception as e:
-                    print(f"⚠️ 读取本地群组 {gid_int} 元数据文件失败: {e}")
-
-                # 2. 若元数据文件中仍缺少信息，再从本地数据库补充
-                try:
-                    path_manager = get_db_path_manager()
-                    db_paths = path_manager.list_group_databases(str(gid_int))
-                    topics_db = db_paths.get("topics")
-                    if topics_db and os.path.exists(topics_db):
-                        db = ZSXQDatabase(topics_db)
-                        try:
-                            cur = db.cursor
-                            # 群组基础信息
-                            if not local_bg or local_name.startswith("本地群（"):
-                                cur.execute(
-                                    "SELECT name, type, background_url FROM groups WHERE group_id = ? LIMIT 1",
-                                    (gid_int,),
-                                )
-                                row = cur.fetchone()
-                                if row:
-                                    if row[0]:
-                                        local_name = row[0]
-                                    if row[1]:
-                                        local_type = row[1]
-                                    if row[2]:
-                                        local_bg = row[2]
-
-                            # 本地数据时间范围（以话题时间替代"加入/过期时间"的近似）
-                            if not join_time or not expiry_time:
-                                cur.execute(
-                                    """
-                                    SELECT MIN(create_time), MAX(create_time)
-                                    FROM topics
-                                    WHERE group_id = ? AND create_time IS NOT NULL AND create_time != ''
-                                    """,
-                                    (gid_int,),
-                                )
-                                trow = cur.fetchone()
-                                if trow:
-                                    if not join_time:
-                                        join_time = trow[0]
-                                    if not expiry_time:
-                                        expiry_time = trow[1]
-                                    if not last_active_time:
-                                        last_active_time = trow[1]
-
-                            # 简单统计：话题数量
-                            if not statistics:
-                                cur.execute(
-                                    "SELECT COUNT(*) FROM topics WHERE group_id = ?",
-                                    (gid_int,),
-                                )
-                                topics_count = cur.fetchone()[0] or 0
-                                statistics = {
-                                    "topics": {
-                                        "topics_count": topics_count,
-                                        "answers_count": 0,
-                                        "digests_count": 0,
-                                    }
-                                }
-                        finally:
-                            db.close()
-                except Exception as e:
-                    # 出错时降级为占位信息，不中断整个接口
-                    print(f"⚠️ 读取本地群组 {gid_int} 元数据失败: {e}")
-
-                by_id[gid_int] = {
-                    "group_id": gid_int,
-                    "name": local_name,
-                    "type": local_type,
-                    "background_url": local_bg,
-                    "owner": owner,
-                    "statistics": statistics,
-                    "status": None,
-                    "create_time": join_time,
-                    "subscription_time": None,
-                    "expiry_time": expiry_time,
-                    "join_time": join_time,
-                    "last_active_time": last_active_time,
-                    "description": description,
-                    "is_trial": False,
-                    "trial_end_time": None,
-                    "membership_end_time": None,
-                    "account": None,
-                    "source": "local",
-                    "size_bytes": local_storage_sizes.get(gid_int, 0),
-                }
+                info = get_local_group_meta(gid_int)
+                info["size_bytes"] = local_storage_sizes.get(gid_int, 0)
+                by_id[gid_int] = info
 
         # 排序：按群ID升序；如需二级排序再按来源（账号优先）
         merged = [by_id[k] for k in sorted(by_id.keys())]
 
         return {
             "groups": merged,
-            "total": len(merged)
+            "total": len(merged),
+            # 前端据此区分「本地快照」与「完整列表」，决定是否还需要补一次网络请求
+            "local_only": not include_remote,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取群组列表失败: {str(e)}")
 
+
+@app.get("/api/groups/{group_id}/meta")
+def get_group_meta_local_http(group_id: str):
+    """只读本地元信息（group_meta.json + 本地库），毫秒级，不触发任何账号探测。
+
+    社群详情页冷启动先用它渲染标题/封面，再异步补充网络与统计信息，
+    避免 Cookie 失效时首屏要等 1~10s 的账号探测。
+    """
+    try:
+        gid = int(validate_group_id(group_id))
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
+    try:
+        info = get_local_group_meta(gid)
+        return info or {}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取本地社群信息失败: {str(e)}")
+
 @app.get("/api/topics/{topic_id}/{group_id}")
-async def get_topic_detail(topic_id: str, group_id: str):
+def get_topic_detail(topic_id: str, group_id: str):
     """获取话题详情（仅从本地数据库读取，不主动爬取）
 
     注意：
@@ -5737,6 +6132,122 @@ def _topic_image_downloader(group_id: str):
         return None
 
     return _download
+
+
+# 每张图片只重试一次远程下载；导出属批量场景，失败就跳过，不拖慢整体
+_DOCX_IMAGE_FETCH_TIMEOUT = 15
+
+
+def _topic_image_bytes_resolver(group_id: str):
+    """构建用于 docx 内嵌图片的解析器：优先数据库 BLOB，回退远程下载。
+
+    返回的 callable 接收 image dict，返回 (bytes, content_type) 或 None。
+    BLOB 优先是刻意的：已入库图片不受平台签名过期影响，且省掉一次网络往返；
+    未入库的图片才走远程，并复用 image_cache_manager 以免和采集任务重复下载。
+    """
+    cache_manager = get_image_cache_manager(group_id)
+    blob_conn = None
+    blob_paths: List[str] = []
+
+    try:
+        path_manager = get_db_path_manager()
+        blob_paths = [
+            path_manager.get_topics_db_path(group_id),
+            path_manager.get_files_db_path(group_id),
+            path_manager.get_columns_db_path(group_id),
+        ]
+    except Exception as exc:
+        log_warning(f"docx 导出定位图片库失败: group={group_id}, error={exc}")
+
+    def _blob_lookup(image_id: Any):
+        """在三个库里按 image_id 找 BLOB。"""
+        nonlocal blob_conn
+        if image_id in (None, ""):
+            return None
+        try:
+            image_id_int = int(image_id)
+        except (TypeError, ValueError):
+            return None
+        for db_path in blob_paths:
+            if not db_path or not os.path.isfile(db_path):
+                continue
+            conn = None
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                found = image_blob_module.get_image(conn, image_id_int)
+                if found:
+                    return found
+            except sqlite3.Error:
+                continue
+            finally:
+                if conn is not None:
+                    conn.close()
+        return None
+
+    def _resolve(image: Dict[str, Any]):
+        # 1) 数据库 BLOB
+        content = _blob_lookup(image.get("image_id"))
+        if content:
+            return content
+
+        # 2) 回退远程下载（原图 → 大图 → 缩略图逐个尝试）
+        for url in _image_url_candidates(image):
+            try:
+                success, path, _err = cache_manager.download_and_cache(
+                    url, timeout=_DOCX_IMAGE_FETCH_TIMEOUT
+                )
+                if success and path and os.path.isfile(path):
+                    with open(path, "rb") as handle:
+                        raw = handle.read()
+                    if raw:
+                        return raw, image_blob_module._guess_content_type(raw)
+            except Exception as exc:
+                log_warning(f"docx 导出下载图片失败: url={url}, error={exc}")
+        return None
+
+    return _resolve
+
+
+def _image_url_candidates(image: Dict[str, Any]) -> List[str]:
+    """按「原图 → 大图 → 缩略图」列出可用 URL。"""
+    urls: List[str] = []
+    for key in ("original", "large", "thumbnail"):
+        value = image.get(key) or {}
+        if isinstance(value, dict) and value.get("url"):
+            urls.append(str(value["url"]))
+    direct = image.get("url")
+    if isinstance(direct, str) and direct:
+        urls.append(direct)
+    return urls
+
+
+def _build_export_document(details: List[Dict[str, Any]], payload: "TopicsPdfExportRequest",
+                           group_id: str, task_id: Optional[str] = None):
+    """按请求的格式生成导出字节，返回 (bytes, 扩展名, media_type)。
+
+    放在 PDF/docx 两条路径之间共用，避免两个入口各写一份循环与日志逻辑。
+    """
+    if payload.format == "docx":
+        resolver = _topic_image_bytes_resolver(group_id) if payload.include_images else None
+        if task_id and payload.include_images:
+            add_task_log(task_id, "正在下载/读取话题图片并嵌入 Word...")
+        data = build_topics_docx(
+            details,
+            group_id=group_id,
+            include_comments=payload.include_comments,
+            include_images=payload.include_images,
+            image_resolver=resolver,
+            page_break_between_topics=(payload.mode == "selected"),
+        )
+        return data, "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+    data = build_topics_pdf(
+        details,
+        group_id=group_id,
+        include_comments=payload.include_comments,
+        page_break_between_topics=(payload.mode == "selected"),
+    )
+    return data, "pdf", "application/pdf"
 
 
 def _download_topic_archive_response(detail: Dict[str, Any], filename_stem: str,
@@ -5986,7 +6497,7 @@ def _resolve_pdf_topic_ids(db: ZSXQDatabase, group_id: str, payload: TopicsPdfEx
 
 @app.post("/api/topics/export-pdf")
 async def export_topics_pdf(payload: TopicsPdfExportRequest):
-    """将选中、最新前N个或全部话题及其回答/评论导出为单个 PDF。"""
+    """将选中、最新前N个或全部话题及其回答/评论导出为 PDF 或 Word。"""
     group_id = str(payload.group_id).strip()
     db = _open_local_topics_db(group_id)
     details: List[Dict[str, Any]] = []
@@ -6012,22 +6523,20 @@ async def export_topics_pdf(payload: TopicsPdfExportRequest):
         db.close()
 
     if missing:
-        log_warning(f"PDF export skipped missing topics: group={group_id}, count={len(missing)}")
+        log_warning(f"PDF/Word export skipped missing topics: group={group_id}, count={len(missing)}")
 
     if not details:
         raise HTTPException(status_code=404, detail="未找到可导出的话题")
 
-    pdf_bytes = await asyncio.to_thread(
-        build_topics_pdf,
-        details,
-        group_id=group_id,
-        include_comments=payload.include_comments,
-        page_break_between_topics=(payload.mode == "selected"),
+    data, extension, media_type = await asyncio.to_thread(
+        _build_export_document, details, payload, group_id,
     )
-    filename = f"zsxq_topics_{safe_filename(group_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+    filename = (
+        f"zsxq_topics_{safe_filename(group_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{extension}"
+    )
     return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
+        content=data,
+        media_type=media_type,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
             "Cache-Control": "no-store",
@@ -6067,71 +6576,82 @@ def run_pdf_export_task(task_id: str, payload_data: Dict[str, Any]) -> None:
         if is_task_stopped(task_id):
             return
 
-        update_task(task_id, "running", f"正在生成 PDF（{len(details)} 个话题）...")
-        pdf_bytes = build_topics_pdf(
-            details,
-            group_id=group_id,
-            include_comments=payload.include_comments,
-            page_break_between_topics=False,
+        update_task(task_id, "running", f"正在生成文档（{len(details)} 个话题）...")
+        data, extension, _media_type = _build_export_document(
+            details, payload, group_id, task_id=task_id,
         )
 
         export_dir = os.path.join(_get_output_dir(), "exports")
         os.makedirs(export_dir, exist_ok=True)
-        filename = f"zsxq_topics_{safe_filename(group_id)}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
-        pdf_path = os.path.join(export_dir, filename)
-        with open(pdf_path, "wb") as f:
-            f.write(pdf_bytes)
+        filename = (
+            f"zsxq_topics_{safe_filename(group_id)}_"
+            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.{extension}"
+        )
+        export_path = os.path.join(export_dir, filename)
+        with open(export_path, "wb") as f:
+            f.write(data)
 
+        label = "Word" if extension == "docx" else "PDF"
         update_task(
             task_id,
             "completed",
-            f"PDF 已生成：{len(details)} 个话题",
+            f"{label} 已生成：{len(details)} 个话题",
             {
-                "pdf_path": pdf_path,
+                # 保留 pdf_path 键名以兼容旧前端与既有下载端点
+                "pdf_path": export_path,
                 "filename": filename,
+                "format": extension,
                 "topics_count": len(details),
-                "size_bytes": len(pdf_bytes),
+                "size_bytes": len(data),
             },
         )
     except HTTPException as exc:
         update_task(task_id, "failed", str(exc.detail))
     except Exception as exc:
-        add_task_log(task_id, f"生成 PDF 失败：{exc}")
-        update_task(task_id, "failed", f"生成 PDF 失败：{exc}")
+        add_task_log(task_id, f"生成文档失败：{exc}")
+        update_task(task_id, "failed", f"生成文档失败：{exc}")
     finally:
         db.close()
 
 
 @app.post("/api/topics/export-pdf-task")
-async def create_topics_pdf_task(payload: TopicsPdfExportRequest):
-    """创建大范围 PDF 导出后台任务，避免前端请求等待超时。"""
-    description = {
-        "selected": f"打印选中话题（{len(payload.topic_ids)} 个）",
-        "first": f"打印最新 {payload.count or 20} 个话题",
-        "all": "打印全部话题",
-    }.get(payload.mode, "打印话题")
-    task_id = create_task("pdf_export", description, str(payload.group_id))
+def create_topics_pdf_task(payload: TopicsPdfExportRequest):
+    """创建大范围 PDF/Word 导出后台任务，避免前端请求等待超时。"""
+    label = "Word" if payload.format == "docx" else "PDF"
+    scope = {
+        "selected": f"导出选中话题（{len(payload.topic_ids)} 个）",
+        "first": f"导出最新 {payload.count or 20} 个话题",
+        "all": "导出全部话题",
+    }.get(payload.mode, "导出话题")
+    description = f"{label} {scope}"
+    task_id = create_task("pdf_export", description, str(payload.group_id),
+                              params=payload.model_dump())
     _spawn_task_worker(task_id, run_pdf_export_task, task_id, payload.model_dump())
-    return {"task_id": task_id, "message": "PDF 导出任务已创建", "success": True}
+    return {"task_id": task_id, "message": f"{label} 导出任务已创建", "success": True}
 
 
 @app.get("/api/pdf-exports/{task_id}/download")
-async def download_topics_pdf(task_id: str):
+def download_topics_pdf(task_id: str):
     task = current_tasks.get(task_id)
     if not task:
-        raise HTTPException(status_code=404, detail="PDF 导出任务不存在")
+        raise HTTPException(status_code=404, detail="文档导出任务不存在")
     if task.get("status") != "completed":
-        raise HTTPException(status_code=409, detail="PDF 尚未生成完成")
+        raise HTTPException(status_code=409, detail="文档尚未生成完成")
 
     result = task.get("result") or {}
-    pdf_path = str(result.get("pdf_path") or "")
+    export_path = str(result.get("pdf_path") or "")
     filename = str(result.get("filename") or "topics.pdf")
-    if not pdf_path or not os.path.isfile(pdf_path):
-        raise HTTPException(status_code=404, detail="PDF 文件不存在或已被清理")
+    if not export_path or not os.path.isfile(export_path):
+        raise HTTPException(status_code=404, detail="导出文件不存在或已被清理")
+
+    if filename.lower().endswith(".docx"):
+        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    else:
+        media_type = "application/pdf"
 
     return FileResponse(
-        pdf_path,
-        media_type="application/pdf",
+        export_path,
+        media_type=media_type,
         filename=filename,
         headers={"Cache-Control": "no-store"},
     )
@@ -6181,7 +6701,7 @@ async def refresh_topic(topic_id: str, group_id: str):
         raise HTTPException(status_code=500, detail=f"更新话题失败: {str(e)}")
 
 @app.post("/api/topics/{topic_id}/{group_id}/fetch-comments")
-async def fetch_more_comments(topic_id: str, group_id: str):
+def fetch_more_comments(topic_id: str, group_id: str):
     """手动获取话题的更多评论（在已存在本地话题记录的前提下）"""
     try:
         crawler = get_crawler_for_group(group_id)
@@ -6232,7 +6752,7 @@ async def fetch_more_comments(topic_id: str, group_id: str):
         raise HTTPException(status_code=500, detail=f"获取更多评论失败: {str(e)}")
 
 @app.delete("/api/topics/{topic_id}/{group_id}")
-async def delete_single_topic(topic_id: str, group_id: str):
+def delete_single_topic(topic_id: str, group_id: str):
     """删除单个话题及其所有关联数据"""
     crawler = None
     try:
@@ -6346,7 +6866,7 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
 
 # 标签相关API端点
 @app.get("/api/groups/{group_id}/tags")
-async def get_group_tags(group_id: str):
+def get_group_tags(group_id: str):
     """获取指定群组的所有标签"""
     try:
         db = _open_local_topics_db(group_id)
@@ -6365,7 +6885,7 @@ async def get_group_tags(group_id: str):
         raise HTTPException(status_code=500, detail=f"获取标签列表失败: {str(e)}")
 
 @app.get("/api/groups/{group_id}/tags/{tag_id}/topics")
-async def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page: int = 20):
+def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page: int = 20):
     """根据标签获取指定群组的话题列表"""
     try:
         db = _open_local_topics_db(str(group_id))
@@ -6386,40 +6906,168 @@ async def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page:
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"根据标签获取话题失败: {str(e)}")
 
-# 本地收藏相关API端点
-# 注意：这里的“收藏”仅保存在本地 SQLite 数据库中，与知识星球平台的“收藏”功能无关。
+# 收藏相关 API
+# 收藏 = 本地收藏（topic_favorites）∪ 平台收藏（platform_favorites 缓存）。
+# 本地收藏用于标记“本应用内收藏”；平台收藏来自知识星球 /v2/users/self/favorites。
+# 平台收藏是分页接口，单页最多 20 条；最多翻这么多页，避免异常数据导致长循环。
+FAVORITE_PAGE_SIZE = 20
+MAX_FAVORITE_PAGES = 50
+
+
 @app.get("/api/groups/{group_id}/favorites/count")
-async def get_local_favorites_count(group_id: int):
-    """获取本地收藏总数"""
+def get_favorites_count(group_id: int):
+    """获取收藏合计数量（本地 ∪ 平台，按话题去重）"""
     try:
         db = _open_local_topics_db(str(group_id))
         try:
-            count = db.count_local_favorites()
+            total = db.count_favorites()
+            local_count = db.count_local_favorites()
+            platform_count = db.get_platform_favorite_count()
+            last_sync = db.get_platform_favorites_last_sync()
         finally:
             db.close()
-        return {"count": count}
+        return {
+            "count": total,
+            "local_count": local_count,
+            "platform_count": platform_count,
+            "platform_last_sync": last_sync,
+        }
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取本地收藏数量失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取收藏数量失败: {str(e)}")
 
 @app.get("/api/groups/{group_id}/favorites/topics")
-async def get_local_favorite_topics(group_id: int, page: int = 1, per_page: int = 20):
-    """获取本地收藏的话题列表"""
+def get_favorite_topics(group_id: int, page: int = 1, per_page: int = 20):
+    """获取收藏话题列表（本地 ∪ 平台，按收藏时间倒序）"""
     try:
         db = _open_local_topics_db(str(group_id))
         try:
-            result = db.get_local_favorite_topics(page, per_page)
+            result = db.get_favorite_topics(page, per_page)
         finally:
             db.close()
         return result
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取本地收藏话题失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"获取收藏话题失败: {str(e)}")
+
+@app.post("/api/groups/{group_id}/favorites/sync-platform")
+def sync_platform_favorites(group_id: int):
+    """从知识星球同步平台收藏到本地缓存。
+
+    平台收藏可能包含本期未采集的话题，这里只缓存 topic_id / group_id / favor_time；
+    展示时再与本地 topics 表 JOIN，因此“平台收藏但本地没有数据”的话题不会凭空出现。
+    """
+    try:
+        cookie = get_cookie_for_group(str(group_id))
+        if not cookie or cookie == "your_cookie_here":
+            raise HTTPException(status_code=400, detail="未找到可用 Cookie，请先在账号管理中配置")
+
+        headers = build_stealth_headers(cookie)
+        items: List[Dict[str, Any]] = []
+        begin_time = ""
+        seen_topic_ids = set()
+        # 分页拉取：接口用 begin_time 向后翻页，直到返回不足一页或重复
+        for _ in range(MAX_FAVORITE_PAGES):
+            params: Dict[str, Any] = {"count": FAVORITE_PAGE_SIZE}
+            if begin_time:
+                params["begin_time"] = begin_time
+            try:
+                response = requests.get(
+                    "https://api.zsxq.com/v2/users/self/favorites",
+                    headers=headers,
+                    params=params,
+                    timeout=30,
+                )
+            except requests.RequestException as exc:
+                raise HTTPException(status_code=502, detail=f"请求平台收藏失败: {exc}")
+
+            try:
+                payload = response.json()
+            except ValueError:
+                raise HTTPException(status_code=502, detail="平台收藏接口返回非 JSON")
+
+            if not isinstance(payload, dict) or not payload.get("succeeded"):
+                code = payload.get("code") if isinstance(payload, dict) else None
+                text = (
+                    payload.get("error_message")
+                    or payload.get("error")
+                    or payload.get("message")
+                    or "未知原因"
+                ) if isinstance(payload, dict) else "未知原因"
+                if code in (401, 403):
+                    raise HTTPException(
+                        status_code=401,
+                        detail=f"平台收藏需要重新登录（code={code}, {text}）",
+                    )
+                raise HTTPException(status_code=502, detail=f"平台收藏接口失败: code={code}, {text}")
+
+            favorites = ((payload.get("resp_data") or {}) if isinstance(payload.get("resp_data"), dict) else {}).get("favorites") or []
+            if not favorites:
+                break
+
+            page_new = 0
+            oldest_time = ""
+            for entry in favorites:
+                if not isinstance(entry, dict):
+                    continue
+                topic = entry.get("topic") or {}
+                topic_id = topic.get("topic_id")
+                if topic_id in (None, ""):
+                    continue
+                topic_group = (topic.get("group") or {}).get("group_id")
+                favor_time = str(entry.get("favor_time") or "")
+                if favor_time:
+                    if not oldest_time or favor_time < oldest_time:
+                        oldest_time = favor_time
+                if topic_id in seen_topic_ids:
+                    continue
+                seen_topic_ids.add(topic_id)
+                page_new += 1
+                # 只记录属于当前群组的收藏，避免把其他群的收藏写进本群库
+                try:
+                    topic_group_id = int(topic_group) if topic_group is not None else None
+                except (TypeError, ValueError):
+                    topic_group_id = None
+                if topic_group_id is not None and str(topic_group_id) != str(group_id):
+                    continue
+                items.append({
+                    "topic_id": topic_id,
+                    "group_id": topic_group_id,
+                    "favor_time": favor_time,
+                })
+
+            if len(favorites) < FAVORITE_PAGE_SIZE or page_new == 0:
+                break
+            if not oldest_time or oldest_time == begin_time:
+                break
+            begin_time = oldest_time
+
+        db = _open_local_topics_db(str(group_id))
+        try:
+            written = db.replace_platform_favorites(items)
+            total = db.count_favorites()
+            last_sync = db.get_platform_favorites_last_sync()
+        finally:
+            db.close()
+
+        log_info(
+            f"平台收藏同步完成: group={group_id}, 写入={written}, 收藏合计={total}"
+        )
+        return {
+            "success": True,
+            "synced": written,
+            "favorites_count": total,
+            "platform_last_sync": last_sync,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"同步平台收藏失败: {str(e)}")
 
 @app.post("/api/groups/{group_id}/favorites/{topic_id}")
-async def add_local_favorite(group_id: int, topic_id: int):
+def add_local_favorite(group_id: int, topic_id: int):
     """把话题加入本地收藏（仅写入本地数据库）"""
     try:
         db = _open_local_topics_db(str(group_id))
@@ -6432,7 +7080,7 @@ async def add_local_favorite(group_id: int, topic_id: int):
                 raise HTTPException(status_code=404, detail="话题在该群组中不存在")
 
             db.add_local_favorite(topic_id)
-            count = db.count_local_favorites()
+            count = db.count_favorites()
         finally:
             db.close()
 
@@ -6448,13 +7096,14 @@ async def add_local_favorite(group_id: int, topic_id: int):
         raise HTTPException(status_code=500, detail=f"加入本地收藏失败: {str(e)}")
 
 @app.delete("/api/groups/{group_id}/favorites/{topic_id}")
-async def remove_local_favorite(group_id: int, topic_id: int):
-    """取消本地收藏（仅操作本地数据库）"""
+def remove_local_favorite(group_id: int, topic_id: int):
+    """取消本地收藏（仅操作本地数据库；平台收藏不受影响）"""
     try:
         db = _open_local_topics_db(str(group_id))
         try:
             db.remove_local_favorite(topic_id)
-            count = db.count_local_favorites()
+            count = db.count_favorites()
+            is_platform = topic_id in db.get_platform_favorite_ids()
         finally:
             db.close()
 
@@ -6462,6 +7111,8 @@ async def remove_local_favorite(group_id: int, topic_id: int):
             "success": True,
             "topic_id": str(topic_id),
             "is_local_favorite": False,
+            # 平台侧仍收藏时，话题继续留在收藏合集里
+            "is_platform_favorite": is_platform,
             "favorites_count": count,
         }
     except HTTPException:
@@ -6545,7 +7196,7 @@ async def proxy_image(url: str, group_id: str = None):
 
 
 @app.get("/api/groups/{group_id}/images/blob/{image_id}")
-async def get_image_blob(group_id: str, image_id: str):
+def get_image_blob(group_id: str, image_id: str):
     """从数据库读取已入库的图片 BLOB。三个库按话题→文件→专栏查找。
 
     image_id 以字符串传入（雪花 ID 避免前端精度丢失），此处再转为 int 查库。
@@ -6595,7 +7246,7 @@ async def get_image_blob(group_id: str, image_id: str):
 
 
 @app.get("/api/groups/{group_id}/images/blob-stats")
-async def get_image_blob_stats(group_id: str):
+def get_image_blob_stats(group_id: str):
     """统计指定群组三个库的图片入库情况（不读取 BLOB 内容）。"""
     import sqlite3
 
@@ -6620,6 +7271,20 @@ async def get_image_blob_stats(group_id: str):
             finally:
                 if conn is not None:
                     conn.close()
+
+        # 汇总完成度：只有 pending 为 0 才算真正"全部入库"
+        total = sum(int(item.get("total") or 0) for item in result.values())
+        stored = sum(int(item.get("stored") or 0) for item in result.values())
+        pending = _count_pending_images(list(db_paths.items()))
+        progress = image_backfill_progress.get_progress(group_id) or {}
+        result["summary"] = {
+            "total": total,
+            "stored": stored,
+            "pending": pending,
+            "state": progress.get("state") or ("completed" if pending == 0 else ""),
+            "percent": round(stored * 100.0 / total, 2) if total else 100.0,
+            "updated_at": progress.get("updated_at"),
+        }
         return result
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"统计图片入库失败: {str(e)}")
@@ -6696,6 +7361,33 @@ def _topic_refresh_failure_detail(result: TopicImageRefreshResult) -> str:
     return " / ".join(parts) or result.status or "unknown"
 
 
+COOKIE_HEALTH_OK = "ok"
+COOKIE_HEALTH_INVALID = "invalid"
+COOKIE_HEALTH_UNKNOWN = "unknown"
+
+
+def probe_cookie_health(cookie: str, force_refresh: bool = False) -> str:
+    """轻量判断 Cookie 是否仍能登录，返回 ok / invalid / unknown。
+
+    只把明确的 401 / Unauthorized 判为失效；网络异常、风控等临时故障返回
+    unknown，调用方应当继续尝试，避免把一次抖动误判成"必须重新登录"。
+    ``force_refresh=True`` 会跳过 fetch_home_groups 的正缓存，用于运行中途复核。
+    """
+    if not cookie or cookie == "your_cookie_here":
+        return COOKIE_HEALTH_INVALID
+    # 账号检测已经确认失效的 Cookie：不必再发一次请求确认
+    if _cookie_is_known_invalid(cookie):
+        return COOKIE_HEALTH_INVALID
+    try:
+        fetch_home_groups(cookie, force_refresh=force_refresh)
+        return COOKIE_HEALTH_OK
+    except Exception as exc:
+        text = str(exc)
+        if "401" in text or "Unauthorized" in text:
+            return COOKIE_HEALTH_INVALID
+        return COOKIE_HEALTH_UNKNOWN
+
+
 def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResult:
     """重新拉取话题详情并区分真实 1059、删除、网络和业务失败。"""
     if not topic_id:
@@ -6739,15 +7431,94 @@ def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResu
     return TopicImageRefreshResult(urls, "", http_status)
 
 
+def _count_pending_images(db_paths) -> int:
+    """统计三库中仍未入库、且未被标记跳过的图片总数。
+
+    与 ``list_pending_images_recent`` 的筛选口径一致（有可用 URL、未跳过），
+    因此这个数字就是"还有多少张真正需要入库"。
+    """
+    import sqlite3
+
+    total = 0
+    for _name, db_path in db_paths:
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            if not image_blob_module.has_table(conn, "images"):
+                continue
+            # 老库可能还没补齐 BLOB 列，这里不迁移，直接按 URL 统计
+            url_expr = image_blob_module._pending_url_expression(conn, "images", alias="i")
+            where = ["i.image_data IS NULL", f"({url_expr}) IS NOT NULL", f"({url_expr}) != ''"]
+            if image_blob_module.has_column(conn, "images", "blob_skip_at"):
+                where.append("i.blob_skip_at IS NULL")
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM images i WHERE {' AND '.join(where)}"
+            ).fetchone()
+            total += int(row[0] or 0) if row else 0
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+    return total
+
+
+def resume_incomplete_image_backfills() -> list:
+    """启动时续跑上次未跑完的图片入库任务。
+
+    图片入库按批推进，进程如果在两批之间被重启（关窗口/更新/崩溃），
+    剩余图片此前没有任何机制接着入库。``image_backfill_progress`` 里
+    ``state=running`` 的记录就是"没跑完"，这里在启动后自动重新入队，
+    让"采集到的图片最终全部入库"不依赖用户手动再点一次。
+
+    返回已重新入队的群组 ID 列表（便于日志与测试断言）。
+    """
+    resumed = []
+    try:
+        incomplete = image_backfill_progress.list_incomplete_groups()
+    except Exception as exc:
+        log_warning(f"读取图片入库续跑记录失败: {exc}")
+        return resumed
+
+    for item in incomplete or []:
+        group_id = str(item.get("group_id") or "").strip()
+        if not group_id or not group_id.isdigit():
+            continue
+        try:
+            # 手动入口传 limit=0（不限量），让续跑一直做到没有待入库为止
+            started = trigger_auto_image_backfill(
+                group_id, label="启动续跑", limit=0
+            )
+        except Exception as exc:
+            log_warning(f"图片入库续跑启动失败: group_id={group_id}, error={exc}")
+            continue
+        if started:
+            resumed.append(group_id)
+            log_info(f"图片入库续跑已入队: group_id={group_id}")
+        else:
+            log_warning(f"图片入库续跑跳过（该群已有入库任务在跑）: group_id={group_id}")
+    if resumed:
+        log_info(f"应用启动: 已续跑 {len(resumed)} 个群的图片入库")
+    return resumed
+
+
 def run_image_backfill_task(
     task_id: str,
     group_id: str,
     use_local_cache: bool = True,
     limit: int = 0,
 ) -> None:
-    """后台任务：把群组三库中未入库的图片补进数据库 BLOB。"""
+    """后台任务：把群组三库中未入库的图片补进数据库 BLOB。
+
+    进度会写入 ``image_backfill_progress``：进程中途重启后 ``state`` 仍是 running，
+    下次启动由 ``resume_incomplete_image_backfills`` 自动续跑，保证最终 100% 入库。
+    """
     import sqlite3
-    from pathlib import Path
 
     processed = 0
     stored = 0
@@ -6755,11 +7526,12 @@ def run_image_backfill_task(
     consecutive_failures = 0
     cooldowns = 0
     stop_reason = ""
+    # 完成度口径：本次开始时统计一次待入库总数，结束时再统计剩余，用于判断是否真正跑完
+    pending_at_start = 0
+    pending_after = 0
     try:
         update_task(task_id, "running", "开始图片入库")
         path_manager = get_db_path_manager()
-        group_dir = Path(path_manager.get_group_data_dir(group_id))
-        images_dir = group_dir / "images"
         cache_manager = get_image_cache_manager(group_id)
         try:
             backfill_cookie = get_cookie_for_group(group_id)
@@ -6770,6 +7542,34 @@ def run_image_backfill_task(
             ("files", path_manager.get_files_db_path(group_id)),
             ("columns", path_manager.get_columns_db_path(group_id)),
         ]
+
+        # 先把"未完成"写盘：即使随后被强杀/因 Cookie 失效提前退出，下次启动也能据此续跑
+        pending_at_start = _count_pending_images(db_paths)
+        image_backfill_progress.mark_running(group_id, pending=pending_at_start)
+
+        # 预检 Cookie：失效时抓任何图片都只会拿到 401，若照常逐张尝试会先跑满
+        # IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES 张、再空转 3 轮风控长休眠。
+        # 这里一次轻量探测就收工，并把原因写进任务状态，提示用户重新登录。
+        if pending_at_start:
+            # 用 force_refresh：需要的是"此刻还能不能登录"，不能命中几分钟前的旧正缓存
+            health = probe_cookie_health(backfill_cookie, force_refresh=True)
+            if health == COOKIE_HEALTH_INVALID:
+                group_label = group_id
+                try:
+                    group_label = get_local_group_meta(int(group_id)).get("name") or group_id
+                except Exception:
+                    pass
+                message = (
+                    f"Cookie 已失效（401）：群「{group_label}」仍有 {pending_at_start} 张"
+                    "图片待入库，请重新登录后再继续"
+                )
+                add_task_log(task_id, f"⛔ {message}")
+                # 保持 running：重新登录后下次启动会自动续跑，不必重新手动点
+                image_backfill_progress.update_progress(group_id, 0, 0, 0, pending_at_start)
+                update_task(task_id, "failed", message)
+                return
+            if health == COOKIE_HEALTH_UNKNOWN:
+                add_task_log(task_id, "⚠️ Cookie 预检未通过（非 401，可能是网络/风控），仍继续尝试")
 
         # 请求节奏跟随系统设置（config.toml [crawl]）：每次请求等待、每满一批长休眠
         pacing = CrawlPacer(load_crawl_settings(load_config))
@@ -6799,6 +7599,8 @@ def run_image_backfill_task(
         marked_failed = 0
         blocked_streak = 0
         blocked_topic_ids: set[str] = set()
+        # 话题详情刷新明确 401 时置位：说明运行中途登录态过期，立即停本轮而不是逐张重试
+        cookie_invalid_reason = False
         # 已标记不可恢复的图片永久跳过，不再重复检测；需要重试时用“重试跳过图片”入口清零标记
         skipped_at = datetime.now().isoformat(timespec="seconds")
 
@@ -6945,7 +7747,16 @@ def run_image_backfill_task(
                                     conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at
                                 ):
                                     marked_failed += 1
+                                # 链接刷新明确 401 = 登录态已失效。此时继续逐张重试只会
+                                # 空转更多请求，直接停本轮并提示重新登录（与启动预检同一口径）。
+                                if refresh_status == "blocked" and "HTTP 401" in _topic_refresh_failure_detail(
+                                    topic_refresh.get(topic_id) or TopicImageRefreshResult({}, "blocked")
+                                ):
+                                    cookie_invalid_reason = True
                         processed += 1
+                        if cookie_invalid_reason:
+                            stop_reason = "Cookie 已失效（401），请重新登录后再继续"
+                            break
                         if blocked_streak >= IMAGE_REFRESH_BLOCK_LIMIT:
                             # 风控不是“这张图坏了”，冷却后继续，不丢弃整轮进度
                             cooldowns += 1
@@ -6989,6 +7800,11 @@ def run_image_backfill_task(
                         task_id,
                         f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}{skip_note}",
                     )
+                    # 每批落一次进度：中断后可从"已处理/已入库"继续判断完成度
+                    pending_now = _count_pending_images(db_paths)
+                    image_backfill_progress.update_progress(
+                        group_id, processed, stored, failed, pending_now
+                    )
                     if stop_reason:
                         break
                     if limit and processed >= limit:
@@ -7014,24 +7830,69 @@ def run_image_backfill_task(
             else ""
         )
         limit_note = f"，本次上限 {limit} 张" if limit and processed >= limit else ""
+
+        # 以"实际剩余待入库数量"判定是否真正跑完：只有 0 张剩余才算 100% 入库
+        pending_after = _count_pending_images(db_paths)
+        completeness_note = f"，剩余待入库 {pending_after} 张" if pending_after else "，已全部入库"
+
+        if cookie_invalid_reason:
+            # 运行中途登录态过期：保留 state=running 等用户重新登录后由启动续跑接着入库，
+            # 但任务状态标成 failed 并明确提示，避免界面显示成"正常的本轮结束"。
+            message = (
+                f"Cookie 已失效（401），本轮已停止：本次入库 {stored} 张，"
+                f"剩余 {pending_after} 张，请重新登录后再继续"
+            )
+            add_task_log(
+                task_id,
+                f"⛔ {message}（已处理 {processed}，入库 {stored}，失败 {failed}"
+                f"{deleted_note}{missing_note}{marked_note}{refresh_note}）",
+            )
+            image_backfill_progress.update_progress(
+                group_id, processed, stored, failed, pending_after
+            )
+            update_task(task_id, "failed", message)
+            return
+
         if stop_reason:
             add_task_log(
                 task_id,
                 f"⏸️ {stop_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
-                f"{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}）",
+                f"{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}"
+                f"{completeness_note}）",
             )
-            update_task(task_id, "completed", f"图片入库暂停：本次入库 {stored} 张，剩余留待下次")
+            image_backfill_progress.update_progress(
+                group_id, processed, stored, failed, pending_after
+            )
+            update_task(task_id, "completed", f"图片入库暂停：本次入库 {stored} 张，剩余 {pending_after} 张待下次")
             return
 
-        reached_limit = bool(limit) and processed >= limit
+        if pending_after > 0:
+            # 不是"跑完了"，只是本轮结束（上限/跳过/失败留下的剩余）：保持 running 便于续跑
+            add_task_log(
+                task_id,
+                f"⏸️ 本轮结束，仍有 {pending_after} 张待入库（已处理 {processed}，入库 {stored}，"
+                f"失败 {failed}{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}）",
+            )
+            image_backfill_progress.update_progress(
+                group_id, processed, stored, failed, pending_after
+            )
+            update_task(
+                task_id, "completed",
+                f"图片入库本轮结束：入库 {stored} 张，剩余 {pending_after} 张待继续",
+            )
+            return
+
         add_task_log(
             task_id,
-            f"{'⏸️ 已达本次上限，剩余留待下次' if reached_limit else '✅ 图片入库完成'}"
-            f"：处理 {processed}，入库 {stored}，失败 {failed}"
+            f"✅ 图片入库完成（全部入库）：处理 {processed}，入库 {stored}，失败 {failed}"
             f"{deleted_note}{missing_note}{marked_note}{refresh_note}",
         )
-        update_task(task_id, "completed", f"图片入库完成：{stored} 张")
+        image_backfill_progress.mark_completed(
+            group_id, processed, stored, failed, pending=0
+        )
+        update_task(task_id, "completed", f"图片入库完成：{stored} 张，已无待入库图片")
     except Exception as e:
+        # 异常中断：保留 running 状态，下次启动续跑
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 图片入库任务失败: {e}")
             update_task(task_id, "failed", f"图片入库任务失败: {e}")
@@ -7104,6 +7965,7 @@ def trigger_auto_image_backfill(
         task_id = create_task(
             "image_backfill", f"图片入库 ({group_id}，{label})", group_id,
             reserve_groups=not bool(source_task_id),
+            params={"use_local_cache": True, "limit": limit, "label": label, "source_task_id": source_task_id},
         )
         _spawn_task_worker(task_id, run_backfill_task)
     except HTTPException as exc:
@@ -7274,7 +8136,7 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
 
 
 @app.post("/api/groups/{group_id}/images/repair-placeholders")
-async def repair_placeholder_blobs(group_id: str, limit: int = 0):
+def repair_placeholder_blobs(group_id: str, limit: int = 0):
     """后台修复：清理占位图、用现有链接入库，仅对仍失败的话题刷新链接后再补一轮。"""
     try:
         group_id = validate_group_id(group_id)
@@ -7288,7 +8150,7 @@ async def repair_placeholder_blobs(group_id: str, limit: int = 0):
 
 
 @app.post("/api/groups/{group_id}/images/backfill")
-async def backfill_image_blobs(group_id: str):
+def backfill_image_blobs(group_id: str):
     """启动把群组历史图片补入数据库的后台任务。"""
     try:
         started = trigger_auto_image_backfill(group_id, label="手动", limit=0)
@@ -7302,7 +8164,7 @@ async def backfill_image_blobs(group_id: str):
 
 
 @app.post("/api/groups/{group_id}/images/retry-skipped")
-async def retry_skipped_images(group_id: str):
+def retry_skipped_images(group_id: str):
     """清除“已跳过”标记并重新入库，用于手动重试历史判定不可恢复的图片。"""
     try:
         cleared = reset_image_skip_marks(group_id)
@@ -7321,7 +8183,7 @@ async def retry_skipped_images(group_id: str):
 
 
 @app.get("/api/cache/images/info/{group_id}")
-async def get_image_cache_info(group_id: str):
+def get_image_cache_info(group_id: str):
     """获取指定群组的图片缓存统计信息"""
     try:
         cache_manager = get_image_cache_manager(group_id)
@@ -7331,7 +8193,7 @@ async def get_image_cache_info(group_id: str):
 
 
 @app.delete("/api/cache/images/{group_id}")
-async def clear_image_cache(group_id: str):
+def clear_image_cache(group_id: str):
     """清空指定群组的图片缓存"""
     try:
         cache_manager = get_image_cache_manager(group_id)
@@ -7348,7 +8210,7 @@ async def clear_image_cache(group_id: str):
 
 
 @app.get("/api/groups/{group_id}/images/{image_path:path}")
-async def get_local_image(group_id: str, image_path: str):
+def get_local_image(group_id: str, image_path: str):
     """获取群组本地缓存的图片"""
     from pathlib import Path
     
@@ -7381,11 +8243,10 @@ async def get_local_image(group_id: str, image_path: str):
 
 
 @app.get("/api/groups/{group_id}/videos/{video_path:path}")
-async def get_local_video(group_id: str, video_path: str):
+def get_local_video(group_id: str, video_path: str):
     """获取群组本地缓存的视频（支持范围请求，用于视频流播放）"""
     from pathlib import Path
     from fastapi.responses import FileResponse
-    from fastapi import Request
     
     try:
         path_manager = get_db_path_manager()
@@ -7431,7 +8292,7 @@ _CRAWL_SETTING_LABELS = {
 
 
 @app.get("/api/settings/crawl")
-async def get_crawl_settings():
+def get_crawl_settings():
     """获取话题爬取设置（从 config.toml 的 [crawl] 读取）"""
     try:
         config = load_config() or {}
@@ -7449,7 +8310,7 @@ async def get_crawl_settings():
 
 
 @app.post("/api/settings/crawl")
-async def update_crawl_settings(settings: dict):
+def update_crawl_settings(settings: dict):
     """更新话题爬取设置并持久化到 config.toml 的 [crawl] 段"""
     try:
         payload = settings or {}
@@ -7487,8 +8348,12 @@ async def update_crawl_settings(settings: dict):
 
 
 @app.get("/api/groups/{group_id}/columns/summary")
-async def get_group_columns_summary(group_id: str):
-    """获取群组专栏摘要信息，检查是否存在专栏内容"""
+def get_group_columns_summary(group_id: str):
+    """获取群组专栏摘要信息，检查是否存在专栏内容。
+
+    改为同步 def：内部含同步网络请求与 get_cookie_for_group 的账号探测，
+    若留在 async 里会阻塞整个事件循环（实测把本地查询从 65ms 拖到 8s+）。
+    """
     try:
         path_manager = get_db_path_manager()
         columns_db_path = path_manager.get_columns_db_path(group_id)
@@ -7515,11 +8380,19 @@ async def get_group_columns_summary(group_id: str):
                 "title": None,
                 "error": "未找到可用Cookie"
             }
+
+        # Cookie 已确认失效：跳过必然 401 的上游请求，直接按「无专栏」回退
+        if _cookie_is_known_invalid(cookie):
+            return {
+                "has_columns": False,
+                "title": None,
+                "error": "Cookie 已失效",
+            }
         
         headers = build_stealth_headers(cookie)
         url = f"https://api.zsxq.com/v2/groups/{group_id}/columns/summary"
-        
-        response = await async_requests_get(url, headers=headers, timeout=30)
+
+        response = requests.get(url, headers=headers, timeout=30)
         
         if response.status_code == 200:
             data = response.json()
@@ -7556,8 +8429,11 @@ async def get_group_columns_summary(group_id: str):
 
 
 @app.get("/api/groups/{group_id}/info")
-async def get_group_info(group_id: str):
-    """获取群组信息（带本地回退，避免401/500导致前端报错）"""
+def get_group_info(group_id: str):
+    """获取群组信息（带本地回退，避免401/500导致前端报错）。
+
+    改为同步 def：内部有账号探测与同步网络请求，留在 async 里会阻塞事件循环。
+    """
     try:
         # 本地回退数据构造（不访问官方API）
         def build_fallback(source: str = "fallback", note: str = None) -> dict:
@@ -7598,6 +8474,10 @@ async def get_group_info(group_id: str):
         if not cookie:
             return build_fallback(note="no_cookie")
 
+        # Cookie 已确认失效：跳过必然 401 的上游请求
+        if _cookie_is_known_invalid(cookie):
+            return build_fallback(note="cookie_invalid")
+
         # 调用官方接口
         url = f"https://api.zsxq.com/v2/groups/{group_id}"
         headers = {
@@ -7605,7 +8485,7 @@ async def get_group_info(group_id: str):
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
         }
 
-        response = await async_requests_get(url, headers=headers, timeout=30)
+        response = requests.get(url, headers=headers, timeout=30)
 
         if response.status_code == 200:
             data = response.json()
@@ -7634,7 +8514,7 @@ async def get_group_info(group_id: str):
         return build_fallback(note="exception_fallback")
 
 @app.get("/api/groups/{group_id}/topics")
-async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: Optional[str] = None):
+def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: Optional[str] = None):
     """获取指定群组的话题列表"""
     db = None
     try:
@@ -7757,16 +8637,28 @@ async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, sea
 
             topics_list.append(topic_data)
 
-        # 标记本地收藏状态（本地收藏仅保存在本地数据库）
+        # 标记收藏状态（本地 ∪ 平台收藏合集）
         try:
-            favorite_ids = db.get_local_favorite_ids()
+            local_favorite_ids = db.get_local_favorite_ids()
+            platform_favorite_ids = db.get_platform_favorite_ids()
         except Exception:
-            favorite_ids = set()
+            local_favorite_ids = set()
+            platform_favorite_ids = set()
         for item in topics_list:
             try:
-                item['is_local_favorite'] = int(item['topic_id']) in favorite_ids
+                topic_id_int = int(item['topic_id'])
             except (TypeError, ValueError):
-                item['is_local_favorite'] = False
+                topic_id_int = None
+            is_local = topic_id_int in local_favorite_ids
+            is_platform = topic_id_int in platform_favorite_ids
+            item['is_local_favorite'] = is_local
+            item['is_platform_favorite'] = is_platform
+            item['favorite_source'] = (
+                'local+platform' if (is_local and is_platform)
+                else 'platform' if is_platform
+                else 'local' if is_local
+                else None
+            )
 
         return {
             "topics": topics_list,
@@ -7785,8 +8677,209 @@ async def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, sea
         if db:
             db.close()
 
+@app.get("/api/groups/{group_id}/digests")
+def get_group_digests(group_id: str, page: int = 1, per_page: int = 20):
+    """读取本群已入库的「精华主题」列表。
+
+    精华由平台标记（``topics?scope=digests`` 的 ``digested=true``），
+    这里只查本地库，不触发任何网络请求。
+    """
+    try:
+        page, per_page = validate_pagination(page, per_page)
+        db = _open_local_topics_db(group_id)
+        try:
+            result = db.get_digest_topics(group_id, page, per_page)
+            total_digests = db.count_digest_topics(group_id)
+        finally:
+            db.close()
+        return {
+            "topics": result["topics"],
+            "pagination": result["pagination"],
+            "digest_count": total_digests,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取精华主题失败: {str(e)}")
+
+
+@app.post("/api/groups/{group_id}/digests/fetch")
+def fetch_group_digests(group_id: str, request: DigestFetchRequest):
+    """采集本群的精华主题（后台任务）。
+
+    走官方 ``scope=digests`` 逐页拉取，按 ``end_time`` 向前翻页；
+    话题按常规链路入库（digested=true 随之落库），并复用图片入库与话题详情补抓。
+    """
+    try:
+        task_id = create_task(
+            "digest_fetch",
+            f"采集精华主题 (群组: {group_id})",
+            group_id,
+            params=request.model_dump(),
+        )
+
+        def run_digest_task(task_id: str, group_id: str, settings: DigestFetchRequest) -> None:
+            try:
+                update_task(task_id, "running", "开始采集精华主题...")
+                add_task_log(task_id, f"⭐ 开始采集群组 {group_id} 的精华主题")
+
+                cookie = get_cookie_for_group(group_id)
+                if not cookie:
+                    update_task(task_id, "failed", "未找到可用 Cookie，请先配置账号")
+                    add_task_log(task_id, "❌ 未找到可用 Cookie，请先配置账号")
+                    return
+
+                path_manager = get_db_path_manager()
+                crawler = ZSXQInteractiveCrawler(
+                    cookie, group_id, path_manager.get_topics_db_path(group_id),
+                    lambda message: add_task_log(task_id, message),
+                )
+                crawler.stop_check_func = lambda: is_task_stopped(task_id)
+                crawler.set_custom_intervals(
+                    crawl_interval_min=settings.crawlIntervalMin,
+                    crawl_interval_max=settings.crawlIntervalMax,
+                    long_sleep_interval_min=settings.longSleepIntervalMin,
+                    long_sleep_interval_max=settings.longSleepIntervalMax,
+                )
+
+                headers = crawler.get_stealth_headers()
+                base_url = f"https://api.zsxq.com/v2/groups/{group_id}/topics"
+                page_size = 20
+                end_time = ""
+                total_new = 0
+                total_updated = 0
+                total_skipped = 0
+                pages = 0
+                # 精华总数通常远小于全量话题；这里用「本页少于 page_size」作为结束条件，
+                # 并额外限制最大翻页数，避免平台异常时无限循环。
+                max_pages = 200
+                # 平台对 scope=digests 会间歇性返回 code 1059（实测同一请求重试即成功），
+                # 因此按页面退避重试，而不是一遇风控就整轮放弃。
+                max_page_retries = 5
+                while pages < max_pages:
+                    if is_task_stopped(task_id):
+                        add_task_log(task_id, "🛑 任务已被用户停止")
+                        return
+
+                    url = f"{base_url}?scope=digests&count={page_size}"
+                    if end_time:
+                        url += f"&end_time={requests.utils.quote(end_time, safe='')}"
+
+                    payload = None
+                    for attempt in range(max_page_retries):
+                        if is_task_stopped(task_id):
+                            add_task_log(task_id, "🛑 任务已被用户停止")
+                            return
+                        try:
+                            response = requests.get(url, headers=headers, timeout=30)
+                            payload = response.json()
+                        except Exception as exc:
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 获取精华主题异常（第 {pages + 1} 页，"
+                                f"第 {attempt + 1}/{max_page_retries} 次）: {exc}",
+                            )
+                            payload = None
+                        else:
+                            if payload.get("succeeded"):
+                                break
+                            code = payload.get("code")
+                            detail_text = payload.get("info") or payload.get("error") or "未知错误"
+                            if code != 1059:
+                                add_task_log(
+                                    task_id,
+                                    f"⚠️ 获取精华主题失败（code={code}）: {detail_text}",
+                                )
+                                break
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 平台风控拦截（code 1059），"
+                                f"等待后重试（第 {attempt + 1}/{max_page_retries} 次）",
+                            )
+                        if attempt < max_page_retries - 1:
+                            if not _interruptible_sleep(task_id, 15 + attempt * 15):
+                                add_task_log(task_id, "🛑 精华主题采集已停止")
+                                return
+                    else:
+                        add_task_log(
+                            task_id,
+                            f"⚠️ 第 {pages + 1} 页连续 {max_page_retries} 次被风控拦截，停止翻页",
+                        )
+                        break
+
+                    if not payload:
+                        break
+                    if not payload.get("succeeded"):
+                        # 非 1059 的业务失败：已记录日志，结束本轮
+                        break
+
+                    topics = (payload.get("resp_data") or {}).get("topics") or []
+                    if not topics:
+                        break
+                    pages += 1
+
+                    stats = crawler.store_batch_data(
+                        {
+                            "succeeded": True,
+                            "resp_data": {
+                                "topics": topics,
+                                # 传空 user_specific，store_batch_data 只读 topics
+                                "user_specific": {},
+                            },
+                        },
+                        light_sync=False,
+                    )
+                    total_new += stats.get("new_topics", 0)
+                    total_updated += stats.get("updated_topics", 0)
+                    total_skipped += stats.get("skipped_topics", 0)
+                    add_task_log(
+                        task_id,
+                        f"⭐ 第 {pages} 页：新增 {stats.get('new_topics', 0)}，"
+                        f"更新 {stats.get('updated_topics', 0)}，本页共 {len(topics)} 条",
+                    )
+
+                    # 本页不足一页即认为已到末尾；满载时才需要再请求下一页
+                    if len(topics) < page_size:
+                        break
+                    end_time = topics[-1].get("create_time") or ""
+                    if not end_time:
+                        break
+                    crawler.smart_delay()
+                    if is_task_stopped(task_id):
+                        add_task_log(task_id, "🛑 精华主题采集已停止")
+                        return
+
+                if is_task_stopped(task_id):
+                    return
+
+                message = f"精华主题采集完成：新增 {total_new}，更新 {total_updated}，共 {pages} 页"
+                add_task_log(task_id, f"✅ {message}")
+                trigger_auto_image_backfill(group_id, source_task_id=task_id)
+                update_task(task_id, "completed", message, {
+                    "new_topics": total_new,
+                    "updated_topics": total_updated,
+                    "skipped_topics": total_skipped,
+                    "pages": pages,
+                })
+            except Exception as e:
+                if not is_task_stopped(task_id):
+                    add_task_log(task_id, f"❌ 采集精华主题失败: {str(e)}")
+                    update_task(task_id, "failed", f"采集精华主题失败: {str(e)}")
+
+        if not _spawn_background_task(
+            asyncio.to_thread(run_digest_task, task_id, group_id, request), task_id=task_id
+        ):
+            raise HTTPException(status_code=503, detail="服务正在关闭，精华采集任务未启动")
+
+        return {"success": True, "task_id": task_id, "message": "精华主题采集任务已启动"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"启动精华主题采集失败: {str(e)}")
+
+
 @app.get("/api/groups/{group_id}/stats")
-async def get_group_stats(group_id: int):
+def get_group_stats(group_id: int):
     """获取指定群组的统计信息"""
     try:
         path_manager = get_db_path_manager()
@@ -7828,9 +8921,13 @@ async def get_group_stats(group_id: int):
             cursor.execute("SELECT SUM(reading_count) FROM topics WHERE group_id = ?", (group_id,))
             total_readings = cursor.fetchone()[0] or 0
 
+            # 本地已入库的精华话题数量（列表角标与空态判断用）
+            digest_count = db.count_digest_topics(group_id)
+
             return {
                 "group_id": group_id,
                 "topics_count": topics_count,
+                "digest_count": digest_count,
                 "users_count": users_count,
                 "latest_topic_time": latest_topic_time,
                 "earliest_topic_time": earliest_topic_time,
@@ -7844,7 +8941,7 @@ async def get_group_stats(group_id: int):
         raise HTTPException(status_code=500, detail=f"获取群组统计失败: {str(e)}")
 
 @app.get("/api/groups/{group_id}/gap-candidates")
-async def get_group_gap_candidates(
+def get_group_gap_candidates(
     group_id: int,
     min_gap_hours: float = 72.0,
     max_gaps: int = 5,
@@ -7878,7 +8975,7 @@ async def get_group_gap_candidates(
             db.close()
 
 @app.get("/api/groups/{group_id}/database-info")
-async def get_group_database_info(group_id: int):
+def get_group_database_info(group_id: int):
     """获取指定群组的数据库信息"""
     try:
         path_manager = get_db_path_manager()
@@ -7892,7 +8989,7 @@ async def get_group_database_info(group_id: int):
         raise HTTPException(status_code=500, detail=f"获取数据库信息失败: {str(e)}")
 
 @app.delete("/api/groups/{group_id}/topics")
-async def delete_group_topics(group_id: int):
+def delete_group_topics(group_id: int):
     """删除指定群组的所有话题数据"""
     crawler = None
     try:
@@ -7961,7 +9058,7 @@ async def delete_group_topics(group_id: int):
         raise HTTPException(status_code=500, detail=f"删除话题数据失败: {str(e)}")
 
 @app.get("/api/task-logs/history")
-async def get_task_log_history():
+def get_task_log_history():
     """列出所有有日志的任务（含历史任务），按创建时间倒序，供查看历史日志。"""
     items = []
     for task_id, logs in task_logs.items():
@@ -7979,13 +9076,14 @@ async def get_task_log_history():
             "created_at": task.get("created_at"),
             "started_at": task.get("started_at"),
             "log_count": len(logs),
+            "has_params": bool(task.get("params")) or get_task_params(task_id) is not None,
         })
     items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return {"tasks": items}
 
 
 @app.delete("/api/task-logs/history")
-async def clear_task_log_history():
+def clear_task_log_history():
     """清除历史任务日志：只清除已完成/失败/停止任务的日志，保留运行中/等待中任务的日志。"""
     with task_state_lock:
         removable = [
@@ -8000,14 +9098,22 @@ async def clear_task_log_history():
             cleared_logs += len(task_logs.get(task_id, []))
             task_logs.pop(task_id, None)
             task_log_metadata.pop(task_id, None)
+            task_log_offsets.pop(task_id, None)
+            task_log_sequences.pop(task_id, None)
             # 同时清理关联的停止标志/暂停事件，避免内存泄漏
             task_stop_flags.pop(task_id, None)
             task_pause_events.pop(task_id, None)
+    # 参数记录一并清掉，避免 task_params 表里留下无法对应日志的孤儿行
+    if removable:
+        try:
+            delete_task_params(removable)
+        except Exception as exc:
+            log_warning(f"清理任务参数失败: {exc}")
     return {"cleared_tasks": cleared_tasks, "cleared_logs": cleared_logs}
 
 
 @app.get("/api/tasks/{task_id}/logs")
-async def get_task_logs(task_id: str):
+def get_task_logs(task_id: str):
     """获取任务日志（含历史任务；内存中无记录时按磁盘日志兜底）"""
     logs = task_logs.get(task_id)
     if not logs:
@@ -8041,12 +9147,13 @@ async def stream_task_logs(task_id: str, request: Request):
             last_event_id = max(0, last_event_id)
 
             with task_state_lock:
-                logs = list(task_logs.get(task_id, []))
+                logs, offset = _log_absolute_range(task_id)
                 task = dict(current_tasks.get(task_id) or {})
-            for sequence in range(last_event_id + 1, len(logs) + 1):
-                payload = {"type": "log", "message": logs[sequence - 1], "id": sequence}
+            # 客户端曾经看过的日志可能已被内存窗口裁掉，从这里能取到的第一条开始续传
+            for sequence in range(max(last_event_id, offset) + 1, offset + len(logs) + 1):
+                payload = {"type": "log", "message": logs[sequence - offset - 1], "id": sequence}
                 yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            last_event_id = max(last_event_id, len(logs))
+            last_event_id = max(last_event_id, offset + len(logs))
 
             if task:
                 payload = {"type": "status", "status": task.get("status"), "message": task.get("message", "")}
@@ -8057,12 +9164,12 @@ async def stream_task_logs(task_id: str, request: Request):
             while task:
                 await asyncio.sleep(0.5)
                 with task_state_lock:
-                    logs = list(task_logs.get(task_id, []))
+                    logs, offset = _log_absolute_range(task_id)
                     task = dict(current_tasks.get(task_id) or {})
-                for sequence in range(last_event_id + 1, len(logs) + 1):
-                    payload = {"type": "log", "message": logs[sequence - 1], "id": sequence}
+                for sequence in range(max(last_event_id, offset) + 1, offset + len(logs) + 1):
+                    payload = {"type": "log", "message": logs[sequence - offset - 1], "id": sequence}
                     yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                last_event_id = max(last_event_id, len(logs))
+                last_event_id = max(last_event_id, offset + len(logs))
 
                 if not task:
                     break
@@ -8072,9 +9179,9 @@ async def stream_task_logs(task_id: str, request: Request):
                     # 终态日志可能在线程收尾时追加，短暂排空后再关闭。
                     await asyncio.sleep(0.1)
                     with task_state_lock:
-                        final_logs = list(task_logs.get(task_id, []))
-                    for sequence in range(last_event_id + 1, len(final_logs) + 1):
-                        payload = {"type": "log", "message": final_logs[sequence - 1], "id": sequence}
+                        final_logs, final_offset = _log_absolute_range(task_id)
+                    for sequence in range(max(last_event_id, final_offset) + 1, final_offset + len(final_logs) + 1):
+                        payload = {"type": "log", "message": final_logs[sequence - final_offset - 1], "id": sequence}
                         yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     break
                 yield "data: {\"type\":\"heartbeat\"}\n\n"
@@ -8105,7 +9212,7 @@ async def proxy_image_legacy(url: str, group_id: str = None):
 
 # 设置相关API路由
 @app.get("/api/settings/crawler")
-async def get_crawler_settings():
+def get_crawler_settings():
     """获取爬虫设置"""
     try:
         crawler = get_crawler_safe()
@@ -8136,7 +9243,7 @@ class CrawlerSettingsRequest(BaseModel):
     debug_mode: bool = Field(default=False)
 
 @app.post("/api/settings/crawler")
-async def update_crawler_settings(request: CrawlerSettingsRequest):
+def update_crawler_settings(request: CrawlerSettingsRequest):
     """更新爬虫设置"""
     try:
         crawler = get_crawler_safe()
@@ -8169,71 +9276,103 @@ async def update_crawler_settings(request: CrawlerSettingsRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新爬虫设置失败: {str(e)}")
 
-@app.get("/api/settings/downloader")
-async def get_downloader_settings():
-    """获取文件下载器设置"""
-    try:
-        crawler = get_crawler_safe()
-        if not crawler:
-            return {
-                "download_interval_min": 30,
-                "download_interval_max": 60,
-                "long_delay_interval": 10,
-                "long_delay_min": 300,
-                "long_delay_max": 600
-            }
+class DownloaderSettingsRequest(BaseModel):
+    """下载节奏设置。
 
-        downloader = crawler.get_file_downloader()
-        return {
-            "download_interval_min": downloader.download_interval_min,
-            "download_interval_max": downloader.download_interval_max,
-            "long_delay_interval": downloader.long_delay_interval,
-            "long_delay_min": downloader.long_delay_min,
-            "long_delay_max": downloader.long_delay_max
-        }
+    字段名保留旧名以兼容前端，但语义与 `config.toml [crawl]` 一一对应：
+    - `download_interval_min/max` ↔ `download_interval_min/max`
+    - `long_delay_min/max`         ↔ `long_sleep_interval_min/max`
+    - `long_delay_interval`        ↔ `download_files_per_batch`
+
+    保存后写入 config.toml，重启不丢，且对后台下载任务真正生效。
+    """
+    download_interval_min: float = Field(default=15.0, ge=1.0, le=300.0)
+    download_interval_max: float = Field(default=30.0, ge=1.0, le=600.0)
+    long_delay_interval: int = Field(default=10, ge=1, le=100)
+    long_delay_min: float = Field(default=180.0, ge=10.0, le=3600.0)
+    long_delay_max: float = Field(default=300.0, ge=10.0, le=3600.0)
+
+
+def _download_settings_from_config() -> Dict[str, Any]:
+    """从 config.toml [crawl] 读下载节奏，并映射成设置面板的字段名。"""
+    settings = load_crawl_settings(load_config)
+    return {
+        "download_interval_min": settings["download_interval_min"],
+        "download_interval_max": settings["download_interval_max"],
+        "long_delay_interval": settings["download_files_per_batch"],
+        "long_delay_min": settings["long_sleep_interval_min"],
+        "long_delay_max": settings["long_sleep_interval_max"],
+    }
+
+
+def _crawl_section_values() -> Dict[str, Any]:
+    """读取 [crawl] 原始值（仅返回本次允许写入的键）。"""
+    config = load_config() or {}
+    stored = config.get("crawl", {}) or {}
+    return {key: stored.get(key, CRAWL_SETTING_DEFAULTS[key]) for key in _DEFAULT_CRAWL_SETTINGS}
+
+
+@app.get("/api/settings/downloader")
+def get_downloader_settings():
+    """获取文件下载器设置（以 config.toml [crawl] 为准）。"""
+    try:
+        return _download_settings_from_config()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取下载器设置失败: {str(e)}")
 
-class DownloaderSettingsRequest(BaseModel):
-    download_interval_min: int = Field(default=30, ge=1, le=300)
-    download_interval_max: int = Field(default=60, ge=5, le=600)
-    long_delay_interval: int = Field(default=10, ge=1, le=100)
-    long_delay_min: int = Field(default=300, ge=60, le=1800)
-    long_delay_max: int = Field(default=600, ge=120, le=3600)
 
 @app.post("/api/settings/downloader")
-async def update_downloader_settings(request: DownloaderSettingsRequest):
-    """更新文件下载器设置"""
+def update_downloader_settings(request: DownloaderSettingsRequest):
+    """更新文件下载器设置并持久化到 config.toml 的 [crawl] 段。"""
     try:
-        crawler = get_crawler_safe()
-        if not crawler:
-            raise HTTPException(status_code=404, detail="爬虫未初始化")
-
-        # 验证设置
         if request.download_interval_min >= request.download_interval_max:
             raise HTTPException(status_code=400, detail="最小下载间隔必须小于最大下载间隔")
-
         if request.long_delay_min >= request.long_delay_max:
             raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
 
-        downloader = crawler.get_file_downloader()
+        values = dict(_crawl_section_values())
+        values["download_interval_min"] = float(request.download_interval_min)
+        values["download_interval_max"] = float(request.download_interval_max)
+        values["download_files_per_batch"] = int(request.long_delay_interval)
+        values["long_sleep_interval_min"] = float(request.long_delay_min)
+        values["long_sleep_interval_max"] = float(request.long_delay_max)
 
-        # 更新设置
-        downloader.download_interval_min = request.download_interval_min
-        downloader.download_interval_max = request.download_interval_max
-        downloader.long_delay_interval = request.long_delay_interval
-        downloader.long_delay_min = request.long_delay_min
-        downloader.long_delay_max = request.long_delay_max
+        # 区间交叉校验（与 /api/settings/crawl 同一套规则）
+        if values["long_sleep_interval_min"] >= values["long_sleep_interval_max"]:
+            raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
+
+        normalized = parse_crawl_settings(values)
+
+        config_path = _get_writable_config_path()
+        config_content = _read_config_text(config_path)
+        for key in _DEFAULT_CRAWL_SETTINGS:
+            config_content = _upsert_toml_value(config_content, "crawl", key, normalized[key])
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write(config_content)
+
+        # 同步到常驻下载器实例（若已初始化），让交互式路径也看到新值
+        crawler = get_crawler_safe()
+        if crawler:
+            try:
+                downloader = crawler.get_file_downloader()
+                downloader.download_interval_min = normalized["download_interval_min"]
+                downloader.download_interval_max = normalized["download_interval_max"]
+                downloader.long_delay_interval = normalized["download_files_per_batch"]
+                downloader.files_per_batch = normalized["download_files_per_batch"]
+                downloader.long_sleep_interval_min = normalized["long_sleep_interval_min"]
+                downloader.long_sleep_interval_max = normalized["long_sleep_interval_max"]
+            except Exception as exc:
+                log_warning(f"同步下载器实例设置失败: {exc}")
 
         return {
-            "message": "下载器设置已更新",
+            "message": "下载器设置已更新并保存到 config.toml",
             "settings": {
-                "download_interval_min": downloader.download_interval_min,
-                "download_interval_max": downloader.download_interval_max,
-                "long_delay_interval": downloader.long_delay_interval,
-                "long_delay_min": downloader.long_delay_min,
-                "long_delay_max": downloader.long_delay_max
-            }
+                "download_interval_min": normalized["download_interval_min"],
+                "download_interval_max": normalized["download_interval_max"],
+                "long_delay_interval": normalized["download_files_per_batch"],
+                "long_delay_min": normalized["long_sleep_interval_min"],
+                "long_delay_max": normalized["long_sleep_interval_max"],
+            },
         }
     except HTTPException:
         raise
@@ -8244,17 +9383,35 @@ async def update_downloader_settings(request: DownloaderSettingsRequest):
 # 自动账号匹配缓存与辅助函数
 # =========================
 ACCOUNT_DETECT_TTL_SECONDS = 300
+# 失败（如 Cookie 失效 / 网络故障）时的短 TTL：避免每个页面请求都重跑一次
+# 数秒级网络探测，同时又能较快恢复（重新登录后最多等这么久）。
+ACCOUNT_DETECT_FAILURE_TTL_SECONDS = 30
 _account_detect_cache: Dict[str, Any] = {
     "built_at": 0,
     "group_to_account": {},
-    "cookie_by_account": {}
+    "cookie_by_account": {},
+    "invalid_accounts": set(),
+    # 上次探测是否失败；失败期间按 ACCOUNT_DETECT_FAILURE_TTL_SECONDS 复用空结果
+    "failed_at": 0,
+    "last_error": "",
 }
+# 单飞：同一时刻只允许一个探测在跑，其余请求等待同一份结果
+_account_detect_lock = threading.Lock()
+_account_detect_inflight: Optional[threading.Event] = None
 
 def clear_account_detect_cache():
     """清除账号群组检测缓存，使新账号/删除账号后群组立即刷新"""
     _account_detect_cache["built_at"] = 0
     _account_detect_cache["group_to_account"] = {}
     _account_detect_cache["cookie_by_account"] = {}
+    _account_detect_cache["invalid_accounts"] = set()
+    _account_detect_cache["failed_at"] = 0
+    _account_detect_cache["last_error"] = ""
+    # 账号体系变了，首页群列表缓存同样要失效，否则重新登录后仍展示旧群集合
+    try:
+        clear_home_groups_cache()
+    except NameError:
+        pass
 
 
 def _get_config_cookie_source() -> Optional[Dict[str, Any]]:
@@ -8305,30 +9462,95 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
     """
     构建自动匹配映射：group_id -> 账号摘要
     遍历所有账号来源，调用官方 /v2/groups 获取其可访问群组进行比对。
-    使用内存缓存减少频繁请求。
+
+    缓存策略（直接影响页面加载速度）：
+    - 成功：缓存 ACCOUNT_DETECT_TTL_SECONDS；
+    - 失败：缓存 ACCOUNT_DETECT_FAILURE_TTL_SECONDS（负缓存）。此前失败不缓存，
+      导致 Cookie 失效时每个页面请求都要重跑数秒网络探测。
+    - 单飞：同一时刻只允许一个探测线程在跑，其余调用直接等待它的结果，
+      避免页面首屏 7 个接口各自触发一次探测。
     """
-    now = time.time()
+    global _account_detect_inflight
+
     cache = _account_detect_cache
-    if (not force_refresh
-        and cache.get("group_to_account")
-        and now - cache.get("built_at", 0) < ACCOUNT_DETECT_TTL_SECONDS):
-        return cache["group_to_account"]
 
-    group_to_account: Dict[str, Dict[str, Any]] = {}
-    cookie_by_account: Dict[str, str] = {}
+    def _fresh() -> Optional[Dict[str, Dict[str, Any]]]:
+        """命中缓存则返回映射（成功或失败都可命中），否则 None。"""
+        if force_refresh:
+            return None
+        now_ts = time.time()
+        if cache.get("group_to_account") and now_ts - cache.get("built_at", 0) < ACCOUNT_DETECT_TTL_SECONDS:
+            return cache["group_to_account"]
+        if cache.get("failed_at") and now_ts - cache["failed_at"] < ACCOUNT_DETECT_FAILURE_TTL_SECONDS:
+            return {}
+        return None
 
-    sources = _get_all_account_sources()
-    for src in sources:
-        cookie = src.get("cookie", "")
-        acc_id = src.get("id")
-        if not cookie or cookie == "your_cookie_here" or not acc_id:
-            continue
+    hit = _fresh()
+    if hit is not None:
+        return hit
 
-        # 记录账号对应cookie
-        cookie_by_account[acc_id] = cookie
+    # 单飞：把并发探测收敛成一次
+    with _account_detect_lock:
+        if _account_detect_inflight is not None:
+            waiter = _account_detect_inflight
+        else:
+            waiter = None
+            _account_detect_inflight = threading.Event()
+    if waiter is not None:
+        # 已有探测在跑：等它结束（绑定超时，避免异常时永久阻塞）
+        waiter.wait(timeout=60)
+        again = _fresh()
+        if again is not None:
+            return again
+        return cache.get("group_to_account") or {}
 
-        try:
-            groups = fetch_groups_from_api(cookie)
+    try:
+        group_to_account: Dict[str, Dict[str, Any]] = {}
+        cookie_by_account: Dict[str, str] = {}
+        invalid_accounts: List[str] = []
+        last_error = ""
+
+        sources = _get_all_account_sources()
+        # 并发探测：多账号时顺序跑会让首屏等 N 个网络往返（每个 1~10s）。
+        # 并发度受限，避免把官方接口打成集中请求。
+        probe_results: Dict[str, Any] = {}
+
+        def _probe(src: Dict[str, Any]):
+            cookie = src.get("cookie", "")
+            acc_id = src.get("id")
+            if not cookie or cookie == "your_cookie_here" or not acc_id:
+                return None
+            # 与首页共用同一份带 TTL 的结果：同一 Cookie 不会被重复探测
+            return acc_id, src, fetch_home_groups(cookie, force_refresh=force_refresh)
+
+        if sources:
+            with ThreadPoolExecutor(max_workers=min(ACCOUNT_DETECT_MAX_WORKERS, len(sources))) as pool:
+                futures = {pool.submit(_probe, src): src for src in sources}
+                for fut in as_completed(futures):
+                    src = futures[fut]
+                    acc_id = src.get("id")
+                    cookie = src.get("cookie", "")
+                    try:
+                        result = fut.result()
+                    except Exception as exc:
+                        result = None
+                        if acc_id:
+                            cookie_by_account[acc_id] = cookie
+                            last_error = str(exc)
+                            log_warning(f"账号群组检测失败: account={acc_id}, reason={exc}")
+                            if "401" in last_error or "Unauthorized" in last_error:
+                                invalid_accounts.append(acc_id)
+                        continue
+                    if result:
+                        probe_results[acc_id] = result
+
+        # 按账号顺序合并，保证同一个群优先归属靠前的账号（与串行语义一致）
+        for src in sources:
+            acc_id = src.get("id")
+            if not acc_id or acc_id not in probe_results:
+                continue
+            cookie_by_account.setdefault(acc_id, src.get("cookie", ""))
+            _, _, groups = probe_results[acc_id]
             for g in groups or []:
                 gid = str(g.get("group_id"))
                 if gid and gid not in group_to_account:
@@ -8338,19 +9560,30 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
                         "created_at": src.get("created_at"),
                         "cookie": "***"
                     }
-        except Exception:
-            # 忽略单个账号失败
-            continue
 
-    # 全部账号检测都失败时不要缓存空映射：否则 300 秒内所有定时任务都会
-    # 命中这份空结果并回退到可能已失效的 config Cookie（DNS 短暂故障场景）。
-    if group_to_account:
-        cache["group_to_account"] = group_to_account
+        cache["invalid_accounts"] = set(invalid_accounts)
         cache["cookie_by_account"] = cookie_by_account
-        cache["built_at"] = now
-    else:
-        log_warning("账号群组检测未获取到任何结果，本次不写入缓存，下次触发将重新检测")
-    return group_to_account
+        cache["last_error"] = last_error
+
+        if group_to_account:
+            cache["group_to_account"] = group_to_account
+            cache["built_at"] = time.time()
+            cache["failed_at"] = 0
+        else:
+            # 负缓存：短暂记住“这次探测没结果”，避免页面连续请求反复重试。
+            cache["failed_at"] = time.time()
+            log_warning(
+                "账号群组检测未获取到任何结果，将在 "
+                f"{int(ACCOUNT_DETECT_FAILURE_TTL_SECONDS)} 秒内复用该结果后再重试"
+            )
+        return group_to_account
+    finally:
+        # 无论成功失败都释放单飞锁，唤醒等待者
+        with _account_detect_lock:
+            event = _account_detect_inflight
+            _account_detect_inflight = None
+        if event is not None:
+            event.set()
 
 def get_cookie_for_group(group_id: str, force_refresh: bool = False) -> str:
     """根据自动匹配结果选择用于该群组的Cookie，失败则回退到 config.toml 或账号库。
@@ -8372,21 +9605,56 @@ def get_cookie_for_group(group_id: str, force_refresh: bool = False) -> str:
         cookie = _fallback_cookie_from_accounts()
         if cookie:
             log_warning(f"账号群组检测未匹配到群组 {group_id}，已回退到账号管理中的 Cookie")
+    elif _cookie_is_known_invalid(cookie):
+        # config.toml / 已被检测确认 401 的 Cookie 不要直接交出去：调用方拿它抓图
+        # 会逐张打必然 401 的详情刷新，靠风控冷却白跑十几分钟。优先换成账号库里
+        # 尚未判定失效的登录态；真没有可用账号时仍返回原 Cookie，由调用方预检拦下。
+        fallback = _fallback_cookie_from_accounts()
+        if fallback:
+            log_warning(
+                f"群组 {group_id} 的当前 Cookie 已失效，已改用账号管理中的可用 Cookie"
+            )
+            cookie = fallback
     return cookie
 
 
 def _fallback_cookie_from_accounts() -> str:
-    """账号检测无结果时的兜底 Cookie：取账号库里第一个有效账号。"""
+    """账号检测无结果时的兜底 Cookie：优先最新账号，并跳过本次检测已确认失效的账号。"""
     try:
         sql_mgr = get_accounts_sql_manager()
         accounts = sql_mgr.get_accounts(mask_cookie=False)
     except Exception:
         return ""
-    for acc in accounts or []:
+    invalid = {str(item) for item in (_account_detect_cache.get("invalid_accounts") or set())}
+    candidates = [
+        acc for acc in (accounts or [])
+        if str(acc.get("id")) not in invalid
+    ]
+    # 账号库按创建时间升序返回，越靠后越新；优先用最新的登录态。
+    for acc in reversed(candidates):
         cookie = str(acc.get("cookie") or "").strip()
         if cookie and cookie != "your_cookie_here":
             return cookie
     return ""
+
+def _cookie_is_known_invalid(cookie: str) -> bool:
+    """账号检测已确认该 Cookie 401 失效时返回 True。
+
+    首页/详情页会在 Cookie 失效期间反复请求上游接口，每次都要等 1~10s 才拿到 401。
+    既然账号检测已经确认失效，就直接走本地回退，用户重新登录后
+    clear_account_detect_cache() 会让判定自动恢复。
+    """
+    if not cookie:
+        return False
+    cache = _account_detect_cache
+    invalid = {str(item) for item in (cache.get("invalid_accounts") or set())}
+    if not invalid:
+        return False
+    for acc_id, acc_cookie in (cache.get("cookie_by_account") or {}).items():
+        if acc_cookie == cookie and str(acc_id) in invalid:
+            return True
+    return False
+
 
 def get_account_summary_for_group_auto(group_id: str) -> Optional[Dict[str, Any]]:
     """返回自动匹配到的账号摘要"""
@@ -8439,6 +9707,37 @@ class CrawlTimeRangeRequest(BaseModel):
     longSleepIntervalMax: Optional[float] = Field(default=None, ge=60.0, le=3600.0, description="长休眠间隔最大值(秒)")
     pagesPerBatch: Optional[int] = Field(default=None, ge=5, le=50, description="每批次页面数")
 
+    @field_validator("startTime", "endTime")
+    @classmethod
+    def validate_time_format(cls, value: Optional[str], info) -> Optional[str]:
+        """时间格式非法时直接拒绝，而不是静默退化成「最近 30 天」。
+
+        此前解析失败会被后台线程吞掉，用户输错日期毫无提示，最终采集范围
+        与预期完全不同。这里用与后台同一套解析规则做前置校验。
+        """
+        if value is None or not str(value).strip():
+            return None
+        from datetime import datetime
+
+        text = str(value).strip()
+        try:
+            if len(text) == 10 and text[4] == '-' and text[7] == '-':
+                datetime.strptime(text, "%Y-%m-%d")
+                return text
+            normalized = text
+            if "T" in normalized and len(normalized) == 16:
+                normalized = normalized + ":00"
+            if normalized.endswith("Z"):
+                normalized = normalized.replace("Z", "+00:00")
+            if len(normalized) >= 24 and normalized[-5] in ("+", "-") and normalized[-3] != ":":
+                normalized = normalized[:-2] + ":" + normalized[-2:]
+            datetime.fromisoformat(normalized)
+        except Exception as exc:
+            raise ValueError(
+                f"{info.field_name} 时间格式无法识别（{text}）；请使用 YYYY-MM-DD 或 ISO8601，例如 2026-11-01T08:00:00"
+            ) from exc
+        return text
+
 
 def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRangeRequest"):
     """后台执行"按时间区间爬取"任务：仅导入位于区间 [startTime, endTime] 内的话题"""
@@ -8476,6 +9775,16 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
 
         start_dt = parse_user_time(request.startTime)
         end_dt = parse_user_time(request.endTime) if request.endTime else None
+
+        # 请求阶段已校验格式；这里若仍失败说明格式被其他路径绕过，明确报错而不是静默降级
+        if request.startTime and start_dt is None:
+            add_task_log(task_id, f"❌ 开始时间无法解析: {request.startTime}")
+            update_task(task_id, "failed", f"开始时间格式无法识别: {request.startTime}")
+            return
+        if request.endTime and end_dt is None:
+            add_task_log(task_id, f"❌ 结束时间无法解析: {request.endTime}")
+            update_task(task_id, "failed", f"结束时间格式无法识别: {request.endTime}")
+            return
 
         # 若指定了最近N天，以 end_dt（默认现在）为终点推导 start_dt
         if request.lastDays and request.lastDays > 0:
@@ -8637,7 +9946,8 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
 async def crawl_by_time_range(group_id: str, request: CrawlTimeRangeRequest):
     """按时间区间爬取话题（支持最近N天或自定义开始/结束时间）"""
     try:
-        task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})", group_id)
+        task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})", group_id,
+                              params=request.model_dump())
         await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
         _spawn_task_worker(task_id, run_crawl_time_range_task, task_id, group_id, request)
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
@@ -8681,6 +9991,8 @@ async def delete_group_local(group_id: str):
     try:
         details = await asyncio.to_thread(_delete_group_local_sync, group_id)
         gid_int = int(group_id)
+        with _group_storage_cache_lock:
+            _group_storage_cache.get("sizes", {}).pop(gid_int, None)
         if gid_int in _local_groups_cache.get("ids", set()):
             _local_groups_cache["ids"].discard(gid_int)
             _local_groups_cache["scanned_at"] = time.time()
@@ -8711,23 +10023,60 @@ def get_columns_db(group_id: str) -> ZSXQColumnsDatabase:
 
 
 @app.get("/api/groups/{group_id}/columns")
-async def get_group_columns(group_id: str):
-    """获取群组的专栏目录列表（从本地数据库）"""
+def get_group_columns(group_id: str, must_read_only: bool = False):
+    """获取群组的专栏目录列表（从本地数据库）。
+
+    ``must_read_only=true`` 只返回本机标记为「必看」的专栏。
+    必看是本地标记：平台 columns 接口会忽略未知 scope（实测传不存在的值仍返回全量），
+    因此无法从上游直接取到「必看」子集。
+    """
     try:
         db = get_columns_db(group_id)
-        columns = db.get_columns(int(group_id))
-        stats = db.get_stats(int(group_id))
-        db.close()
+        try:
+            all_columns = db.get_columns(int(group_id))
+            stats = db.get_stats(int(group_id))
+        finally:
+            db.close()
+        must_read_count = sum(1 for item in all_columns if item.get("is_must_read"))
+        columns = (
+            [item for item in all_columns if item.get("is_must_read")]
+            if must_read_only
+            else all_columns
+        )
         return {
             "columns": columns,
-            "stats": stats
+            "stats": stats,
+            "must_read_count": must_read_count,
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取专栏目录失败: {str(e)}")
 
 
+@app.post("/api/groups/{group_id}/columns/must-read")
+def set_group_must_read_columns(group_id: str, request: MustReadColumnsRequest):
+    """整体覆盖该群的「必看专栏」标记。
+
+    平台没有可按必看过滤的接口，因此这里保存用户在本机的选择：
+    传空列表即清空全部必看标记。未采集的专栏会被计入 ``missing``。
+    """
+    try:
+        db = get_columns_db(group_id)
+        try:
+            result = db.set_must_read_columns(int(group_id), request.column_ids)
+            columns = db.get_columns(int(group_id))
+        finally:
+            db.close()
+        return {
+            "success": True,
+            "result": result,
+            "must_read_columns": [item for item in columns if item.get("is_must_read")],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"更新必看专栏失败: {str(e)}")
+
+
 @app.get("/api/groups/{group_id}/columns/{column_id}/topics")
-async def get_column_topics(group_id: str, column_id: str):
+def get_column_topics(group_id: str, column_id: str):
     """获取专栏下的文章列表（从本地数据库）"""
     try:
         db = get_columns_db(group_id)
@@ -8743,7 +10092,7 @@ async def get_column_topics(group_id: str, column_id: str):
 
 
 @app.get("/api/groups/{group_id}/columns/topics/{topic_id}")
-async def get_column_topic_detail(group_id: str, topic_id: str):
+def get_column_topic_detail(group_id: str, topic_id: str):
     """获取专栏文章详情（从本地数据库）"""
     try:
         db = get_columns_db(group_id)
@@ -8826,7 +10175,7 @@ def _hydrate_column_topic_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @app.get("/api/groups/{group_id}/columns/topics/{topic_id}/export-md")
-async def export_column_topic_markdown(group_id: str, topic_id: str, format: str = "zip"):
+def export_column_topic_markdown(group_id: str, topic_id: str, format: str = "zip"):
     """导出专栏文章为 Markdown 单文件或包含资源的 ZIP 归档。
 
     - format=zip（默认）：返回 README.md + assets/ 目录的 zip 包，含头像与图片
@@ -8860,11 +10209,12 @@ async def export_column_topic_markdown(group_id: str, topic_id: str, format: str
 
 
 @app.post("/api/groups/{group_id}/columns/fetch")
-async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
+def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
     """采集群组的所有专栏内容（后台任务）"""
     try:
         # 复用统一任务创建逻辑，保证字段结构与 progress/stop/pause 初始化一致
-        task_id = create_task("columns_fetch", "正在采集专栏内容...", group_id)
+        task_id = create_task("columns_fetch", "正在采集专栏内容...", group_id,
+                              params=request.model_dump())
 
         # 添加到后台任务
         if not _spawn_background_task(_fetch_columns_task(task_id, group_id, request), task_id=task_id):
@@ -9236,7 +10586,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                 if result == "downloaded":
                                     files_count += 1
                                     request_count += 1
-                                    add_task_log(task_id, f"         ✅ 文件下载成功")
+                                    add_task_log(task_id, "         ✅ 文件下载成功")
                                 elif result == "skipped":
                                     files_skipped += 1
                                 # "skipped" 时日志已在函数内输出
@@ -9291,7 +10641,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             success, cover_local, error_msg = cache_manager.download_and_cache(cover_url)
                             if success and cover_local:
                                 db.update_video_cover_path(video_id, str(cover_local))
-                                add_task_log(task_id, f"      ✅ 视频封面缓存成功")
+                                add_task_log(task_id, "      ✅ 视频封面缓存成功")
                             elif error_msg:
                                 log_warning(f"视频封面缓存失败: video_id={video_id}, url={cover_url}, error={error_msg}")
                                 add_task_log(task_id, f"      ⚠️ 视频封面缓存失败: {error_msg}")
@@ -9324,7 +10674,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             log_exception(f"视频下载失败: video_id={video_id}, topic_id={topic_id}, size={video_size}")
                             add_task_log(task_id, f"      ⚠️ 视频下载失败: {ve}")
                     else:
-                        add_task_log(task_id, f"      ⏭️ 跳过视频下载（已禁用）")
+                        add_task_log(task_id, "      ⏭️ 跳过视频下载（已禁用）")
                 
                 # 更新进度
                 update_task(task_id, "running", f"进度: {details_count} 篇文章, {files_count} 个文件, {videos_count} 个视频, {images_count} 张图片")
@@ -9333,7 +10683,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, "")
         add_task_log(task_id, "=" * 50)
         add_task_log(task_id, "🎉 专栏采集完成！")
-        add_task_log(task_id, f"📊 统计:")
+        add_task_log(task_id, "📊 统计:")
         add_task_log(task_id, f"   📁 专栏目录: {columns_count} 个")
         add_task_log(task_id, f"   📝 文章列表: {topics_count} 篇")
         add_task_log(task_id, f"   📄 文章详情: {details_count} 篇（含刷新已存在）")
@@ -9541,7 +10891,6 @@ async def _download_column_video(group_id: str, video_id: int, video_size: int, 
         str: "downloaded" 表示新下载, "skipped" 表示已存在跳过, 或抛出异常
     """
     import subprocess
-    import re
     
     # 先检查本地视频是否已存在
     path_manager = get_db_path_manager()
@@ -9728,7 +11077,7 @@ async def _download_column_video(group_id: str, video_id: int, video_size: int, 
 
 
 @app.get("/api/groups/{group_id}/columns/stats")
-async def get_columns_stats(group_id: str):
+def get_columns_stats(group_id: str):
     """获取专栏统计信息"""
     try:
         db = get_columns_db(group_id)
@@ -9740,7 +11089,7 @@ async def get_columns_stats(group_id: str):
 
 
 @app.delete("/api/groups/{group_id}/columns/all")
-async def delete_all_columns(group_id: str):
+def delete_all_columns(group_id: str):
     """删除群组的所有专栏数据"""
     try:
         db = get_columns_db(group_id)
@@ -9748,7 +11097,7 @@ async def delete_all_columns(group_id: str):
         db.close()
         return {
             "success": True,
-            "message": f"已清空专栏数据",
+            "message": "已清空专栏数据",
             "deleted": stats
         }
     except Exception as e:
@@ -9759,7 +11108,8 @@ async def delete_all_columns(group_id: str):
 async def get_column_topic_full_comments(group_id: str, topic_id: str):
     """获取专栏文章的完整评论列表（从API实时获取并持久化到数据库）"""
     try:
-        cookie = get_cookie_for_group(group_id)
+        # 账号探测与 Cookie 解析是同步 IO，放到线程池，避免冻结事件循环
+        cookie = await asyncio.to_thread(get_cookie_for_group, group_id)
         if not cookie:
             raise HTTPException(status_code=400, detail="No valid cookie found for this group")
         # 使用与专栏采集相同的请求头构建方式

@@ -26,7 +26,12 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 from .zsxq_file_database import ZSXQFileDatabase
-from .crawl_pacing import CrawlPacer, load_crawl_settings
+from .crawl_pacing import CrawlPacer, load_crawl_settings, parse_crawl_settings
+from .download_paths import (
+    is_within_directory,
+    resolve_download_path,
+    with_conflict_suffix,
+)
 from .zsxq_request_profiles import (
     build_zsxq_file_stream_headers,
     build_zsxq_mobile_headers,
@@ -126,8 +131,8 @@ class ZSXQFileDownloader:
         return value.strftime('%Y-%m-%dT%H:%M:%S')
 
     def __init__(self, cookie: str, group_id: str, db_path: str = None, download_dir: str = "downloads",
-                 download_interval: float = 1.0, long_sleep_interval: float = 60.0,
-                 files_per_batch: int = 10, download_interval_min: float = None,
+                 download_interval: float = None, long_sleep_interval: float = None,
+                 files_per_batch: int = None, download_interval_min: float = None,
                  download_interval_max: float = None, long_sleep_interval_min: float = None,
                  long_sleep_interval_max: float = None):
         """
@@ -138,16 +143,34 @@ class ZSXQFileDownloader:
             group_id: 星球ID
             db_path: 数据库文件路径（如果为None，使用默认路径）
             download_dir: 下载目录
-            download_interval: 单次下载间隔（秒），默认1秒
-            long_sleep_interval: 长休眠间隔（秒），默认60秒
-            files_per_batch: 下载多少文件后触发长休眠，默认10个文件
-            download_interval_min: 随机下载间隔最小值（秒）
-            download_interval_max: 随机下载间隔最大值（秒）
-            long_sleep_interval_min: 随机长休眠间隔最小值（秒）
-            long_sleep_interval_max: 随机长休眠间隔最大值（秒）
+            download_interval: 单次下载间隔（秒）；None 表示跟随系统设置
+            long_sleep_interval: 长休眠间隔（秒）；None 表示跟随系统设置
+            files_per_batch: 下载多少文件后触发长休眠；None 表示跟随系统设置
+            download_interval_min/max: 随机下载间隔范围（秒）
+            long_sleep_interval_min/max: 随机长休眠范围（秒）
+
+        未显式传入的节奏参数会回落到 config.toml 的 [crawl] 段，
+        这样「系统设置 → 下载设置」对后台下载任务真正生效，且重启后不丢失。
         """
         self.cookie = self.clean_cookie(cookie)
         self.group_id = group_id
+
+        # 系统设置里的下载节奏（唯一出处：[crawl]）；显式传参优先于它
+        try:
+            pacing_settings = load_crawl_settings()
+        except Exception:
+            pacing_settings = parse_crawl_settings(None)
+
+        if download_interval_min is None:
+            download_interval_min = float(pacing_settings["download_interval_min"])
+        if download_interval_max is None:
+            download_interval_max = float(pacing_settings["download_interval_max"])
+        if long_sleep_interval_min is None:
+            long_sleep_interval_min = float(pacing_settings["long_sleep_interval_min"])
+        if long_sleep_interval_max is None:
+            long_sleep_interval_max = float(pacing_settings["long_sleep_interval_max"])
+        if files_per_batch is None:
+            files_per_batch = int(pacing_settings["download_files_per_batch"])
 
         # 下载间隔控制参数
         self.download_interval = download_interval
@@ -155,19 +178,15 @@ class ZSXQFileDownloader:
         self.files_per_batch = files_per_batch
         self.current_batch_count = 0  # 当前批次已下载文件数
 
-        # 随机间隔范围参数（如果提供了范围参数，则使用随机间隔）
-        self.use_random_interval = download_interval_min is not None
-        if self.use_random_interval:
-            self.download_interval_min = download_interval_min
-            self.download_interval_max = download_interval_max
-            self.long_sleep_interval_min = long_sleep_interval_min
-            self.long_sleep_interval_max = long_sleep_interval_max
-        else:
-            # 使用固定间隔时的默认范围值（保持向后兼容）
-            self.download_interval_min = 60  # 下载间隔最小值（1分钟）
-            self.download_interval_max = 180  # 下载间隔最大值（3分钟）
-            self.long_sleep_interval_min = 180  # 长休眠最小值（3分钟）
-            self.long_sleep_interval_max = 300  # 长休眠最大值（5分钟）
+        # 随机区间始终可用：显式传参 → 系统设置 → 默认
+        self.use_random_interval = True
+        self.download_interval_min = download_interval_min
+        self.download_interval_max = download_interval_max
+        self.long_sleep_interval_min = long_sleep_interval_min
+        self.long_sleep_interval_max = long_sleep_interval_max
+        # 固定间隔模式仅在显式给出固定值时启用（此时以固定值为准，忽略随机区间）
+        if download_interval is not None and long_sleep_interval is not None:
+            self.use_random_interval = False
 
         # 如果没有指定数据库路径，使用默认路径
         if db_path is None:
@@ -198,8 +217,12 @@ class ZSXQFileDownloader:
         # 反检测设置：请求间隔取自系统设置（config.toml [crawl]），见 _crawl_pacing()
         self.min_delay = 2.0  # 最小延迟（秒）
         self.max_delay = 5.0  # 最大延迟（秒）
-        self.long_delay_interval = 5  # 每N个文件进行长休眠
         self._crawl_pacer: Optional[CrawlPacer] = None
+        # 批次大小与 files_per_batch 同源，避免两套互不相干的计数
+        self.long_delay_interval = int(self.files_per_batch or 1)
+        # 兼容旧属性名：长休眠范围就是随机区间，避免出现第二份独立配置
+        self.long_delay_min = self.long_sleep_interval_min
+        self.long_delay_max = self.long_sleep_interval_max
 
         # 统计
         self.request_count = 0
@@ -243,6 +266,63 @@ class ZSXQFileDownloader:
     def check_stop(self):
         """检查是否需要停止（兼容旧方法名）"""
         return self.is_stopped()
+
+    # ---------- 下载目标路径解析 ----------
+    def _existing_local_path(self, file_id) -> str:
+        """读取数据库中该文件已登记的本地路径（存在则直接沿用，避免改名后重复下载）。"""
+        if file_id is None or not getattr(self, "file_db", None):
+            return ""
+        try:
+            row = self.file_db.cursor.execute(
+                "SELECT local_path FROM files WHERE file_id = ?", (file_id,)
+            ).fetchone()
+        except Exception:
+            return ""
+        if not row or not row[0]:
+            return ""
+        registered = str(row[0])
+        if os.path.isfile(registered) and is_within_directory(self.download_dir, registered):
+            return registered
+        return ""
+
+    def _resolve_download_target(self, file_id, file_name: str, file_size: int = 0) -> str:
+        """确定文件的落地路径。
+
+        - 数据库已登记且文件仍在下载目录内时沿用，保证升级后不重复下载；
+        - 否则按净化后的文件名生成路径；
+        - 同名但属于不同文件时追加 `__<file_id>`，避免互相覆盖。
+        """
+        registered = self._existing_local_path(file_id)
+        if registered:
+            return registered
+
+        target = resolve_download_path(self.download_dir, file_name, file_id)
+        conflict = self._find_conflicting_file(file_id, target, file_size)
+        if conflict:
+            self.log(f"   ⚠️ 文件名与本群另一个文件冲突，追加文件 ID 后缀避免覆盖: {os.path.basename(conflict)}")
+            return conflict
+        return target
+
+    def _find_conflicting_file(self, file_id, target: str, file_size: int) -> str:
+        """当同一路径已属于其他 file_id 时，返回带 ID 后缀的替代路径；无冲突返回空串。"""
+        if not os.path.exists(target):
+            return ""
+        if file_id is None or not getattr(self, "file_db", None):
+            return ""
+        try:
+            row = self.file_db.cursor.execute(
+                "SELECT file_id FROM files WHERE local_path = ?", (target,)
+            ).fetchone()
+        except Exception:
+            return ""
+        if not row or row[0] in (None, file_id):
+            return ""
+        alternative = os.path.join(
+            self.download_dir, with_conflict_suffix(os.path.basename(target), file_id)
+        )
+        if not is_within_directory(self.download_dir, alternative):
+            alternative = os.path.join(self.download_dir, f"file_{file_id}")
+        return alternative
 
     def clean_cookie(self, cookie: str) -> str:
         """清理Cookie字符串，去除不合法字符
@@ -406,8 +486,8 @@ class ZSXQFileDownloader:
 
     def download_delay(self):
         """下载间隔延迟"""
-        if self.use_random_interval:
-            # 使用API传入的随机间隔范围
+        if self.use_random_interval or self.download_interval is None:
+            # 随机范围（来自任务参数或系统设置）
             delay = random.uniform(self.download_interval_min, self.download_interval_max)
             print(f"⏳ 下载间隔: {delay:.0f}秒 ({delay/60:.1f}分钟) [随机范围: {self.download_interval_min}-{self.download_interval_max}秒]")
         else:
@@ -427,29 +507,46 @@ class ZSXQFileDownloader:
         print(f"   🕐 实际结束: {actual_end_time.strftime('%H:%M:%S')}")
 
     def check_long_delay(self):
-        """检查是否需要长休眠"""
-        if self.download_count > 0 and self.download_count % self.long_delay_interval == 0:
-            if self.use_random_interval:
-                # 使用API传入的随机长休眠间隔范围
-                delay = random.uniform(self.long_sleep_interval_min, self.long_sleep_interval_max)
-                print(f"🛌 长休眠开始: {delay:.0f}秒 ({delay/60:.1f}分钟) [随机范围: {self.long_sleep_interval_min/60:.1f}-{self.long_sleep_interval_max/60:.1f}分钟]")
-            else:
-                # 使用固定长休眠间隔
-                delay = self.long_sleep_interval
-                print(f"🛌 长休眠开始: {delay:.0f}秒 ({delay/60:.1f}分钟) [固定间隔]")
+        """检查是否需要长休眠。
 
-            start_time = datetime.datetime.now()
-            end_time = start_time + datetime.timedelta(seconds=delay)
+        触发条件同时考虑两个来源，取较严的一个：
+        - `files_per_batch`（任务参数：每下载 N 个文件长休眠一次）
+        - `long_delay_interval`（系统设置里的批次大小，任务下载器默认 5）
+        这样任务参数里的 `files_per_batch` 不再被忽略。
+        """
+        if self.download_count <= 0:
+            return
 
-            print(f"   已下载 {self.download_count} 个文件，进入长休眠模式...")
-            print(f"   ⏰ 开始时间: {start_time.strftime('%H:%M:%S')}")
-            print(f"   🕐 预计恢复: {end_time.strftime('%H:%M:%S')}")
+        batch = int(self.files_per_batch or 0)
+        interval = int(self.long_delay_interval or 0)
+        triggers = [n for n in (batch, interval) if n > 0]
+        if not triggers:
+            return
+        effective = min(triggers)
+        if self.download_count % effective != 0:
+            return
 
-            time.sleep(delay)
+        if self.use_random_interval:
+            # 使用API传入的随机长休眠间隔范围
+            delay = random.uniform(self.long_sleep_interval_min, self.long_sleep_interval_max)
+            print(f"🛌 长休眠开始: {delay:.0f}秒 ({delay/60:.1f}分钟) [随机范围: {self.long_sleep_interval_min/60:.1f}-{self.long_sleep_interval_max/60:.1f}分钟]")
+        else:
+            # 使用固定长休眠间隔
+            delay = self.long_sleep_interval
+            print(f"🛌 长休眠开始: {delay:.0f}秒 ({delay/60:.1f}分钟) [固定间隔]")
 
-            actual_end_time = datetime.datetime.now()
-            print(f"😴 长休眠结束，继续下载...")
-            print(f"   🕐 实际结束: {actual_end_time.strftime('%H:%M:%S')}")
+        start_time = datetime.datetime.now()
+        end_time = start_time + datetime.timedelta(seconds=delay)
+
+        print(f"   已下载 {self.download_count} 个文件（每 {effective} 个一批），进入长休眠模式...")
+        print(f"   ⏰ 开始时间: {start_time.strftime('%H:%M:%S')}")
+        print(f"   🕐 预计恢复: {end_time.strftime('%H:%M:%S')}")
+
+        time.sleep(delay)
+
+        actual_end_time = datetime.datetime.now()
+        print("😴 长休眠结束，继续下载...")
+        print(f"   🕐 实际结束: {actual_end_time.strftime('%H:%M:%S')}")
 
     def fetch_file_list(self, count: int = 20, index: Optional[str] = None, sort: str = "by_download_count") -> Optional[Dict[str, Any]]:
         """获取文件列表（带重试机制）"""
@@ -464,7 +561,7 @@ class ZSXQFileDownloader:
         if index:
             params["index"] = index
 
-        self.log(f"🌐 获取文件列表")
+        self.log("🌐 获取文件列表")
         self.log(f"   📊 参数: count={count}, sort={sort}")
         if index:
             self.log(f"   📑 索引: {index}")
@@ -500,7 +597,6 @@ class ZSXQFileDownloader:
 
                         if data.get('succeeded'):
                             files = data.get('resp_data', {}).get('files', [])
-                            next_index = data.get('resp_data', {}).get('index')
                             if attempt > 0:
                                 print(f"   ✅ 重试成功！第{attempt}次重试获取到文件列表")
                             else:
@@ -518,32 +614,32 @@ class ZSXQFileDownloader:
                                     print(f"   🔄 检测到{retry_reason}，准备重试...")
                                     continue
                             else:
-                                print(f"   🚫 非可重试错误，停止重试")
+                                print("   🚫 非可重试错误，停止重试")
                                 return None
 
                     except json.JSONDecodeError as e:
                         print(f"   ❌ JSON解析失败: {e}")
                         print(f"   📄 原始响应: {response.text[:500]}...")
                         if attempt < max_retries - 1:
-                            print(f"   🔄 JSON解析失败，准备重试...")
+                            print("   🔄 JSON解析失败，准备重试...")
                             continue
 
                 elif response.status_code in [429, 500, 502, 503, 504]:  # 频率限制或服务器错误
                     print(f"   ❌ HTTP错误: {response.status_code}")
                     print(f"   📄 响应内容: {response.text[:200]}...")
                     if attempt < max_retries - 1:
-                        print(f"   🔄 服务器错误，准备重试...")
+                        print("   🔄 服务器错误，准备重试...")
                         continue
                 else:
                     print(f"   ❌ HTTP错误: {response.status_code}")
                     print(f"   📄 响应内容: {response.text[:200]}...")
-                    print(f"   🚫 非可重试HTTP错误，停止重试")
+                    print("   🚫 非可重试HTTP错误，停止重试")
                     return None
 
             except Exception as e:
                 print(f"   ❌ 请求异常: {e}")
                 if attempt < max_retries - 1:
-                    print(f"   🔄 请求异常，准备重试...")
+                    print("   🔄 请求异常，准备重试...")
                     continue
 
         print(f"   🚫 已重试{max_retries}次，全部失败")
@@ -597,10 +693,10 @@ class ZSXQFileDownloader:
                                 if attempt > 0:
                                     print(f"   ✅ 重试成功！第{attempt}次重试获取到下载链接")
                                 else:
-                                    print(f"   ✅ 获取下载链接成功")
+                                    print("   ✅ 获取下载链接成功")
                                 return download_url
                             else:
-                                print(f"   ❌ 响应中无下载链接字段")
+                                print("   ❌ 响应中无下载链接字段")
                         else:
                             error_msg = data.get('message', data.get('error', '未知错误'))
                             error_code = data.get('code', 'N/A')
@@ -618,46 +714,50 @@ class ZSXQFileDownloader:
                                     self.log(f"   🔄 检测到{retry_reason}，准备重试...")
                                     continue
                             else:
-                                self.log(f"   🚫 非可重试错误，停止重试")
+                                self.log("   🚫 非可重试错误，停止重试")
                                 return None
 
                     except json.JSONDecodeError as e:
                         print(f"   ❌ JSON解析失败: {e}")
                         print(f"   📄 原始响应: {response.text[:500]}...")
                         if attempt < max_retries - 1:
-                            print(f"   🔄 JSON解析失败，准备重试...")
+                            print("   🔄 JSON解析失败，准备重试...")
                             continue
 
                 elif response.status_code in [429, 500, 502, 503, 504]:  # 频率限制或服务器错误
                     print(f"   ❌ HTTP错误: {response.status_code}")
                     print(f"   📄 响应内容: {response.text[:200]}...")
                     if attempt < max_retries - 1:
-                        print(f"   🔄 服务器错误，准备重试...")
+                        print("   🔄 服务器错误，准备重试...")
                         continue
                 else:
                     print(f"   ❌ HTTP错误: {response.status_code}")
                     print(f"   📄 响应内容: {response.text[:200]}...")
-                    print(f"   🚫 非可重试HTTP错误，停止重试")
+                    print("   🚫 非可重试HTTP错误，停止重试")
                     return None
 
             except Exception as e:
                 print(f"   ❌ 请求异常: {e}")
                 if attempt < max_retries - 1:
-                    print(f"   🔄 请求异常，准备重试...")
+                    print("   🔄 请求异常，准备重试...")
                     continue
 
         print(f"   🚫 已重试{max_retries}次，全部失败")
         return None
 
-    def download_file(self, file_info: Dict[str, Any]) -> bool:
-        """下载单个文件"""
+    def download_file(self, file_info: Dict[str, Any]):
+        """下载单个文件。
+
+        Returns:
+            True 下载成功；"skipped" 本地已有同名且大小一致的文件；False 失败。
+        """
         file_data = file_info.get('file', {})
         file_id = file_data.get('id')
         file_name = file_data.get('name', 'Unknown')
         file_size = file_data.get('size', 0)
         download_count = file_data.get('download_count', 0)
 
-        self.log(f"📥 准备下载文件:")
+        self.log("📥 准备下载文件:")
         self.log(f"   📄 名称: {file_name}")
         self.log(f"   📊 大小: {file_size:,} bytes ({file_size/1024/1024:.2f} MB)")
         self.log(f"   📈 下载次数: {download_count}")
@@ -667,33 +767,30 @@ class ZSXQFileDownloader:
             self.log("🛑 下载任务被停止")
             return False
 
-        # 清理文件名（移除非法字符）
-        safe_filename = "".join(c for c in file_name if c.isalnum() or c in '._-（）()[]{}')
-        if not safe_filename:
-            safe_filename = f"file_{file_id}"
-
-        file_path = os.path.join(self.download_dir, safe_filename)
+        # 清理文件名：只取 basename、过滤非法字符/保留名/超长，并保证不越出下载目录
+        file_path = self._resolve_download_target(file_id, file_name, file_size)
+        safe_filename = os.path.basename(file_path)
 
         # 🚀 优化：先检查本地文件，避免无意义的API请求
         if os.path.exists(file_path):
             existing_size = os.path.getsize(file_path)
             if existing_size == file_size:
-                self.log(f"   ✅ 文件已存在且大小匹配，跳过下载")
+                self.log("   ✅ 文件已存在且大小匹配，跳过下载")
                 return "skipped"  # 返回特殊值表示跳过
             else:
-                self.log(f"   ⚠️ 文件已存在但大小不匹配，重新下载")
+                self.log("   ⚠️ 文件已存在但大小不匹配，重新下载")
 
         # 只有在需要下载时才获取下载链接
         download_url = self.get_download_url(file_id)
         if not download_url:
-            self.log(f"   ❌ 无法获取下载链接")
+            self.log("   ❌ 无法获取下载链接")
             return False
 
         response = None
         part_path = file_path + ".part"
         try:
             # 下载文件
-            self.log(f"   🚀 开始下载...")
+            self.log("   🚀 开始下载...")
             stream_headers = build_zsxq_file_stream_headers(self.cookie, self.group_id, include_cookie=False)
             response = self.session.get(download_url, headers=stream_headers, timeout=300, stream=True)
             if response.status_code in [401, 403]:
@@ -713,10 +810,12 @@ class ZSXQFileDownloader:
                         real_filename = filename_match.group(1).strip('"\'')
                         if real_filename:
                             file_name = real_filename
-                            safe_filename = "".join(c for c in file_name if c.isalnum() or c in '._-（）()[]{}')
-                            if not safe_filename:
-                                safe_filename = f"file_{file_id}"
-                            file_path = os.path.join(self.download_dir, safe_filename)
+                            # 响应头文件名同样不可信：重新走一遍净化与冲突检测
+                            resolved = self._resolve_download_target(file_id, file_name, file_size)
+                            if resolved != file_path:
+                                file_path = resolved
+                                part_path = file_path + ".part"
+                            safe_filename = os.path.basename(file_path)
                             self.log(f"   📝 从响应头获取到真实文件名: {file_name}")
 
             if response.status_code == 200:
@@ -757,8 +856,9 @@ class ZSXQFileDownloader:
                 self.download_count += 1
                 self.current_batch_count += 1
 
-                # 下载间隔控制
-                self._apply_download_intervals()
+                # 注意：这里不再自行休眠。节流统一由调用方控制
+                # （download_files_from_database / download_files_batch 里的
+                #   check_long_delay + download_delay），否则同一文件会被计两次等待。
 
                 return True
             else:
@@ -769,7 +869,7 @@ class ZSXQFileDownloader:
             self.log(f"   ❌ 下载异常: {e}")
             if os.path.exists(part_path):
                 os.remove(part_path)
-                self.log(f"   🗑️ 删除不完整临时文件")
+                self.log("   🗑️ 删除不完整临时文件")
             return False
         finally:
             if os.path.exists(part_path):
@@ -780,26 +880,10 @@ class ZSXQFileDownloader:
             if response is not None:
                 response.close()
 
-    def _apply_download_intervals(self):
-        """应用下载间隔控制"""
-        import time
-
-        # 检查是否需要长休眠
-        if self.current_batch_count >= self.files_per_batch:
-            self.log(f"⏰ 已下载 {self.current_batch_count} 个文件，开始长休眠 {self.long_sleep_interval} 秒...")
-            time.sleep(self.long_sleep_interval)
-            self.current_batch_count = 0  # 重置批次计数
-            self.log(f"😴 长休眠结束，继续下载")
-        else:
-            # 普通下载间隔
-            if self.download_interval > 0:
-                self.log(f"⏱️ 下载间隔休眠 {self.download_interval} 秒...")
-                time.sleep(self.download_interval)
-
     def download_files_batch(self, max_files: Optional[int] = None, start_index: Optional[str] = None) -> Dict[str, int]:
         """批量下载文件"""
         if max_files is None:
-            self.log(f"📥 开始无限下载文件 (直到没有更多文件)")
+            self.log("📥 开始无限下载文件 (直到没有更多文件)")
         else:
             self.log(f"📥 开始批量下载文件 (最多{max_files}个)")
 
@@ -855,12 +939,12 @@ class ZSXQFileDownloader:
 
                 if result == "skipped":
                     stats['skipped'] += 1
-                    self.log(f"   ⚠️ 文件已跳过，继续下一个")
+                    self.log("   ⚠️ 文件已跳过，继续下一个")
                 elif result:
                     stats['downloaded'] += 1
                     downloaded_in_batch += 1
 
-                    # 检查长休眠
+                    # 长休眠与单次间隔都由这里统一触发（download_file 内部已不再休眠）
                     self.check_long_delay()
 
                     # 如果不是最后一个文件，进行下载间隔
@@ -871,6 +955,7 @@ class ZSXQFileDownloader:
                 else:
                     stats['failed'] += 1
 
+                self.current_batch_count = stats['downloaded'] + stats['skipped']
                 stats['total_files'] += 1
 
             # 准备下一页
@@ -882,7 +967,7 @@ class ZSXQFileDownloader:
             else:
                 break
 
-        self.log(f"🎉 批量下载完成:")
+        self.log("🎉 批量下载完成:")
         self.log(f"   📊 总文件数: {stats['total_files']}")
         self.log(f"   ✅ 下载成功: {stats['downloaded']}")
         self.log(f"   ⚠️ 跳过: {stats['skipped']}")
@@ -930,7 +1015,7 @@ class ZSXQFileDownloader:
 
     def collect_all_files_to_database(self) -> Dict[str, int]:
         """收集所有文件信息到数据库"""
-        print(f"\n📊 开始收集文件列表到数据库...")
+        print("\n📊 开始收集文件列表到数据库...")
 
         # 创建收集记录
         self.file_db.cursor.execute("INSERT INTO collection_log (start_time) VALUES (?)",
@@ -987,7 +1072,7 @@ class ZSXQFileDownloader:
                     break
 
         except KeyboardInterrupt:
-            print(f"\n⏹️ 用户中断收集")
+            print("\n⏹️ 用户中断收集")
         except Exception as e:
             print(f"\n❌ 收集过程异常: {e}")
 
@@ -1000,7 +1085,7 @@ class ZSXQFileDownloader:
               stats['new_files'], log_id))
         self.file_db.conn.commit()
 
-        print(f"\n🎉 文件列表收集完成:")
+        print("\n🎉 文件列表收集完成:")
         print(f"   📊 处理文件数: {stats['total_files']}")
         print(f"   ✅ 新增文件: {stats['new_files']}")
         print(f"   ⚠️ 跳过重复: {stats.get('skipped_files', 0)}")
@@ -1047,7 +1132,7 @@ class ZSXQFileDownloader:
         **kwargs,
     ) -> Dict[str, int]:
         """按时间顺序收集文件列表到数据库（使用完整的数据库结构）"""
-        self.log(f"📊 开始按时间顺序收集文件列表到完整数据库...")
+        self.log("📊 开始按时间顺序收集文件列表到完整数据库...")
         self.log(f"   📅 排序方式: {sort}")
         if start_time:
             self.log(f"   📑 起始索引: {start_time}")
@@ -1069,9 +1154,9 @@ class ZSXQFileDownloader:
         # 检查是否强制刷新
         force_refresh = kwargs.get('force_refresh', False)
         if force_refresh:
-            self.log(f"   🔄 强制刷新模式: 将收集所有文件（包括已存在的）")
+            self.log("   🔄 强制刷新模式: 将收集所有文件（包括已存在的）")
         elif sort == "by_create_time":
-            self.log(f"   ✅ 智能去重模式: 遇到已存在的文件将停止收集")
+            self.log("   ✅ 智能去重模式: 遇到已存在的文件将停止收集")
 
         # 检查是否需要停止
         if self.check_stop():
@@ -1239,8 +1324,8 @@ class ZSXQFileDownloader:
 
                     # 如果本页有旧数据，插入新数据后停止
                     if should_stop_after_insert:
-                        self.log(f"   ✅ 已插入本页新数据，后续页面均为旧数据，停止收集")
-                        self.log(f"   💡 提示: 如需强制重新收集，请传入 force_refresh=True 参数")
+                        self.log("   ✅ 已插入本页新数据，后续页面均为旧数据，停止收集")
+                        self.log("   💡 提示: 如需强制重新收集，请传入 force_refresh=True 参数")
                         break
 
                     if should_stop_after_range:
@@ -1261,7 +1346,7 @@ class ZSXQFileDownloader:
                     break
 
         except KeyboardInterrupt:
-            self.log(f"⏹️ 用户中断收集")
+            self.log("⏹️ 用户中断收集")
         except Exception as e:
             self.log(f"❌ 收集过程异常: {e}")
 
@@ -1270,15 +1355,15 @@ class ZSXQFileDownloader:
         final_files = final_stats.get('files', 0)
         new_files = final_files - initial_files
 
-        self.log(f"🎉 完整文件列表收集完成:")
+        self.log("🎉 完整文件列表收集完成:")
         self.log(f"   📊 处理页数: {page_count}")
         self.log(f"   📁 新增文件: {new_files} (总计: {final_files})")
-        self.log(f"   📋 累计导入统计:")
+        self.log("   📋 累计导入统计:")
         for key, value in total_imported_stats.items():
             if value > 0:
                 self.log(f"      {key}: +{value}")
 
-        print(f"\n📊 当前数据库状态:")
+        print("\n📊 当前数据库状态:")
         for table, count in final_stats.items():
             if count > 0:
                 print(f"   {table}: {count}")
@@ -1292,7 +1377,7 @@ class ZSXQFileDownloader:
 
     def collect_incremental_files(self) -> Dict[str, int]:
         """增量收集：从数据库最老时间戳开始继续收集"""
-        self.log(f"🔄 开始增量文件收集...")
+        self.log("🔄 开始增量文件收集...")
 
         # 检查是否需要停止
         if self.check_stop():
@@ -1310,7 +1395,7 @@ class ZSXQFileDownloader:
         newest_time = time_info['newest_time']
         total_files = time_info['total_files']
 
-        self.log(f"📊 数据库现状:")
+        self.log("📊 数据库现状:")
         self.log(f"   现有文件数: {total_files}")
         self.log(f"   最老时间: {oldest_time}")
         self.log(f"   最新时间: {newest_time}")
@@ -1320,7 +1405,7 @@ class ZSXQFileDownloader:
             return self.collect_files_by_time()
 
         # 从最老时间戳开始收集更早的文件
-        self.log(f"🎯 将从最老时间戳开始收集更早的文件...")
+        self.log("🎯 将从最老时间戳开始收集更早的文件...")
 
         # 将时间戳转换为毫秒数用作index
         try:
@@ -1351,7 +1436,7 @@ class ZSXQFileDownloader:
         **kwargs,
     ) -> Dict[str, int]:
         """从完整数据库下载文件，状态与文件ID均使用参数化过滤。"""
-        self.log(f"📥 开始从完整数据库下载文件...")
+        self.log("📥 开始从完整数据库下载文件...")
         if max_files:
             self.log(f"   🎯 下载限制: {max_files}个文件")
         self.log(f"   🔍 状态筛选: {status_filter}")
@@ -1459,32 +1544,29 @@ class ZSXQFileDownloader:
 
                 if result == "skipped":
                     stats['skipped'] += 1
-                    self.log(f"   ⚠️ 文件已跳过")
-                    # 更新数据库状态为已跳过
+                    self.log("   ⚠️ 文件已存在，跳过下载")
+                    # 与单文件下载保持一致：本地已有完整文件就是「已完成」，
+                    # 统一写 completed，避免同一件事在库里出现 completed/skipped 两种状态。
                     self.file_db.cursor.execute('''
                         UPDATE files
-                        SET download_status = 'skipped',
+                        SET download_status = 'completed',
+                            local_path = COALESCE(NULLIF(local_path, ''), ?),
                             download_time = CURRENT_TIMESTAMP
                         WHERE file_id = ?
-                    ''', (file_id,))
+                    ''', (self._resolve_download_target(file_id, file_name, file_size), file_id,))
                     self.file_db.conn.commit()
                 elif result:
                     stats['downloaded'] += 1
                     # 更新数据库状态为已完成
-                    safe_filename = "".join(c for c in file_name if c.isalnum() or c in '._-（）()[]{}')
-                    if not safe_filename:
-                        safe_filename = f"file_{file_id}"
-                    file_path = os.path.join(self.download_dir, safe_filename)
-
                     self.file_db.cursor.execute('''
                         UPDATE files
                         SET download_status = 'completed',
                             local_path = ?,
                             download_time = CURRENT_TIMESTAMP
                         WHERE file_id = ?
-                    ''', (file_path, file_id))
+                    ''', (self._resolve_download_target(file_id, file_name, file_size), file_id))
                     self.file_db.conn.commit()
-                    self.log(f"   ✅ 数据库状态已更新为: completed")
+                    self.log("   ✅ 数据库状态已更新为: completed")
 
                     # 检查长休眠
                     self.check_long_delay()
@@ -1494,7 +1576,7 @@ class ZSXQFileDownloader:
                         self.download_delay()
                 else:
                     stats['failed'] += 1
-                    self.log(f"   ❌ 下载失败")
+                    self.log("   ❌ 下载失败")
                     # 更新数据库状态为失败
                     self.file_db.cursor.execute('''
                         UPDATE files
@@ -1505,14 +1587,14 @@ class ZSXQFileDownloader:
                     self.file_db.conn.commit()
 
             except KeyboardInterrupt:
-                self.log(f"⏹️ 用户中断下载")
+                self.log("⏹️ 用户中断下载")
                 break
             except Exception as e:
                 self.log(f"   ❌ 处理文件异常: {e}")
                 stats['failed'] += 1
                 continue
 
-        self.log(f"🎉 数据库下载完成:")
+        self.log("🎉 数据库下载完成:")
         self.log(f"   📊 总文件数: {stats['total_files']}")
         self.log(f"   ✅ 下载成功: {stats['downloaded']}")
         self.log(f"   ⚠️ 跳过: {stats['skipped']}")
@@ -1522,7 +1604,7 @@ class ZSXQFileDownloader:
 
     def show_database_stats(self):
         """显示完整数据库统计信息"""
-        print(f"\n📊 完整数据库统计信息:")
+        print("\n📊 完整数据库统计信息:")
         print("="*60)
         print(f"📁 数据库文件: {self.db_path}")
 
@@ -1535,7 +1617,7 @@ class ZSXQFileDownloader:
         total_users = stats.get('users', 0)
         total_groups = stats.get('groups', 0)
 
-        print(f"📈 核心数据:")
+        print("📈 核心数据:")
         print(f"   📄 文件数量: {total_files:,}")
         print(f"   💬 话题数量: {total_topics:,}")
         print(f"   👥 用户数量: {total_users:,}")
@@ -1550,7 +1632,7 @@ class ZSXQFileDownloader:
             print(f"💾 总文件大小: {total_size/1024/1024:.2f} MB")
 
         # 详细表统计
-        print(f"\n📋 详细表统计:")
+        print("\n📋 详细表统计:")
         for table_name, count in stats.items():
             if count > 0:
                 # 添加表情符号
@@ -1575,7 +1657,7 @@ class ZSXQFileDownloader:
 
         if time_result and time_result[2] > 0:
             min_time, max_time, time_count = time_result
-            print(f"\n⏰ 文件时间范围:")
+            print("\n⏰ 文件时间范围:")
             print(f"   最早文件: {min_time}")
             print(f"   最新文件: {max_time}")
             print(f"   有时间信息的文件: {time_count:,}")
@@ -1589,7 +1671,7 @@ class ZSXQFileDownloader:
         api_stats = self.file_db.cursor.fetchall()
 
         if api_stats:
-            print(f"\n📡 API响应统计:")
+            print("\n📡 API响应统计:")
             for succeeded, count in api_stats:
                 status = "成功" if succeeded else "失败"
                 emoji = "✅" if succeeded else "❌"
@@ -1599,7 +1681,7 @@ class ZSXQFileDownloader:
 
     def adjust_settings(self):
         """调整下载设置"""
-        print(f"\n🔧 当前下载设置:")
+        print("\n🔧 当前下载设置:")
         print(f"   下载间隔: {self.download_interval_min}-{self.download_interval_max}秒 ({self.download_interval_min/60:.1f}-{self.download_interval_max/60:.1f}分钟)")
         print(f"   长休眠间隔: 每{self.long_delay_interval}个文件")
         print(f"   长休眠时间: {self.long_delay_min}-{self.long_delay_max}秒 ({self.long_delay_min/60:.1f}-{self.long_delay_max/60:.1f}分钟)")
@@ -1616,7 +1698,7 @@ class ZSXQFileDownloader:
                 os.makedirs(new_dir, exist_ok=True)
                 print(f"📁 下载目录已更新: {os.path.abspath(new_dir)}")
 
-            print(f"✅ 设置已更新")
+            print("✅ 设置已更新")
 
         except ValueError:
             print("❌ 输入无效，保持原设置")

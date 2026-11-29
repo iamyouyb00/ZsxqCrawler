@@ -88,9 +88,19 @@ export default function DownloadSettingsDialog({
     // 确保所有值都有默认值
     const finalDownloadIntervalMin = Number(downloadIntervalMin || 15);
     const finalDownloadIntervalMax = Number(downloadIntervalMax || 30);
-    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 30);
-    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 60);
+    // 长休眠下限可能来自配置（允许低至 10 秒），不能用 30 覆盖
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 60);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 120);
     const finalFilesPerBatch = Number(localFilesPerBatch || 10);
+
+    if (finalDownloadIntervalMin >= finalDownloadIntervalMax) {
+      toast.error('随机下载间隔的最小值必须小于最大值');
+      return;
+    }
+    if (finalLongSleepIntervalMin >= finalLongSleepIntervalMax) {
+      toast.error('长休眠区间的最小值必须小于最大值');
+      return;
+    }
 
     const settingsToSend = {
       downloadInterval: useRandomInterval

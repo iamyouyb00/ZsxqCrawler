@@ -44,18 +44,16 @@
 git clone https://github.com/2977094657/ZsxqCrawler.git
 cd ZsxqCrawler
 
-# 安装 Python 依赖
+# 安装 Python 依赖（含测试与静态检查工具）
 pip install uv
-uv sync
+uv sync --group dev
 
-# 安装前端依赖
-cd frontend
+# 安装前端与 Electron 构建依赖
+cd frontend && npm install && cd ..
 npm install
-cd ..
-
-# 安装 Electron 依赖
-npm install electron electron-builder --save-dev
 ```
+
+详细环境说明、代码规范与调试技巧见 [docs/开发指南.md](docs/开发指南.md)。
 
 ## 代码规范
 
@@ -88,17 +86,16 @@ subject: 简短描述
 在提交 PR 之前，请确保：
 
 ```bash
-# Python 测试
-python -m unittest discover -s tests -v
+# 后端测试与静态检查
+uv run pytest tests -q
+uv run ruff check .
 
-# Python 代码检查
-python -m py_compile backend/*.py
-
-# 前端代码检查
-cd frontend
-npm run lint
-npx tsc --noEmit
+# 前端与 Electron 构建脚本
+cd frontend && npm test && npm run typecheck && npm run lint && cd ..
+npm test
 ```
+
+完整说明（含虚拟环境隔离要求）见 [docs/开发指南.md](docs/开发指南.md) 第 7 节。
 
 ## Pull Request 检查清单
 
@@ -111,9 +108,15 @@ npx tsc --noEmit
 
 ## 文档
 
-- 新功能需要更新相关文档
-- Bug 修复需要在 CHANGELOG 中记录
-- 架构变更需要更新架构设计文档
+- 新功能需要更新相关文档：
+  - 用户可见功能 → `frontend/src/lib/manual-content.ts`（应用内手册，唯一事实来源）
+    并同步 `docs/使用手册.md` 的目录
+  - 架构、接口、扩展做法 → `docs/开发指南.md`
+  - 运维、备份、排障 → `docs/维护手册.md`
+  - 品牌、授权、许可 → `docs/商业与合规.md`
+- Bug 修复需要在 `CHANGELOG.md` 中记录
+- 法务文件 `docs/THIRD_PARTY_NOTICES.md`、`docs/COMMERCIAL_LICENSE.md` 随安装包分发，
+  改动需谨慎并保持文件名不变
 
 ## 版本发布
 

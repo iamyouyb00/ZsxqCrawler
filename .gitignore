@@ -39,9 +39,24 @@ logs/
 cache
 /tmp/
 schedule_runs.json
+schedule.toml
 /.history/
 /downloads/
 /output/
+
+# ===== 测试与静态检查缓存 =====
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# ===== 本地工具配置（可能含明文密钥） =====
+opencode.json
+opencode.jsonc
+.env
 
 # ===== 本地配置与凭据 =====
 config.toml

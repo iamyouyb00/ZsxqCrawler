@@ -125,7 +125,7 @@ macOS/Linux 的数据目录同样由 Electron 的 `userData` 目录管理（macO
 | `electron/main.js` | Electron 主进程：启动后端、端口检测、静态文件服务、窗口管理、数据目录注入 |
 | `electron/preload.js` | 预加载脚本：向页面暴露后端端口、数据目录等 IPC 接口 |
 | `electron-builder.yml` | electron-builder 打包配置（NSIS 安装版 + portable 绿色版 + macOS/Linux，唯一配置来源） |
-| `package.json` | 依赖与 npm 打包命令（`dev` / `dist:win` / `dist:win:portable`） |
+| `package.json` | 依赖与 npm 打包命令（`dev` / `build:win` / `dist:win:portable`） |
 | `backend/zsxq-backend.spec` | PyInstaller 打包配置（后端 exe） |
 | `backend/packaged_path.py` | 打包路径适配：程序目录与数据目录分离 |
 | `scripts/build.bat` | Windows 一键打包（安装版 + 绿色版） |

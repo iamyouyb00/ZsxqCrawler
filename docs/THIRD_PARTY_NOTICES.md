@@ -54,6 +54,7 @@
 | Loguru | MIT（以官方 LICENSE 为准） |
 | Pillow | HPND / MIT-CMU |
 | ReportLab | BSD 风格 |
+| python-docx | MIT |
 | tomli | MIT |
 | PyInstaller | GPLv2-or-later with special exception |
 

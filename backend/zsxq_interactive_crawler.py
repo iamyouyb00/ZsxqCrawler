@@ -86,7 +86,7 @@ class ZSXQInteractiveCrawler:
         self.custom_long_delay_max = None
         self.custom_pages_per_batch = None
 
-        self.log(f"🚀 知识星球交互式采集器初始化完成")
+        self.log("🚀 知识星球交互式采集器初始化完成")
         self.log(f"📊 目标群组: {group_id}")
         self.log(f"💾 数据库: {db_path}")
         self.log(
@@ -110,7 +110,7 @@ class ZSXQInteractiveCrawler:
             self.custom_long_delay_max = long_sleep_interval_max
             self.custom_pages_per_batch = pages_per_batch
 
-            self.log(f"🔧 使用自定义间隔设置:")
+            self.log("🔧 使用自定义间隔设置:")
             if crawl_interval_min and crawl_interval_max:
                 self.log(f"   页面间隔: {crawl_interval_min}-{crawl_interval_max}秒")
             if long_sleep_interval_min and long_sleep_interval_max:
@@ -119,7 +119,7 @@ class ZSXQInteractiveCrawler:
                 self.log(f"   批次大小: {pages_per_batch}页")
         else:
             self.use_custom_intervals = False
-            self.log(f"🔧 使用默认间隔设置")
+            self.log("🔧 使用默认间隔设置")
 
     def log(self, message: str):
         """统一的日志输出方法"""
@@ -229,7 +229,7 @@ class ZSXQInteractiveCrawler:
         total_users = stats.get('users', 0)
         total_comments = stats.get('comments', 0)
         
-        self.log(f"\n📊 当前数据库状态:")
+        self.log("\n📊 当前数据库状态:")
         self.log(f"   话题: {total_topics}, 用户: {total_users}, 评论: {total_comments}")
         
         # 显示时间戳范围信息
@@ -238,7 +238,7 @@ class ZSXQInteractiveCrawler:
             if timestamp_info['has_data']:
                 self.log(f"   时间范围: {timestamp_info['oldest_timestamp']} ~ {timestamp_info['newest_timestamp']}")
             else:
-                self.log(f"   ⚠️ 时间戳数据不完整")
+                self.log("   ⚠️ 时间戳数据不完整")
     
     def get_stealth_headers(self) -> Dict[str, str]:
         """获取隐蔽性更强的请求头"""
@@ -349,7 +349,7 @@ class ZSXQInteractiveCrawler:
             self._interruptible_sleep(long_delay)
 
             actual_end_time = datetime.datetime.now()
-            self.log(f"😴 长休眠结束，继续爬取...")
+            self.log("😴 长休眠结束，继续爬取...")
             self.log(f"   🕐 实际结束: {actual_end_time.strftime('%H:%M:%S')}")
 
             # 调试信息
@@ -380,10 +380,10 @@ class ZSXQInteractiveCrawler:
                 if self.debug_mode and retry == 0:  # 只在第一次尝试时输出
                     from urllib.parse import urlencode
                     full_url = f"{url}?{urlencode(params)}"
-                    self.log(f"🔍 评论API调试信息:")
+                    self.log("🔍 评论API调试信息:")
                     self.log(f"   🔗 完整URL: {full_url}")
                     self.log(f"   📊 参数: {params}")
-                    self.log(f"   🔧 关键认证头:")
+                    self.log("   🔧 关键认证头:")
                     self.log(f"      X-Signature: {headers.get('X-Signature', 'N/A')}")
                     self.log(f"      X-Timestamp: {headers.get('X-Timestamp', 'N/A')}")
                     self.log(f"      X-Request-Id: {headers.get('X-Request-Id', 'N/A')}")
@@ -570,7 +570,7 @@ class ZSXQInteractiveCrawler:
         
         # 调试模式输出详细信息
         if self.debug_mode:
-            self.log(f"   🔍 调试模式:")
+            self.log("   🔍 调试模式:")
             self.log(f"   📍 基础URL: {url}")
             self.log(f"   📊 所有参数: {params}")
             safe_headers = {key: ("***" if key.lower() in {"cookie", "authorization", "x-signature"} else value) for key, value in headers.items()}
@@ -667,11 +667,11 @@ class ZSXQInteractiveCrawler:
 
             except requests.exceptions.Timeout as e:
                 self.log(f"   ❌ 请求超时: {e}")
-                self.log(f"   🔧 建议: 增加超时时间或检查网络连接")
+                self.log("   🔧 建议: 增加超时时间或检查网络连接")
                 return None
             except requests.exceptions.ConnectionError as e:
                 self.log(f"   ❌ 连接错误: {e}")
-                self.log(f"   🔧 建议: 检查网络连接或DNS设置")
+                self.log("   🔧 建议: 检查网络连接或DNS设置")
                 return None
             except requests.exceptions.HTTPError as e:
                 self.log(f"   ❌ HTTP协议错误: {e}")
@@ -870,7 +870,7 @@ class ZSXQInteractiveCrawler:
                     # 成功获取数据
                     topics = data.get('resp_data', {}).get('topics', [])
                     if not topics:
-                        self.log(f"   📭 无更多数据，停止爬取")
+                        self.log("   📭 无更多数据，停止爬取")
                         return total_stats
                     
                     # 存储数据
@@ -886,7 +886,7 @@ class ZSXQInteractiveCrawler:
                     
                     # 调试：显示所有话题的时间戳（只在调试模式下）
                     if self.debug_mode:
-                        self.log(f"   🔍 调试信息:")
+                        self.log("   🔍 调试信息:")
                         self.log(f"   📊 本页获取到 {len(topics)} 个话题")
                         for i, topic in enumerate(topics):
                             topic_time = topic.get('create_time', 'N/A')
@@ -952,7 +952,7 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
                 completed_pages += 1  # 跳过这一页
         
-        self.log(f"\n🏁 历史爬取完成:")
+        self.log("\n🏁 历史爬取完成:")
         self.log(f"   📄 成功页数: {total_stats['pages']}")
         self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
         self.log(f"   🔄 更新话题: {total_stats['updated_topics']}")
@@ -964,7 +964,7 @@ class ZSXQInteractiveCrawler:
     def crawl_all_historical(self, per_page: int = 20, auto_confirm: bool = False) -> Dict[str, int]:
         """获取所有历史数据：无限爬取直到没有数据（使用增量爬取逻辑）"""
         self.log(f"\n🌊 获取所有历史数据模式 (每页{per_page}条)")
-        self.log(f"⚠️ 警告：此模式将持续爬取直到没有数据，可能需要很长时间")
+        self.log("⚠️ 警告：此模式将持续爬取直到没有数据，可能需要很长时间")
         
         # 检查数据库状态，如果有数据则使用增量爬取逻辑
         timestamp_info = self.db.get_timestamp_range_info()
@@ -974,11 +974,11 @@ class ZSXQInteractiveCrawler:
             oldest_timestamp = timestamp_info['oldest_timestamp']
             total_existing = timestamp_info['total_topics']
             
-            self.log(f"📊 数据库现状:")
+            self.log("📊 数据库现状:")
             self.log(f"   现有话题数: {total_existing}")
             self.log(f"   最老时间戳: {oldest_timestamp}")
             self.log(f"   最新时间戳: {timestamp_info['newest_timestamp']}")
-            self.log(f"🎯 将从最老时间戳开始继续向历史爬取（增量模式）...")
+            self.log("🎯 将从最老时间戳开始继续向历史爬取（增量模式）...")
             
             # 准备增量爬取的起始时间戳
             try:
@@ -991,7 +991,7 @@ class ZSXQInteractiveCrawler:
                 self.log(f"⚠️ 时间戳处理失败，使用原时间戳: {e}")
                 start_end_time = oldest_timestamp
         else:
-            self.log(f"📊 数据库为空，将从最新数据开始爬取")
+            self.log("📊 数据库为空，将从最新数据开始爬取")
 
         # 用户确认（Web API调用时自动确认）
         if not auto_confirm:
@@ -1000,7 +1000,7 @@ class ZSXQInteractiveCrawler:
                 self.log("❌ 用户取消操作")
                 return {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
 
-        self.log(f"🚀 开始无限历史爬取...")
+        self.log("🚀 开始无限历史爬取...")
         
         total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
         end_time = start_end_time  # 使用增量爬取的起始时间戳
@@ -1039,7 +1039,7 @@ class ZSXQInteractiveCrawler:
 
                 # 检查是否是会员过期错误
                 if data and data.get('expired'):
-                    self.log(f"   ❌ 会员已过期，停止爬取")
+                    self.log("   ❌ 会员已过期，停止爬取")
                     return data  # 直接返回过期信息
 
                 if data:
@@ -1052,7 +1052,7 @@ class ZSXQInteractiveCrawler:
                         
                         if consecutive_empty_pages >= max_consecutive_empty:
                             self.log(f"   🏁 连续{max_consecutive_empty}个空页面，所有历史数据爬取完成")
-                            self.log(f"\n🎉 无限爬取完成总结:")
+                            self.log("\n🎉 无限爬取完成总结:")
                             self.log(f"   📄 总页数: {total_stats['pages']}")
                             self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
                             self.log(f"   🔄 更新话题: {total_stats['updated_topics']}")
@@ -1062,7 +1062,7 @@ class ZSXQInteractiveCrawler:
                             # 显示最终数据库状态
                             final_db_stats = self.db.get_timestamp_range_info()
                             if final_db_stats['has_data']:
-                                self.log(f"\n📊 最终数据库状态:")
+                                self.log("\n📊 最终数据库状态:")
                                 self.log(f"   话题总数: {final_db_stats['total_topics']}")
                                 if timestamp_info['has_data']:
                                     self.log(f"   新增话题: {final_db_stats['total_topics'] - timestamp_info['total_topics']}")
@@ -1122,7 +1122,7 @@ class ZSXQInteractiveCrawler:
                     
                     # 如果没有新话题且数据量不足，可能已达历史底部
                     if new_topics_count == 0 and len(topics) < per_page:
-                        self.log(f"   📭 无新话题且数据量不足，可能已达历史底部")
+                        self.log("   📭 无新话题且数据量不足，可能已达历史底部")
                         return total_stats
                     
                     # 成功，跳出重试循环
@@ -1195,11 +1195,11 @@ class ZSXQInteractiveCrawler:
         oldest_timestamp = timestamp_info['oldest_timestamp']
         total_existing = timestamp_info['total_topics']
         
-        self.log(f"📊 数据库状态:")
+        self.log("📊 数据库状态:")
         self.log(f"   现有话题数: {total_existing}")
         self.log(f"   最老时间戳: {oldest_timestamp}")
         self.log(f"   最新时间戳: {timestamp_info['newest_timestamp']}")
-        self.log(f"🎯 将从最老时间戳开始继续向历史爬取...")
+        self.log("🎯 将从最老时间戳开始继续向历史爬取...")
         
         # 准备增量爬取的起始时间戳（在最老时间戳基础上减去偏移量）
         try:
@@ -1234,14 +1234,14 @@ class ZSXQInteractiveCrawler:
 
                 # 检查是否是会员过期错误
                 if data and data.get('expired'):
-                    self.log(f"   ❌ 会员已过期，停止爬取")
+                    self.log("   ❌ 会员已过期，停止爬取")
                     return data  # 直接返回过期信息
 
                 if data:
                     # 成功获取数据
                     topics = data.get('resp_data', {}).get('topics', [])
                     if not topics:
-                        self.log(f"   📭 无更多历史数据，增量爬取完成")
+                        self.log("   📭 无更多历史数据，增量爬取完成")
                         return total_stats
                     
                     # 检查是否有新数据（避免重复爬取已有数据）
@@ -1258,7 +1258,7 @@ class ZSXQInteractiveCrawler:
                     # 再判断是否到达历史底部（避免正文/评论/图片变化不同步）
                     reached_bottom = new_topics_count == 0 and len(topics) < per_page
                     if reached_bottom:
-                        self.log(f"   📭 无新话题且数据量不足，可能已达历史底部；先刷新本页内容")
+                        self.log("   📭 无新话题且数据量不足，可能已达历史底部；先刷新本页内容")
 
                     # 存储数据
                     page_stats = self.store_batch_data(data)
@@ -1276,7 +1276,7 @@ class ZSXQInteractiveCrawler:
                     
                     # 调试：显示话题时间戳信息
                     if self.debug_mode:
-                        self.log(f"   🔍 调试信息:")
+                        self.log("   🔍 调试信息:")
                         self.log(f"   📊 本页获取到 {len(topics)} 个话题")
                         for i, topic in enumerate(topics):
                             topic_time = topic.get('create_time', 'N/A')
@@ -1340,7 +1340,7 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
                 completed_pages += 1  # 跳过这一页
         
-        self.log(f"\n🏁 增量爬取完成:")
+        self.log("\n🏁 增量爬取完成:")
         self.log(f"   📄 成功页数: {total_stats['pages']}")
         self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
         self.log(f"   🔄 更新话题: {total_stats['updated_topics']}")
@@ -1349,7 +1349,7 @@ class ZSXQInteractiveCrawler:
         
         # 显示更新后的数据库状态
         updated_info = self.db.get_timestamp_range_info()
-        self.log(f"\n📊 更新后数据库状态:")
+        self.log("\n📊 更新后数据库状态:")
         self.log(f"   话题总数: {updated_info['total_topics']} (+{updated_info['total_topics'] - total_existing})")
         self.log(f"   时间范围: {updated_info['oldest_timestamp']} ~ {updated_info['newest_timestamp']}")
         
@@ -1366,7 +1366,7 @@ class ZSXQInteractiveCrawler:
         if light_sync_days is None:
             light_sync_days = get_light_sync_days()
         self.log(f"\n🔄 获取最新记录模式 (每页{per_page}条)")
-        self.log(f"💡 智能逻辑：检查最新话题，如有新内容则向后爬取直到与数据库完全衔接")
+        self.log("💡 智能逻辑：检查最新话题，如有新内容则向后爬取直到与数据库完全衔接")
         self.log(f"🕒 轻量同步窗口：仅同步最近 {light_sync_days} 天内的话题，更早的已入库话题直接跳过")
         
         # 检查数据库状态
@@ -1375,7 +1375,7 @@ class ZSXQInteractiveCrawler:
             self.log("📊 数据库为空，将从最新开始爬取")
             # 空库场景：直接从最新开始增量，直到与已存数据衔接或无更多数据
         
-        self.log(f"📊 数据库状态:")
+        self.log("📊 数据库状态:")
         self.log(f"   现有话题数: {timestamp_info['total_topics']}")
         self.log(f"   最新时间戳: {timestamp_info['newest_timestamp']}")
         
@@ -1416,7 +1416,7 @@ class ZSXQInteractiveCrawler:
                     topics = data.get('resp_data', {}).get('topics', [])
                     
                     if not topics:
-                        self.log(f"   📭 无更多数据，获取完成")
+                        self.log("   📭 无更多数据，获取完成")
                         break
                     
                     # 检查这一页的话题是否在数据库中全部存在
@@ -1451,7 +1451,7 @@ class ZSXQInteractiveCrawler:
                             f"   💾 同步完成: 跳过入库 {refresh_stats['skipped_topics']} 个话题"
                             f"，超出 {light_sync_days} 天窗口跳过 {refresh_stats['stale_topics']} 个"
                         )
-                        self.log(f"\n🎉 获取最新记录完成总结:")
+                        self.log("\n🎉 获取最新记录完成总结:")
                         self.log(f"   📄 检查页数: {total_stats['pages']}")
                         self.log(f"   ✅ 新增话题: {total_stats['new_topics']}")
                         self.log(f"   🔄 更新话题: {total_stats['updated_topics']}")
@@ -1461,7 +1461,7 @@ class ZSXQInteractiveCrawler:
                         # 显示更新后的数据库状态
                         final_db_stats = self.db.get_timestamp_range_info()
                         if final_db_stats['has_data']:
-                            self.log(f"\n📊 数据库最终状态:")
+                            self.log("\n📊 数据库最终状态:")
                             self.log(f"   话题总数: {final_db_stats['total_topics']} (+{final_db_stats['total_topics'] - timestamp_info['total_topics']})")
                             self.log(f"   时间范围: {final_db_stats['oldest_timestamp']} ~ {final_db_stats['newest_timestamp']}")
                         
@@ -1582,12 +1582,12 @@ class ZSXQInteractiveCrawler:
     
     def adjust_stealth_settings(self):
         """调整反检测设置"""
-        self.log(f"\n🔧 当前反检测设置:")
+        self.log("\n🔧 当前反检测设置:")
         self.log(f"   最小延迟: {self.min_delay}秒")
         self.log(f"   最大延迟: {self.max_delay}秒")
         self.log(f"   长延迟间隔: 每{self.long_delay_interval}个页面")
-        self.log(f"   长休眠时间: 3-5分钟 (180-300秒)")
-        self.log(f"💡 说明: 长休眠基于成功处理的页面数，而非请求数，更加合理稳定")
+        self.log("   长休眠时间: 3-5分钟 (180-300秒)")
+        self.log("💡 说明: 长休眠基于成功处理的页面数，而非请求数，更加合理稳定")
         
         try:
             new_min = float(input(f"新的最小延迟 (当前{self.min_delay}): ") or self.min_delay)
@@ -1598,8 +1598,8 @@ class ZSXQInteractiveCrawler:
             self.max_delay = max(new_max, self.min_delay + 1.0)
             self.long_delay_interval = max(new_interval, 5)
             
-            self.log(f"✅ 设置已更新")
-            self.log(f"💡 长休眠时间固定为3-5分钟，有助于更好地模拟人类行为")
+            self.log("✅ 设置已更新")
+            self.log("💡 长休眠时间固定为3-5分钟，有助于更好地模拟人类行为")
             self.log(f"🎯 长休眠触发：每成功处理{self.long_delay_interval}个页面进行一次长休眠")
             
         except ValueError:
@@ -1607,12 +1607,12 @@ class ZSXQInteractiveCrawler:
     
     def adjust_timestamp_settings(self):
         """调整时间戳设置"""
-        self.log(f"\n⏰ 当前时间戳设置:")
+        self.log("\n⏰ 当前时间戳设置:")
         self.log(f"   减去毫秒数: {self.timestamp_offset_ms}毫秒")
-        self.log(f"\n💡 说明:")
-        self.log(f"   - 减去1毫秒: 标准设置，与官网一致")
-        self.log(f"   - 减去2-3毫秒: 可能避开某些问题时间点")
-        self.log(f"   - 减去5-10毫秒: 更大的容错范围")
+        self.log("\n💡 说明:")
+        self.log("   - 减去1毫秒: 标准设置，与官网一致")
+        self.log("   - 减去2-3毫秒: 可能避开某些问题时间点")
+        self.log("   - 减去5-10毫秒: 更大的容错范围")
         
         try:
             new_offset = int(input(f"新的毫秒偏移量 (当前{self.timestamp_offset_ms}): ") or self.timestamp_offset_ms)

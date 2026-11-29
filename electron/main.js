@@ -242,6 +242,7 @@ function buildApplicationMenu() {
           },
         },
         { type: "separator" },
+        { label: "使用手册", click: () => navigateInApp("/manual") },
         { label: "用户协议", click: () => navigateInApp("/terms") },
         { label: "隐私政策", click: () => navigateInApp("/privacy") },
         { label: "开源组件许可", click: () => navigateInApp("/licenses-notice") },

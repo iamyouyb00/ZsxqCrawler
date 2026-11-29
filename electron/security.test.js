@@ -63,10 +63,10 @@ test("external navigation rejects local targets and non-web protocols", () => {
 });
 
 test("in-app navigation is restricted to known local routes", () => {
-  for (const route of ["/terms", "/privacy", "/licenses-notice"]) {
+  for (const route of ["/manual", "/terms", "/privacy", "/licenses-notice"]) {
     assert.equal(isAllowedNavigationRoute(route), true);
   }
-  for (const route of ["//evil.test", "/settings", "/terms?next=evil", "https://evil.test", 1]) {
+  for (const route of ["//evil.test", "/settings", "/manual?next=evil", "/terms?next=evil", "https://evil.test", 1]) {
     assert.equal(isAllowedNavigationRoute(route), false);
   }
 });

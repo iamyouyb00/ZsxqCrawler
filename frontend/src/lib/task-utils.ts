@@ -14,6 +14,7 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   image_backfill: '🖼️ 图片入库',
   pdf_export: '📄 PDF 导出',
   columns_fetch: '📚 专栏采集',
+  digest_fetch: '⭐ 精华主题采集',
 };
 
 const TASK_STATUS_LABELS: Record<string, string> = {

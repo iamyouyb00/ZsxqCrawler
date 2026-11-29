@@ -64,6 +64,12 @@
       Goto zsxq_running_check_done
   ${endif}
 
+  ; Reached by falling off the end of the ${if} block when "$ZsxqAppPath"
+  ; is missing: skip the abort label entirely instead of dropping into it.
+  Goto zsxq_running_check_done
+
+  ; Reached only from the MessageBox IDCANCEL branches above, i.e. when a
+  ; running instance really did block the upgrade.
   zsxq_abort_upgrade:
     SetErrorLevel 2
     Quit

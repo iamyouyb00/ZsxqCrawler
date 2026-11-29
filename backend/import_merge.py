@@ -390,11 +390,6 @@ def merge_file_db(
         report["files"]["topics"] = _insert_missing(conn, "topics", ["topic_id"])
         report["files"]["files"] = _insert_missing(conn, "files", ["file_id"])
 
-        source_files = {
-            str(row[0])
-            for row in conn.execute("SELECT file_id FROM src.files")
-            if row[0] is not None
-        }
         for table in (
             "file_topic_relations",
             "talks",

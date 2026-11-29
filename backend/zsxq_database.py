@@ -261,6 +261,23 @@ class ZSXQDatabase:
             )
         ''')
 
+        # 平台收藏缓存：从 /v2/users/self/favorites 同步而来（含 favor_time 与群组）。
+        # 本地可访问性以 topic_favorites 为准；两者取并集展示，来源用 source 区分。
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS platform_favorites (
+                topic_id INTEGER PRIMARY KEY,
+                group_id INTEGER,
+                favor_time TEXT,
+                synced_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        try:
+            self.cursor.execute(
+                'CREATE INDEX IF NOT EXISTS idx_platform_favorites_group ON platform_favorites(group_id)'
+            )
+        except sqlite3.Error:
+            pass
+
         # 话题文件表 (talk.files数组)
         self.cursor.execute('''
             CREATE TABLE IF NOT EXISTS topic_files (
@@ -1795,13 +1812,24 @@ class ZSXQDatabase:
 
                 topics.append(topic_data)
 
-            # 标记本地收藏状态
-            favorite_ids = self.get_local_favorite_ids()
+            # 标记收藏状态（本地 ∪ 平台收藏合集）
+            local_ids = self.get_local_favorite_ids()
+            platform_ids = self.get_platform_favorite_ids()
             for topic_data in topics:
                 try:
-                    topic_data['is_local_favorite'] = int(topic_data['topic_id']) in favorite_ids
+                    topic_id_int = int(topic_data['topic_id'])
                 except (TypeError, ValueError):
-                    topic_data['is_local_favorite'] = False
+                    topic_id_int = None
+                is_local = topic_id_int in local_ids
+                is_platform = topic_id_int in platform_ids
+                topic_data['is_local_favorite'] = is_local
+                topic_data['is_platform_favorite'] = is_platform
+                topic_data['favorite_source'] = (
+                    'local+platform' if (is_local and is_platform)
+                    else 'platform' if is_platform
+                    else 'local' if is_local
+                    else None
+                )
 
             # 获取总数
             self.cursor.execute('''
@@ -1824,7 +1852,182 @@ class ZSXQDatabase:
             print(f"根据标签获取话题失败: {e}")
             return {'topics': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0, 'pages': 0}}
 
-    # ==================== 本地收藏（仅本地数据库） ====================
+    def get_digest_topics(
+        self, group_id: Any, page: int = 1, per_page: int = 20
+    ) -> Dict[str, Any]:
+        """读取本群已入库的精华话题（digested=1），按创建时间倒序。
+
+        精华标记来自平台（``topics?scope=digests`` 返回 ``digested=true``），
+        与标签、收藏相互独立，因此单独提供一个查询口径，避免前端再拼筛选条件。
+        """
+        empty = {'topics': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0, 'pages': 0}}
+        try:
+            offset = (page - 1) * per_page
+            base_sql = '''
+                SELECT
+                    t.topic_id, t.title, t.create_time, t.likes_count, t.comments_count,
+                    t.reading_count, t.type, t.digested, t.sticky,
+                    q.text as question_text,
+                    a.text as answer_text,
+                    tk.text as talk_text,
+                    u.user_id, u.name, u.avatar_url
+                FROM topics t
+                LEFT JOIN questions q ON t.topic_id = q.topic_id
+                LEFT JOIN answers a ON t.topic_id = a.topic_id
+                LEFT JOIN talks tk ON t.topic_id = tk.topic_id
+                LEFT JOIN users u ON tk.owner_user_id = u.user_id
+                WHERE t.group_id = ? AND t.digested = 1
+                ORDER BY t.create_time DESC
+                LIMIT ? OFFSET ?
+            '''
+            self.cursor.execute(base_sql, (group_id, per_page, offset))
+
+            topics = []
+            for topic in self.cursor.fetchall():
+                topic_data = {
+                    "topic_id": str(topic[0]) if topic[0] is not None else None,
+                    "title": topic[1],
+                    "create_time": topic[2],
+                    "likes_count": topic[3],
+                    "comments_count": topic[4],
+                    "reading_count": topic[5],
+                    "type": topic[6],
+                    "digested": True,
+                    "sticky": bool(topic[8]) if topic[8] is not None else False,
+                }
+                if topic[6] == 'q&a':
+                    topic_data['question_text'] = topic[9] if topic[9] else ''
+                    topic_data['answer_text'] = topic[10] if topic[10] else ''
+                else:
+                    topic_data['talk_text'] = topic[11] if topic[11] else ''
+                    if topic[12]:
+                        topic_data['author'] = {
+                            'user_id': topic[12],
+                            'name': topic[13],
+                            'avatar_url': topic[14],
+                        }
+                topics.append(topic_data)
+
+            # 与其它列表口径一致：标记本地 / 平台收藏来源
+            local_ids = self.get_local_favorite_ids()
+            platform_ids = self.get_platform_favorite_ids()
+            for topic_data in topics:
+                try:
+                    topic_id_int = int(topic_data['topic_id'])
+                except (TypeError, ValueError):
+                    topic_id_int = None
+                is_local = topic_id_int in local_ids
+                is_platform = topic_id_int in platform_ids
+                topic_data['is_local_favorite'] = is_local
+                topic_data['is_platform_favorite'] = is_platform
+                topic_data['favorite_source'] = (
+                    'local+platform' if (is_local and is_platform)
+                    else 'platform' if is_platform
+                    else 'local' if is_local
+                    else None
+                )
+
+            self.cursor.execute(
+                'SELECT COUNT(*) FROM topics WHERE group_id = ? AND digested = 1',
+                (group_id,),
+            )
+            total = self.cursor.fetchone()[0]
+            return {
+                'topics': topics,
+                'pagination': {
+                    'page': page,
+                    'per_page': per_page,
+                    'total': total,
+                    'pages': (total + per_page - 1) // per_page if total else 0,
+                },
+            }
+        except Exception as e:
+            print(f"读取精华话题失败: {e}")
+            return empty
+
+    def count_digest_topics(self, group_id: Any) -> int:
+        """本群已入库的精华话题数量（用于列表角标与空态判断）。"""
+        try:
+            self.cursor.execute(
+                'SELECT COUNT(*) FROM topics WHERE group_id = ? AND digested = 1',
+                (group_id,),
+            )
+            return int(self.cursor.fetchone()[0] or 0)
+        except Exception:
+            return 0
+
+    # ==================== 收藏（本地 ∪ 平台） ====================
+    #
+    # 本地收藏（topic_favorites）是用户在本应用内的显式收藏；
+    # 平台收藏（platform_favorites）来自知识星球 /v2/users/self/favorites 的同步缓存。
+    # 展示时取两者的并集：任一来源收藏过就算收藏，并用 favorite_source 标明来源。
+
+    # ---- 平台收藏缓存 ----
+
+    def replace_platform_favorites(self, items: List[Dict[str, Any]]) -> int:
+        """用一次完整同步结果覆盖平台收藏缓存。
+
+        items: [{'topic_id', 'group_id', 'favor_time'}]
+        返回写入条数。采用「先删后插」保证本地不再存在的平台收藏会被移除。
+        """
+        try:
+            from datetime import datetime, timezone, timedelta
+            beijing_tz = timezone(timedelta(hours=8))
+            synced_at = datetime.now(beijing_tz).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
+            self.cursor.execute('DELETE FROM platform_favorites')
+            rows = []
+            for item in items or []:
+                try:
+                    topic_id = int(item.get('topic_id'))
+                except (TypeError, ValueError):
+                    continue
+                group_id = item.get('group_id')
+                try:
+                    group_id = int(group_id) if group_id is not None else None
+                except (TypeError, ValueError):
+                    group_id = None
+                rows.append((topic_id, group_id, item.get('favor_time'), synced_at))
+            if rows:
+                self.cursor.executemany(
+                    'INSERT OR REPLACE INTO platform_favorites '
+                    '(topic_id, group_id, favor_time, synced_at) VALUES (?, ?, ?, ?)',
+                    rows,
+                )
+            self.conn.commit()
+            return len(rows)
+        except Exception as e:
+            print(f"写入平台收藏缓存失败: {e}")
+            return 0
+
+    def get_platform_favorite_ids(self) -> set:
+        """返回平台收藏的 topic_id 集合"""
+        try:
+            self.cursor.execute('SELECT topic_id FROM platform_favorites')
+            return {row[0] for row in self.cursor.fetchall()}
+        except Exception as e:
+            print(f"获取平台收藏 ID 失败: {e}")
+            return set()
+
+    def get_platform_favorite_count(self) -> int:
+        """平台收藏缓存条数"""
+        try:
+            self.cursor.execute('SELECT COUNT(*) FROM platform_favorites')
+            return self.cursor.fetchone()[0]
+        except Exception as e:
+            print(f"统计平台收藏失败: {e}")
+            return 0
+
+    def get_platform_favorites_last_sync(self) -> Optional[str]:
+        """平台收藏最近一次同步时间；从未同步返回 None"""
+        try:
+            self.cursor.execute('SELECT MAX(synced_at) FROM platform_favorites')
+            row = self.cursor.fetchone()
+            return row[0] if row else None
+        except Exception as e:
+            print(f"获取平台收藏同步时间失败: {e}")
+            return None
+
+    # ---- 本地收藏 ----
 
     def add_local_favorite(self, topic_id: int) -> bool:
         """加入本地收藏；重复加入不会报错"""
@@ -1867,11 +2070,53 @@ class ZSXQDatabase:
             print(f"统计本地收藏失败: {e}")
             return 0
 
-    def get_local_favorite_topics(self, page: int = 1, per_page: int = 20) -> Dict[str, Any]:
-        """获取本地收藏的话题列表（按收藏时间倒序）"""
+    def get_favorite_ids(self) -> set:
+        """收藏合集（本地 ∪ 平台）的 topic_id 集合"""
+        return set(self.get_local_favorite_ids()) | set(self.get_platform_favorite_ids())
+
+    def count_favorites(self) -> int:
+        """收藏合集数量（按 topic_id 去重）"""
+        try:
+            self.cursor.execute('''
+                SELECT COUNT(*) FROM (
+                    SELECT topic_id FROM topic_favorites
+                    UNION
+                    SELECT topic_id FROM platform_favorites
+                )
+            ''')
+            return self.cursor.fetchone()[0]
+        except Exception as e:
+            print(f"统计收藏合集失败: {e}")
+            return 0
+
+    def _favorite_union_cte(self) -> str:
+        """收藏合集的子查询：topic_id + 来源标记 + 收藏时间（取较早/平台优先）。"""
+        return '''
+            SELECT topic_id, is_local, is_platform, favor_time FROM (
+                SELECT
+                    topic_id,
+                    1 AS is_local,
+                    0 AS is_platform,
+                    created_at AS favor_time
+                FROM topic_favorites
+                UNION ALL
+                SELECT
+                    topic_id,
+                    0 AS is_local,
+                    1 AS is_platform,
+                    favor_time
+                FROM platform_favorites
+            )
+        '''
+
+    def get_favorite_topics(self, page: int = 1, per_page: int = 20) -> Dict[str, Any]:
+        """获取收藏合集的话题列表（本地 ∪ 平台，按收藏时间倒序）。
+
+        同一话题同时被两处收藏时只出现一次，favorite_source='local+platform'。
+        """
         try:
             offset = (page - 1) * per_page
-            self.cursor.execute('''
+            self.cursor.execute(f'''
                 SELECT
                     t.topic_id, t.title, t.create_time, t.likes_count, t.comments_count,
                     t.reading_count, t.type, t.digested, t.sticky,
@@ -1879,19 +2124,25 @@ class ZSXQDatabase:
                     a.text as answer_text,
                     tk.text as talk_text,
                     u.user_id, u.name, u.avatar_url,
-                    t.imported_at
+                    t.imported_at,
+                    MAX(f.is_local) AS is_local,
+                    MAX(f.is_platform) AS is_platform,
+                    MAX(f.favor_time) AS favor_time
                 FROM topics t
-                INNER JOIN topic_favorites f ON t.topic_id = f.topic_id
+                INNER JOIN ({self._favorite_union_cte()}) f ON t.topic_id = f.topic_id
                 LEFT JOIN questions q ON t.topic_id = q.topic_id
                 LEFT JOIN answers a ON t.topic_id = a.topic_id
                 LEFT JOIN talks tk ON t.topic_id = tk.topic_id
                 LEFT JOIN users u ON tk.owner_user_id = u.user_id
-                ORDER BY f.created_at DESC, t.create_time DESC
+                GROUP BY t.topic_id
+                ORDER BY favor_time DESC, t.create_time DESC
                 LIMIT ? OFFSET ?
             ''', (per_page, offset))
 
             topics = []
             for topic in self.cursor.fetchall():
+                is_local = bool(topic[16])
+                is_platform = bool(topic[17])
                 topic_data = {
                     "topic_id": str(topic[0]) if topic[0] is not None else None,
                     "title": topic[1],
@@ -1902,8 +2153,15 @@ class ZSXQDatabase:
                     "type": topic[6],
                     "digested": bool(topic[7]) if topic[7] is not None else False,
                     "sticky": bool(topic[8]) if topic[8] is not None else False,
-                    "imported_at": topic[15] if len(topic) > 15 else None,
-                    "is_local_favorite": True,
+                    "imported_at": topic[15],
+                    "is_local_favorite": is_local,
+                    "is_platform_favorite": is_platform,
+                    "favorite_source": (
+                        'local+platform' if (is_local and is_platform)
+                        else 'platform' if is_platform
+                        else 'local'
+                    ),
+                    "favorite_time": topic[18],
                 }
 
                 if topic[6] == 'q&a':
@@ -1920,7 +2178,7 @@ class ZSXQDatabase:
 
                 topics.append(topic_data)
 
-            total = self.count_local_favorites()
+            total = self.count_favorites()
             return {
                 'topics': topics,
                 'pagination': {
@@ -1931,8 +2189,12 @@ class ZSXQDatabase:
                 }
             }
         except Exception as e:
-            print(f"获取本地收藏话题失败: {e}")
+            print(f"获取收藏合集失败: {e}")
             return {'topics': [], 'pagination': {'page': page, 'per_page': per_page, 'total': 0, 'pages': 0}}
+
+    def get_local_favorite_topics(self, page: int = 1, per_page: int = 20) -> Dict[str, Any]:
+        """兼容旧调用：等价于收藏合集列表。"""
+        return self.get_favorite_topics(page, per_page)
 
     def close(self):
         """关闭数据库连接"""

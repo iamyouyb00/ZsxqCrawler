@@ -18,7 +18,6 @@
     "build:backend:win": "scripts\\build-backend.bat",
     "build:frontend:win": "scripts\\build-frontend.bat",
     "build:win": "scripts\\build.bat",
-    "dist:win": "scripts\\build.bat",
     "dist:win:portable": "scripts\\build-portable.bat",
     "dist:mac": "npm run build",
     "dist:linux": "npm run build"

@@ -8,13 +8,15 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer, Star, Database, FolderOpen, ChevronDown, ListFilter, Play } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Star, Sparkles, Database, FolderOpen, ChevronDown, ListFilter, Play } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { apiClient, Group, GroupStats, Topic, FileStatus, FileStats, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
 import { getTaskStatusLabel, getTaskTypeLabel } from '@/lib/task-utils';
 import { toast } from 'sonner';
 import SafeImage from '@/components/SafeImage';
+import Avatar from '@/components/Avatar';
 import TaskLogViewer from '@/components/TaskLogViewer';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { createSafeHtmlWithHighlight, extractPlainText } from '@/lib/zsxq-content-renderer';
@@ -256,7 +258,15 @@ function GroupDetailPageContent() {
   const [selectedTag, setSelectedTag] = useState<number | null>(null);
   // 本地收藏（仅保存在本地数据库，与知识星球平台的“收藏”无关）
   const [localFavoriteFilter, setLocalFavoriteFilter] = useState(false);
+  // 精华主题筛选：平台标记 digested=true 的话题（scope=digests 采集入库）
+  const [digestFilter, setDigestFilter] = useState(false);
+  const [digestCount, setDigestCount] = useState(0);
+  const [fetchingDigests, setFetchingDigests] = useState(false);
+  // 收藏合计数量（本地 ∪ 平台），以及平台侧的数量与最近同步时间
   const [localFavoriteCount, setLocalFavoriteCount] = useState(0);
+  const [favoritePlatformCount, setFavoritePlatformCount] = useState(0);
+  const [favoriteLastSync, setFavoriteLastSync] = useState<string | null>(null);
+  const [favoriteSyncing, setFavoriteSyncing] = useState(false);
   const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const [selectedTopics, setSelectedTopics] = useState<Set<string>>(new Set());
   const [printDialogOpen, setPrintDialogOpen] = useState(false);
@@ -264,6 +274,10 @@ function GroupDetailPageContent() {
   const [pdfFirstCount, setPdfFirstCount] = useState(20);
   const [pdfIncludeComments, setPdfIncludeComments] = useState(true);
   const [pdfExporting, setPdfExporting] = useState(false);
+  // 文档导出格式：pdf（默认，保持原有行为）或 docx（Word）
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'docx'>('pdf');
+  // 仅 Word 支持把图片嵌入文档；默认开启，便于离线单文件阅读
+  const [exportIncludeImages, setExportIncludeImages] = useState(true);
   const [tagsLoading, setTagsLoading] = useState(false);
   const [fetchingComments, setFetchingComments] = useState<Set<string>>(new Set());
   const [refreshingTopics, setRefreshingTopics] = useState<Set<string>>(new Set());
@@ -333,7 +347,7 @@ function GroupDetailPageContent() {
   };
 
   const handleSelectTag = useCallback((tagId: number) => {
-    // 标签筛选与“只看本地收藏”互斥，避免筛选条件互相覆盖
+    // 标签筛选与“只看收藏”互斥，避免筛选条件互相覆盖
     setLocalFavoriteFilter(false);
     setSelectedTag((currentTag) => (currentTag === tagId ? null : tagId));
     setCurrentPage(1);
@@ -375,7 +389,8 @@ function GroupDetailPageContent() {
     return visibleCount;
   };
 
-  // 下载间隔控制配置
+  // 下载间隔控制配置：初值先占位，挂载时从后端配置（config.toml [crawl]）同步，
+// 避免页面硬编码值作为显式参数覆盖系统设置。
   const [downloadInterval, setDownloadInterval] = useState<number>(1.0);
   const [longSleepInterval, setLongSleepInterval] = useState<number>(60.0);
   const [filesPerBatch, setFilesPerBatch] = useState<number>(10);
@@ -387,6 +402,29 @@ function GroupDetailPageContent() {
   const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number>(30);
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number>(60);
   const [useRandomInterval, setUseRandomInterval] = useState<boolean>(true);
+
+  // 把后端保存的下载节奏同步到页面状态，使「系统设置 → 下载」对任务生效
+  useEffect(() => {
+    let cancelled = false;
+    apiClient.getDownloaderSettings()
+      .then((settings) => {
+        if (cancelled) return;
+        setDownloadIntervalMin(settings.download_interval_min);
+        setDownloadIntervalMax(settings.download_interval_max);
+        setLongSleepIntervalMin(settings.long_delay_min);
+        setLongSleepIntervalMax(settings.long_delay_max);
+        setFilesPerBatch(settings.long_delay_interval);
+        setDownloadInterval(Math.round((settings.download_interval_min + settings.download_interval_max) / 2));
+        setLongSleepInterval(Math.round((settings.long_delay_min + settings.long_delay_max) / 2));
+        setUseRandomInterval(true);
+      })
+      .catch((error) => {
+        console.warn('加载下载节奏设置失败，使用页面默认值:', error);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // 话题爬取设置状态
   const [crawlSettingsOpen, setCrawlSettingsOpen] = useState(false);
@@ -552,6 +590,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   const loadGroupDetail = async (currentRetryCount = 0) => {
     const generation = groupRequestGenerationRef.current;
+    // 本地快照是否已渲染：决定网络失败时是「整页报错」还是「静默保留本地内容」
+    let hasLocalSnapshot = false;
     try {
       if (currentRetryCount === 0) {
         setLoading(true);
@@ -562,6 +602,27 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         setIsRetrying(true);
         setRetryCount(currentRetryCount);
       }
+
+      // 本地优先：先读纯本地的群元信息（毫秒级，不触发账号探测）。
+      // Cookie 失效时 /api/groups 需要等 1~10s 的网络探测，若直接等它，
+      // 点进社群会先卡一段空白。本地拿到后立刻渲染标题/封面，网络数据随后补齐。
+      try {
+        const localMeta = await apiClient.getGroupMeta(groupId);
+        if (!mountedRef.current || generation !== groupRequestGenerationRef.current) return;
+        if (localMeta && localMeta.name) {
+          hasLocalSnapshot = true;
+          setGroup((prev) => ({
+            ...(prev || ({} as Group)),
+            ...localMeta,
+            group_id: groupId,
+            source: prev?.source || localMeta.source || 'local',
+          } as Group));
+          setLoading(false);
+        }
+      } catch (metaErr) {
+        console.warn('读取本地群信息失败，回退到完整列表:', metaErr);
+      }
+      if (!mountedRef.current || generation !== groupRequestGenerationRef.current) return;
 
       // 获取群组列表，然后找到对应的群组
       const data = await apiClient.getGroups();
@@ -580,6 +641,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         setRetryCount(0);
         setIsRetrying(false);
         setLoading(false);
+      } else if (hasLocalSnapshot) {
+        // 本地快照已经渲染出来了，网络侧暂时没有这个群不应该整页报错
+        setIsRetrying(false);
+        setLoading(false);
       } else {
         setError('未找到指定的群组');
         setIsRetrying(false);
@@ -589,12 +654,18 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       if (!mountedRef.current || generation !== groupRequestGenerationRef.current) return;
       const errorMessage = err instanceof Error ? err.message : '加载群组详情失败';
 
+      // 本地快照已在展示时，网络侧的临时失败不该打断阅读，也不再无限重试
+      if (hasLocalSnapshot) {
+        console.warn('完整群组信息获取失败，继续使用本地快照:', errorMessage);
+        setIsRetrying(false);
+        setLoading(false);
+        return;
+      }
+
       // 如果是API保护机制导致的错误，持续重试
       if (errorMessage.includes('未知错误') || errorMessage.includes('空数据') || errorMessage.includes('反爬虫')) {
         const nextRetryCount = currentRetryCount + 1;
         const delay = Math.min(1000 + (nextRetryCount * 500), 5000); // 递增延迟，最大5秒
-
-
 
         setTimeout(() => {
           if (mountedRef.current && generation === groupRequestGenerationRef.current) {
@@ -615,7 +686,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     try {
       const generation = groupRequestGenerationRef.current;
       const stats = await apiClient.getGroupStats(groupId);
-      if (mountedRef.current && generation === groupRequestGenerationRef.current) setGroupStats(stats);
+      if (mountedRef.current && generation === groupRequestGenerationRef.current) {
+        setGroupStats(stats);
+        // 精华角标在未进入精华筛选时也能显示（本地 digested=1 数量）
+        if (typeof stats.digest_count === 'number') setDigestCount(stats.digest_count);
+      }
     } catch (err) {
       console.error('加载群组统计失败:', err);
     }
@@ -630,8 +705,13 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
       let data;
       if (localFavoriteFilter) {
-        // 只看本地收藏（仅本地数据库，与知识星球平台收藏无关）
+        // 只看收藏（本地 ∪ 平台合集）
         data = await apiClient.getLocalFavoriteTopics(groupId, currentPage, 20);
+      } else if (digestFilter) {
+        // 只看精华主题（平台 digested=true，由 scope=digests 采集入库）
+        const digestData = await apiClient.getGroupDigests(groupId, currentPage, 20);
+        data = { data: digestData.topics, pagination: digestData.pagination };
+        if (mountedRef.current) setDigestCount(digestData.digest_count ?? 0);
       } else if (selectedTag) {
         // 如果选择了标签，使用标签过滤API
         data = await apiClient.getTagTopics(groupId, selectedTag, currentPage, 20);
@@ -693,27 +773,85 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
-  // 本地收藏数量（仅本地数据库，与知识星球平台收藏无关）
-  const loadLocalFavoriteCount = async () => {
+  // 收藏数量：本地 ∪ 平台合集（平台收藏需先同步）
+  const loadFavoriteStats = async () => {
     const generation = groupRequestGenerationRef.current;
     const isCurrent = () => mountedRef.current
       && groupIdRef.current === groupId
       && generation === groupRequestGenerationRef.current;
     try {
-      const count = await apiClient.getLocalFavoriteCount(groupId);
-      if (isCurrent()) setLocalFavoriteCount(count);
+      const stats = await apiClient.getFavoriteStats(groupId);
+      if (isCurrent()) {
+        setLocalFavoriteCount(stats.count);
+        setFavoritePlatformCount(stats.platform_count);
+        setFavoriteLastSync(stats.platform_last_sync);
+      }
     } catch (err) {
-      if (isCurrent()) console.error('加载本地收藏数量失败:', err);
+      if (isCurrent()) console.error('加载收藏数量失败:', err);
+    }
+  };
+
+  // 兼容旧调用名
+  const loadLocalFavoriteCount = loadFavoriteStats;
+
+  // 从知识星球同步平台收藏，然后刷新合集数量
+  const handleSyncPlatformFavorites = async () => {
+    if (favoriteSyncing) return;
+    setFavoriteSyncing(true);
+    try {
+      const result = await apiClient.syncPlatformFavorites(groupId);
+      toast.success(`平台收藏已同步：平台 ${result.favorites_count} 条，合计 ${result.favorites_count}`);
+      await loadFavoriteStats();
+      if (localFavoriteFilter) {
+        setCurrentPage(1);
+        await loadTopics();
+      }
+    } catch (err: any) {
+      toast.error(err?.message || '同步平台收藏失败');
+    } finally {
+      setFavoriteSyncing(false);
     }
   };
 
   const toggleLocalFavoriteFilter = () => {
-    // 与标签筛选互斥
+    // 与标签、精华筛选互斥
     if (!localFavoriteFilter) {
       setSelectedTag(null);
+      setDigestFilter(false);
+      // 首次进入收藏视图时自动同步一次平台收藏，保证看到的是合集
+      if (!favoriteLastSync) void handleSyncPlatformFavorites();
     }
     setLocalFavoriteFilter(!localFavoriteFilter);
     setCurrentPage(1);
+  };
+
+  const toggleDigestFilter = () => {
+    // 与标签、收藏筛选互斥
+    if (!digestFilter) {
+      setSelectedTag(null);
+      setLocalFavoriteFilter(false);
+    }
+    setDigestFilter(!digestFilter);
+    setCurrentPage(1);
+  };
+
+  const handleFetchDigests = async () => {
+    if (fetchingDigests) return;
+    setFetchingDigests(true);
+    try {
+      const result = await apiClient.fetchGroupDigests(groupId, {});
+      if (result.success) {
+        toast.success('精华主题采集任务已启动');
+        setActiveTab('logs');
+        if (result.task_id) setCurrentTaskId(result.task_id);
+      } else {
+        toast.error(result.message || '启动精华主题采集失败');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || '启动精华主题采集失败');
+    } finally {
+      setFetchingDigests(false);
+    }
   };
 
   const toggleLocalFavorite = async (topicId: number | string) => {
@@ -737,16 +875,27 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         setTotalPages(Math.max(1, Math.ceil(nextCount / 20)));
       }
 
+      // 取消本地收藏时，若平台侧仍收藏，该话题应继续留在合集里
+      const stillFavorited = !wasFavorite || Boolean((result as any)?.is_platform_favorite);
+      const stillPlatform = Boolean((result as any)?.is_platform_favorite);
+
       setTopics((prev) => {
-        const nextList = prev
-          .map((t: any) => (String(t.topic_id) === id ? { ...t, is_local_favorite: !wasFavorite } : t));
-        // 在“只看本地收藏”视图里取消收藏，直接从列表移除
-        return localFavoriteFilter && wasFavorite
+        const nextList = prev.map((t: any) => (
+          String(t.topic_id) === id
+            ? { ...t, is_local_favorite: !wasFavorite, is_platform_favorite: stillPlatform }
+            : t
+        ));
+        // 在“只看收藏”视图里，仅当两端都不再收藏时才从列表移除
+        return localFavoriteFilter && wasFavorite && !stillFavorited
           ? nextList.filter((t: any) => String(t.topic_id) !== id)
           : nextList;
       });
 
-      toast.success(wasFavorite ? '已取消本地收藏' : '已加入本地收藏（仅保存在本地数据库）');
+      if (wasFavorite && stillFavorited) {
+        toast.success('已取消本地收藏（平台仍收藏，保留在列表中）');
+      } else {
+        toast.success(wasFavorite ? '已取消本地收藏' : '已加入本地收藏（仅保存在本地数据库）');
+      }
     } catch (err: any) {
       toast.error(err?.message || (wasFavorite ? '取消本地收藏失败' : '加入本地收藏失败'));
       console.error('切换本地收藏失败:', err);
@@ -987,11 +1136,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   const handleExportTopicsPdf = async () => {
     const topicIds = Array.from(selectedTopics);
     if (pdfMode === 'selected' && topicIds.length === 0) {
-      toast.error('请先选择要打印的话题');
+      toast.error('请先选择要导出的话题');
       return;
     }
     if (pdfMode === 'first' && (!Number.isInteger(pdfFirstCount) || pdfFirstCount < 1 || pdfFirstCount > 5000)) {
-      toast.error('打印数量需在 1 到 5000 之间');
+      toast.error('导出数量需在 1 到 5000 之间');
       return;
     }
 
@@ -1004,7 +1153,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       search: searchTerm.trim() || undefined,
       tag_id: selectedTag ?? undefined,
       include_comments: pdfIncludeComments,
+      format: exportFormat,
+      // 图片内嵌只对 Word 生效；PDF 保持原有纯文本输出
+      include_images: exportFormat === 'docx' ? exportIncludeImages : false,
     };
+    const formatLabel = exportFormat === 'docx' ? 'Word' : 'PDF';
     const rangeLabel = pdfMode === 'selected'
       ? `已选 ${topicIds.length} 个话题`
       : pdfMode === 'first'
@@ -1035,9 +1188,9 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         const created = await apiClient.createTopicsPdfTask(payload, operation.controller.signal);
         if (!isActive()) return;
         setPrintDialogOpen(false);
-        toast.success(`PDF 导出任务已创建：${rangeLabel}，完成后会自动下载`);
+        toast.success(`${formatLabel} 导出任务已创建：${rangeLabel}，完成后会自动下载`);
 
-        operation.loadingToast = toast.loading(`正在后台生成 PDF（任务 ${created.task_id}）`);
+        operation.loadingToast = toast.loading(`正在后台生成 ${formatLabel}（任务 ${created.task_id}）`);
         let attempts = 0;
         const pollTask = async () => {
           if (!isActive()) return;
@@ -1051,12 +1204,12 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
               document.body.appendChild(link);
               link.click();
               link.remove();
-              toast.success(`PDF 已生成：${rangeLabel}`);
+              toast.success(`${formatLabel} 已生成：${rangeLabel}`);
               finish();
               return;
             }
             if (task.status === 'failed' || task.status === 'cancelled') {
-              toast.error(`生成 PDF 失败: ${task.message || '任务失败或已取消'}`);
+              toast.error(`生成 ${formatLabel} 失败: ${task.message || '任务失败或已取消'}`);
               finish();
               return;
             }
@@ -1065,7 +1218,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           }
           if (!isActive()) return;
           if (attempts >= 3600) {
-            toast.error('PDF 生成时间过长，请稍后在任务日志中查看结果');
+            toast.error(`生成 ${formatLabel} 时间过长，请稍后在任务日志中查看结果`);
             finish();
             return;
           }
@@ -1078,12 +1231,13 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        link.download = `zsxq_topics_${groupId}_${new Date().toISOString().replace(/[:.]/g, '-')}.pdf`;
+        const extension = exportFormat === 'docx' ? 'docx' : 'pdf';
+        link.download = `zsxq_topics_${groupId}_${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
         document.body.appendChild(link);
         link.click();
         link.remove();
         URL.revokeObjectURL(url);
-        toast.success(`已生成 PDF：${rangeLabel}`);
+        toast.success(`已生成 ${formatLabel}：${rangeLabel}`);
         setPrintDialogOpen(false);
         finish();
       }
@@ -1991,15 +2145,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   // 问答类型显示回答者信息
                   topicDetail?.answer?.owner && (
                     <>
-                      <img
+                      <Avatar
                         src={apiClient.getProxyImageUrl(topicDetail.answer.owner.avatar_url, groupId.toString())}
-                        alt={topicDetail.answer.owner.name}
-                        loading="lazy"
-                        decoding="async"
-                        className="w-8 h-8 rounded-full object-cover block"
-                        onError={(e) => {
-                          e.currentTarget.src = '/default-avatar.png';
-                        }}
+                        name={topicDetail.answer.owner.name}
+                        className="h-8 w-8"
                       />
                       <div className="flex-1">
                         <div className="flex items-center gap-2">
@@ -2023,15 +2172,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   // 其他类型显示原作者信息
                   topic.author && (
                     <>
-                      <img
+                      <Avatar
                         src={apiClient.getProxyImageUrl(topic.author.avatar_url, groupId.toString())}
-                        alt={topic.author.name}
-                        loading="lazy"
-                        decoding="async"
-                        className="w-8 h-8 rounded-full object-cover block"
-                        onError={(e) => {
-                          e.currentTarget.src = '/default-avatar.png';
-                        }}
+                        name={topic.author.name}
+                        className="h-8 w-8"
                       />
                       <div className="flex-1">
                         <div className="flex items-center gap-2">
@@ -2056,14 +2200,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
               <div className="flex flex-col items-end gap-1">
                 {/* 徽章和刷新按钮 */}
                 <div className="flex items-center gap-2">
-                  <label className="flex cursor-pointer items-center gap-1 text-xs text-gray-600" title="选择该话题用于打印 PDF">
+                  <label className="flex cursor-pointer items-center gap-1 text-xs text-gray-600" title="选择该话题用于导出">
                     <input
                       type="checkbox"
                       checked={selected}
                       onChange={() => onToggleSelected(topic.topic_id)}
                       className="h-3.5 w-3.5 accent-blue-600"
                     />
-                    打印
+                    导出
                   </label>
                   <Badge variant="secondary" className="text-xs">
                     {topic.type}
@@ -2079,8 +2223,18 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     </Badge>
                   )}
 
-                  {/* 本地收藏标记：仅保存在本地数据库，与知识星球平台的“收藏”无关 */}
-                  {topic.is_local_favorite && (
+                  {/* 收藏来源标记：本地 / 平台 / 两者都有 */}
+                  {topic.favorite_source === 'platform' && (
+                    <Badge variant="outline" className="text-xs text-sky-600 border-sky-300 bg-sky-50">
+                      平台收藏
+                    </Badge>
+                  )}
+                  {topic.favorite_source === 'local+platform' && (
+                    <Badge variant="outline" className="text-xs text-amber-700 border-amber-300 bg-amber-50">
+                      本地+平台
+                    </Badge>
+                  )}
+                  {topic.favorite_source === 'local' && (
                     <Badge variant="outline" className="text-xs text-amber-600 border-amber-300 bg-amber-50">
                       本地收藏
                     </Badge>
@@ -2092,14 +2246,26 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     className={`flex items-center gap-1 text-xs transition-colors ml-2 disabled:text-gray-400 ${
                       topic.is_local_favorite
                         ? 'text-amber-600 hover:text-amber-800'
-                        : 'text-gray-500 hover:text-amber-600'
+                        : topic.is_platform_favorite
+                          ? 'text-sky-600 hover:text-sky-800'
+                          : 'text-gray-500 hover:text-amber-600'
                     }`}
-                    title={topic.is_local_favorite
-                      ? '取消本地收藏（仅保存在本地数据库，与知识星球的收藏无关）'
-                      : '加入本地收藏（仅保存在本地数据库，与知识星球的收藏无关）'}
+                    title={
+                      topic.is_local_favorite
+                        ? '取消本地收藏（平台收藏不受影响）'
+                        : topic.is_platform_favorite
+                          ? '已在平台收藏；点击可额外加入本地收藏'
+                          : '加入本地收藏（仅保存在本地数据库）'
+                    }
                   >
-                    <Star className={`w-3 h-3 ${topic.is_local_favorite ? 'fill-amber-400' : ''}`} />
-                    {favoritePending ? '处理中' : (topic.is_local_favorite ? '取消本地收藏' : '本地收藏')}
+                    <Star className={`w-3 h-3 ${topic.is_local_favorite ? 'fill-amber-400' : topic.is_platform_favorite ? 'fill-sky-300' : ''}`} />
+                    {favoritePending
+                      ? '处理中'
+                      : topic.is_local_favorite
+                        ? '取消本地收藏'
+                        : topic.is_platform_favorite
+                          ? '平台已收藏'
+                          : '本地收藏'}
                   </button>
 
                   {/* 刷新按钮 */}
@@ -2501,15 +2667,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     {commentsToShow.map((comment: any) => (
                     <div key={comment.comment_id} className="bg-gray-50 rounded-lg p-2">
                       <div className="flex items-center gap-2 mb-1">
-                        <img
+                        <Avatar
                           src={apiClient.getProxyImageUrl(comment.owner.avatar_url, groupId.toString())}
-                          alt={comment.owner.name}
-                          loading="lazy"
-                          decoding="async"
-                          className="w-4 h-4 rounded-full object-cover block"
-                          onError={(e) => {
-                            e.currentTarget.src = '/default-avatar.png';
-                          }}
+                          name={comment.owner.name}
+                          className="h-4 w-4"
                         />
                         <span className="text-xs font-medium text-gray-700">
                           {comment.owner.name}
@@ -2551,15 +2712,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                             <div key={reply.comment_id} className="bg-white rounded p-2">
                               <div className="flex items-center gap-2 mb-1">
                                 {reply.owner && (
-                                  <img
+                                  <Avatar
                                     src={apiClient.getProxyImageUrl(reply.owner.avatar_url || '', groupId.toString())}
-                                    alt={reply.owner.name}
-                                    loading="lazy"
-                                    decoding="async"
-                                    className="w-3 h-3 rounded-full object-cover block"
-                                    onError={(e) => {
-                                      (e.currentTarget as HTMLImageElement).style.display = 'none';
-                                    }}
+                                    name={reply.owner.name}
+                                    className="h-3 w-3"
                                   />
                                 )}
                                 <span className="text-xs font-medium text-gray-600">
@@ -2811,8 +2967,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
               <section>
                 <div className="mb-3 flex items-center justify-between">
                   <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900"><ListFilter className="h-4 w-4" />浏览筛选</h3>
-                  {(selectedTag || localFavoriteFilter) && (
-                    <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => { setSelectedTag(null); setLocalFavoriteFilter(false); setCurrentPage(1); }}>重置</button>
+                  {(selectedTag || localFavoriteFilter || digestFilter) && (
+                    <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => { setSelectedTag(null); setLocalFavoriteFilter(false); setDigestFilter(false); setCurrentPage(1); }}>重置</button>
                   )}
                 </div>
                 <div className="relative mb-3 md:hidden">
@@ -2821,10 +2977,50 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                 </div>
                 <Button variant={localFavoriteFilter ? 'default' : 'outline'} size="sm" className="w-full justify-start" onClick={toggleLocalFavoriteFilter}>
                   <Star className={`h-4 w-4 ${localFavoriteFilter ? 'fill-current' : ''}`} />
-                  {localFavoriteFilter ? '查看全部话题' : '只看本地收藏'}
+                  {localFavoriteFilter ? '查看全部话题' : '只看收藏'}
                   <span className="ml-auto text-xs opacity-70">{localFavoriteCount}</span>
                 </Button>
-                <p className="mt-2 text-xs leading-5 text-slate-500">本地收藏仅保存在此设备，与平台收藏无关。</p>
+                <Button
+                  variant={digestFilter ? 'default' : 'outline'}
+                  size="sm"
+                  className="mt-2 w-full justify-start"
+                  onClick={toggleDigestFilter}
+                >
+                  <Sparkles className={`h-4 w-4 ${digestFilter ? 'fill-current' : ''}`} />
+                  {digestFilter ? '查看全部话题' : '只看精华主题'}
+                  <span className="ml-auto text-xs opacity-70">{digestCount}</span>
+                </Button>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <p className="text-xs leading-5 text-slate-500">
+                    收藏 = 本地收藏 ∪ 平台收藏
+                    {favoritePlatformCount > 0 ? `（平台 ${favoritePlatformCount} 条）` : ''}
+                  </p>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 shrink-0 px-2 text-xs text-blue-600"
+                    onClick={() => void handleSyncPlatformFavorites()}
+                    disabled={favoriteSyncing}
+                    title={favoriteLastSync ? `上次同步：${favoriteLastSync}` : '尚未同步平台收藏'}
+                  >
+                    {favoriteSyncing ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <RefreshCw className="mr-1 h-3 w-3" />}
+                    同步平台收藏
+                  </Button>
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <p className="text-xs leading-5 text-slate-500">精华由平台标记，需先采集才能看到</p>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 shrink-0 px-2 text-xs text-amber-600"
+                    onClick={() => void handleFetchDigests()}
+                    disabled={fetchingDigests}
+                    title="从平台拉取本群的精华主题"
+                  >
+                    {fetchingDigests ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
+                    {fetchingDigests ? '采集中' : '采集精华'}
+                  </Button>
+                </div>
               </section>
 
               <section className="border-t border-slate-200 pt-4">
@@ -2847,7 +3043,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                 </div>
                 <div className="flex items-center gap-2">
                   {accountSelf?.avatar_url ? (
-                    <img src={apiClient.getProxyImageUrl(accountSelf.avatar_url, groupId.toString())} alt="" className="h-5 w-5 rounded-full" />
+                    <Avatar
+                      src={apiClient.getProxyImageUrl(accountSelf.avatar_url, groupId.toString())}
+                      name={accountSelf?.name || groupAccount?.name || '默认账号'}
+                      className="h-5 w-5"
+                    />
                   ) : <span className="h-5 w-5 rounded-full bg-slate-200" />}
                   <span className="truncate text-slate-700">{accountSelf?.name || groupAccount?.name || '默认账号'}</span>
                 </div>
@@ -2948,7 +3148,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   </div>
                 ) : (
                   <>
-                    {/* 打印范围选择栏 */}
+                    {/* 导出范围选择栏 */}
                     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2">
                       <div className="text-xs text-gray-600">
                         {localFavoriteFilter && (
@@ -2958,7 +3158,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           </span>
                         )}
                         已选择 <span className="font-semibold text-blue-700">{selectedTopics.size}</span> 个话题
-                        <span className="ml-2 text-gray-400">可打印选中、最新前 N 个或全部话题</span>
+                        <span className="ml-2 text-gray-400">可导出选中、最新前 N 个或全部话题</span>
                       </div>
                       <div className="flex items-center gap-2">
                         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={selectAllCurrentTopics}>
@@ -2970,24 +3170,45 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                         <Dialog open={printDialogOpen} onOpenChange={setPrintDialogOpen}>
                           <DialogTrigger asChild>
                             <Button size="sm" className="h-7 text-xs">
-                              <Printer className="mr-1 h-3 w-3" />
-                              打印 PDF
+                              <FileText className="mr-1 h-3 w-3" />
+                              导出
                             </Button>
                           </DialogTrigger>
                           <DialogContent className="sm:max-w-[460px]">
                             <DialogHeader>
-                              <DialogTitle>打印话题为 PDF</DialogTitle>
+                              <DialogTitle>导出话题文档</DialogTitle>
                               <DialogDescription>
-                                选择打印范围；当前搜索词与标签筛选会同时生效。
-                                {localFavoriteFilter && '“只看本地收藏”不参与 PDF 范围计算，如需只打印收藏话题请在列表中勾选。'}
+                                选择导出格式与范围；当前搜索词与标签筛选会同时生效。
+                                {localFavoriteFilter && '“只看收藏”不参与范围计算，如需只导出收藏话题请在列表中勾选。'}
                               </DialogDescription>
                             </DialogHeader>
                             <div className="space-y-3 py-2">
+                              {/* 格式选择 */}
+                              <div className="space-y-2">
+                                <Label className="text-xs">导出格式</Label>
+                                <div className="grid grid-cols-2 gap-2">
+                                  {([['pdf', 'PDF', '纯文本，便于直接分享或打印'], ['docx', 'Word (.docx)', '可继续编辑，支持嵌入图片']] as const).map(([value, label, desc]) => (
+                                    <button
+                                      key={value}
+                                      type="button"
+                                      disabled={pdfExporting}
+                                      onClick={() => setExportFormat(value)}
+                                      className={`rounded-lg border p-2 text-left transition-colors disabled:opacity-50 ${
+                                        exportFormat === value ? 'border-blue-400 bg-blue-50' : 'border-gray-200 hover:bg-gray-50'
+                                      }`}
+                                    >
+                                      <div className="text-sm font-medium">{label}</div>
+                                      <div className="text-xs text-gray-500">{desc}</div>
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
                               <div className="space-y-2">
                                 {([
-                                  { value: 'selected', label: '打印选中话题', desc: `已选 ${selectedTopics.size} 个` },
-                                  { value: 'first', label: '打印最新前 N 个话题', desc: '按话题时间从新到旧' },
-                                  { value: 'all', label: '打印所有话题', desc: `当前群组约 ${groupStats?.topics_count ?? '全部'} 个` },
+                                  { value: 'selected', label: '导出选中话题', desc: `已选 ${selectedTopics.size} 个` },
+                                  { value: 'first', label: '导出最新前 N 个话题', desc: '按话题时间从新到旧' },
+                                  { value: 'all', label: '导出所有话题', desc: `当前群组约 ${groupStats?.topics_count ?? '全部'} 个` },
                                 ] as const).map((option) => (
                                   <label key={option.value} className="flex cursor-pointer items-start gap-2 rounded-lg border border-gray-200 p-2 text-sm hover:bg-gray-50">
                                     <input
@@ -3007,7 +3228,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
                               {pdfMode === 'first' && (
                                 <div className="space-y-2">
-                                  <label className="text-xs font-medium text-gray-700" htmlFor="pdf-first-count">打印数量</label>
+                                  <label className="text-xs font-medium text-gray-700" htmlFor="pdf-first-count">导出数量</label>
                                   <Input
                                     id="pdf-first-count"
                                     type="number"
@@ -3029,8 +3250,26 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                                 />
                                 包含话题下的回答/评论
                               </label>
+
+                              {/* 图片仅 Word 支持 */}
+                              <label
+                                className={`flex cursor-pointer items-center gap-2 text-sm ${exportFormat === 'docx' ? '' : 'opacity-50'}`}
+                                title={exportFormat === 'docx' ? '把话题图片嵌入 Word 文档' : 'PDF 暂不支持嵌入图片'}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={exportFormat === 'docx' && exportIncludeImages}
+                                  disabled={exportFormat !== 'docx'}
+                                  onChange={(e) => setExportIncludeImages(e.target.checked)}
+                                  className="h-4 w-4 accent-blue-600"
+                                />
+                                把话题中的图片一并导出（仅 Word）
+                              </label>
+
                               <p className="text-xs text-gray-500">
-                                PDF 使用本地已采集的文本内容生成；不包含远程图片与外链文章抓取。全部话题可能耗时较长。
+                                {exportFormat === 'docx'
+                                  ? 'Word 使用本地已采集内容生成；图片优先读取已入库的数据库图片，未入库的会临时下载。图片缺失不影响其余内容。'
+                                  : 'PDF 使用本地已采集的文本内容生成，不含图片与外链文章抓取。全部话题可能耗时较长。'}
                               </p>
                             </div>
                             <DialogFooter>
@@ -3042,7 +3281,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                                 disabled={pdfExporting || (pdfMode === 'selected' && selectedTopics.size === 0)}
                               >
                                 {pdfExporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-                                生成 PDF
+                                生成 {exportFormat === 'docx' ? 'Word' : 'PDF'}
                               </Button>
                             </DialogFooter>
                           </DialogContent>
@@ -3574,7 +3813,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
                     <section className="rounded-lg border border-red-200 bg-red-50/50 p-3">
                       <h3 className="text-sm font-semibold text-red-900">数据管理</h3>
-                      <p className="mt-1 text-xs leading-5 text-red-700/80">重置话题库不会删除已下载文件，但会移除本地浏览、收藏与打印基础数据。</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700/80">重置话题库不会删除已下载文件，但会移除本地浏览、收藏与导出基础数据。</p>
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button variant="outline" size="sm" className="mt-3 w-full border-red-200 bg-white text-red-600 hover:bg-red-50 hover:text-red-700" disabled={taskActionDisabled}>

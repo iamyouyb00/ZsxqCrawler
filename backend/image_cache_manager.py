@@ -9,11 +9,9 @@ import ipaddress
 import socket
 from urllib.parse import urljoin, urlsplit
 import requests
-import mimetypes
 from pathlib import Path
 from typing import Optional, Tuple
 from urllib.parse import urlparse
-import time
 
 from .image_blob_store import _guess_content_type, is_placeholder_image
 
@@ -370,7 +368,12 @@ class ImageCacheManager:
 
             cookie_provider = None
             if group_id and self.cookie_provider:
-                cookie_provider = lambda: self.cookie_provider(str(group_id))
+                provider = self.cookie_provider
+
+                def cookie_provider() -> "object":
+                    """延迟读取该群当前 Cookie，供图片下载复用。"""
+                    return provider(str(group_id))
+
             raw, content_type = download_image_bytes(
                 url,
                 timeout=timeout,

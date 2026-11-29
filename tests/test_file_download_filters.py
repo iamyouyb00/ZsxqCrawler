@@ -206,6 +206,8 @@ def test_file_stats_empty_database_returns_zero_counts(client):
         "downloaded": 0,
         "pending": 0,
         "failed": 0,
+        # skipped 单独暴露：它表示「本地已存在」，已计入 downloaded
+        "skipped": 0,
     }
     spawn.assert_not_called()
 

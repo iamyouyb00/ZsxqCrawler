@@ -10,10 +10,34 @@
 ## [未发布]
 
 ### 新增
+- 精华主题与必看专栏：社群详情页新增「只看精华主题」筛选（角标显示本地精华条数）与「采集精华」按钮，走平台 `topics?scope=digests` 逐页拉取（`digested=true` 随常规链路入库，按 `end_time` 翻页、单页不足 20 条即收敛、最多 200 页），平台对该 scope 间歇性返回 1059 时按页退避重试 5 次而不是整轮放弃；新增 `GET /api/groups/{id}/digests`（只读本地库）与 `POST /api/groups/{id}/digests/fetch`（后台任务），群统计新增 `digests_count`。专栏页新增「设置必看专栏」与「必看」筛选——实测平台 `/columns` 对 `scope=must_read` 与任意非法值返回相同全量结果（未知参数被忽略），因此必看只能做本机标记：专栏库幂等迁移出 `is_must_read` 列，重新采集走 upsert 只刷新元数据、保留标记，保存语义为整体覆盖（取消勾选即清除，未采集到的专栏计入 `missing`）；新增 `GET /api/groups/{id}/columns?must_read_only=true` 与 `POST /api/groups/{id}/columns/must-read`。端点、迁移与覆盖语义的回归测试见 `tests/test_digest_and_must_read_columns.py`（8 项）。实测某群精华 `digests_count=12`，用空库跑「采集精华」得到 12 条、逐页 1 页收敛，与平台计数一致；测试群图片入库 48/48 全部成功
 - 社群详情页商业版重构：接入 `ProductShell` 统一品牌蓝/Slate 设计令牌，旧三列布局改为「摘要指标 + 浏览筛选 + 六标签工作区（概览/话题/文件与图片/采集设置/统计/任务日志） + 右侧操作区」；顶部只保留返回社群管理、定时任务、搜索话题、刷新列表；右侧按「采集/下载/资源管理」组织——主按钮随本地数据状态切换「获取最新更新」与「首次完整归档」，次按钮「继续采集更早历史」，「更多采集方式」收拢按页数/按时间范围/补采疑似断层/指定话题，「更多下载方式」收拢按时间范围/按下载量/仅更新列表/重试失败/指定文件，图片入库、图片缓存、文件库与话题库重置集中进资源管理；同时为下载任务补齐 `status_filter`、`file_ids` 与 `collect_mode=none`（跳过列表收集）参数
 - 社群管理界面重排：顶部标题/筛选/刷新合并为一条工具栏；群组卡片封面改为紧凑 16:9、来源标签叠加在封面左上角，名称/群主/付费状态/话题数/存储占用分层展示，导出与删除操作统一收进卡片底部；网格列数调整为 1/2/3/4 列使卡片更清晰；移除与页面外壳重复的 `min-h-screen`/`container` 容器
 
 ### 修复
+- 采集/下载参数链路六项缺陷（按优先级逐条修复，均附回归测试 `tests/test_task_params_and_download_fixes.py` 16 项与 `frontend/tests/download-params.test.mjs` 4 项）：
+  1. **参数不落库**（P0）：`create_task()` 此前只记录 `type/description/group_id`，重启后无法回答「上次用的是 7 天还是 30 天」。新增 `backend/task_params_store.py` 与配置库 `task_params` 表（`task_id/task_type/group_id/group_ids/params_json/created_at`，UPSERT + 只保留最近 2000 条），`create_task()` 新增 `params` 参数并在锁外写库；全部采集/下载/导出/图片入库端点改为传 `params=request.model_dump()`。`GET /api/tasks/{id}` 在内存无记录时回落该表（`status` 由日志元数据兜底），任务历史接口新增 `has_params`，清理历史日志时同步删除参数行。实测创建下载任务后可在 `task_params` 表查到完整参数，清空 `current_tasks` 模拟重启仍能读回
+  2. **`skipped` 漏统计**（P0）：实测某群 831 个文件中 `completed 143 / failed 323 / skipped 365`，统计 SQL 只数 `completed/pending/failed`，导致三类之和 466 ≠ 总数 831。现在 `skipped` 计入 `downloaded` 并单独暴露 `skipped` 字段，实测三类之和已等于总数
+  3. **同一「文件已存在」两套状态**（P0）：单文件下载写 `completed`、批量下载写 `skipped`。批量路径改为与单文件一致写 `completed` 并补 `local_path`（`COALESCE(NULLIF(local_path,''), ?)`），消除口径分裂
+  4. **下载节流双重等待**（P1）：`download_file()` 成功时自己调用 `_apply_download_intervals()` 睡一次，调用方 `download_files_from_database` 再 `check_long_delay()+download_delay()` 睡第二次，实际等待翻倍。现删除内部休眠与 `_apply_download_intervals`，节流只由调用方执行一次；`files_per_batch` 并入 `check_long_delay()` 的触发判定（与 `long_delay_interval` 取较严者），不再被忽略
+  5. **「设置 → 下载器设置」对 Web 下载无效**（P1）：原实现只改内存单例、不写任何配置，重启即丢，且 `long_delay_min/max` 仅被 CLI 打印用到。现在下载节奏统一进入 `config.toml [crawl]`（新增 `download_interval_min/max`、`download_files_per_batch`，含范围校验与区间颠倒回退），`GET/POST /api/settings/downloader` 读写该段并同步常驻实例；`ZSXQFileDownloader.__init__` 在未显式传参时从配置回落，去掉 60/180/180/300 的硬编码兜底与「只传 min 才启用随机」的旧判断；补齐 `long_delay_min/max` 属性（原先 `adjust_settings` 引用未定义属性会抛 `AttributeError`）；社群详情页挂载时从后端同步这些值，避免页面硬编码 15/30/30/60 作为显式参数覆盖配置
+  6. **前端真值判断丢参数 + 非法时间静默降级**（P2）：`api.ts` 的 `if (timeRange.lastDays)` 等真值判断会丢掉 `0`/空串，且只判断 `downloadIntervalMin` 却连带上送 `long_sleep_interval_min/max`（只传一半时上限被 `JSON.stringify` 丢弃），全部改为 `!== undefined` 并按字段独立判断；`CrawlTimeRangeRequest` 增加 `startTime/endTime` 格式校验，非法格式直接 422 而不是静默退化成「最近 30 天」（后台线程也补了明确失败分支）
+- 每次点击群组都要先「加载群组请稍后」：社群详情页原先只靠 `GET /api/groups` 拿群信息，而该接口必须先做账号群组探测；Cookie 失效时一次探测要 1~10s，于是点进任何社群都先卡一段空白。现在改为**本地优先**：新增 `GET /api/groups/{id}/meta`（读 `group_meta.json` + 本地话题库，实测 **28ms**）与 `GET /api/groups?include_remote=false`（纯本地目录群，实测 **58ms**，不遍历目录统计占用），详情页与社群列表先渲染本地快照再异步补齐网络数据；本地快照已渲染时，网络侧失败只写日志、不再整页报错或无限重试。完整列表冷启动仍为 1611ms（2 个失效 Cookie 各一次探测），但界面不再等待它。同时社群管理页从详情页返回时（`focus`/`visibilitychange` 触发的周期刷新）不再整页切回「正在加载群组列表...」全屏 spinner，改为静默刷新；网络侧返回空列表或抛错时保留当前已渲染的卡片，避免「点进群再返回首页又白屏一次」
+- 话题列表上方「打印」与「打印 PDF」统一改为「导出」：话题卡片勾选框、范围选择栏、导出按钮与错误提示全部改写，`Printer` 图标换成 `FileText`；导出行为本身不变（仍可选 PDF / Word、选中/前 N/全部、是否含评论与图片），使用手册相关表述同步更新
+- 首页群组列表冷启动要等多次网络往返：`GET /api/groups` 与账号群组检测此前各自 `force_refresh` 探测同一个 Cookie，Cookie 失效时每个探测都要等 1~10s，多个账号再顺序累加（实测冷启动 3852ms）。现在两者共用 `_groups_fetch_cache` 的按 Cookie 分桶结果（成功 60s、失败负缓存 30s、`force_refresh` 直通、账号增删/重登时清空），同一 Cookie 只发一次请求；账号探测改为 `ThreadPoolExecutor` 并发（`ACCOUNT_DETECT_MAX_WORKERS`=4），结果仍按账号顺序合并以保持「同群归属靠前账号」的语义。同一失效账号场景下冷启动降至 1557ms（2 个失效 Cookie 各一次 1.5s 往返），热请求 38ms；新增 `tests/test_groups_fetch_cache.py`（7 项，覆盖缓存共用、失败负缓存、`force_refresh`/清空绕过、并发探测与归属顺序）
+- 账号识别误报「未知错误」且失效 Cookie 被当作可用：`fetch_groups_from_api` 在 `raise_for_status()` 处先抛错，同时失败分支只读 `error_message`，而官方 401 响应只给 `code`/`error`（无 `error_message`），于是把 `GET /v2/groups` 的失败一律显示成「API返回失败: 未知错误」，无法区分 Cookie 失效、风控与服务端异常。现在先解析响应体再判断状态码，错误信息按 `error_message → error → message → info.message` 依次回退并带上 `code`（实测失效 Cookie 输出 `code=401, Unauthorized`）。同时 `build_account_group_detection` 不再静默跳过失败账号，改为记录账号与原因并标记失效；`_fallback_cookie_from_accounts` 跳过这些失效账号并优先取最新账号，避免把过期登录态发给采集任务；`/api/groups` 的降级告警按「原因变化」去重（首页周期刷新不再刷屏），401/403 额外给出「重新登录」与「降低频率」的处理建议。新增 `tests/test_account_group_detect.py`（7 项，覆盖错误信息提取、失效账号隔离、降噪与恢复）
+- 旧版 `schedule.toml` 缺字段无法察觉：老版本写出的配置文件缺少后来新增的 `runs_per_window`、`keep_logs` 等键，读取时虽有默认值兜底，但磁盘上看不到该配置，用户无法判断是否生效。现在 `load_schedule_settings` 检测缺失键并回写一份完整配置（已有值原样保留、操作幂等），首次运行无配置文件时也直接生成完整版本；新增 `tests/test_schedule_config_backfill.py`（5 项，覆盖旧文件补全、幂等、缺失文件初始化、损坏文件回退、越界值收敛）
+- 安装器双击后窗口闪退（退出码 2、没有任何提示）：两处独立的 fail-closed 分支把「正常情况」误判成致命错误。①`assets/installer.nsh` 的 `customCheckAppRunning` 里，`${if} ${FileExists} "$ZsxqAppPath"` 块结束后直接落到 `zsxq_abort_upgrade:` 标签，于是**目标目录里没有应用 exe 时**（新装、旧目录被清理、注册表残留）立刻 `SetErrorLevel 2 / Quit`；②`scripts/patch-nsis.js` 给 `installUtil.nsh` 注入的 `DoesNotExist:` 分支用了 `SetErrors`，而它表示「没有旧卸载器文件可运行」（首次安装的常态），遗留的错误标志穿过 `Goto` 让 `handleUninstallResult` 的 `IfErrors` 走进 `SetErrorLevel 2 / Quit`。前者补 `Goto zsxq_running_check_done` 跳过中止标签，后者改为 `ClearErrors` 并把旧版注入的 `SetErrors` 幂等归一化。已用真实安装器覆盖 5 种注册表状态（全新/正常覆盖/旧目录已删/`InstallLocation` 为空/卸载器文件缺失）全部 `exit=0` 且落盘 81~82 个文件；新增 `installer.nsh` 源码级回归测试（已确认对缺陷版失败、对修复版通过），并修正 `patch-nsis.test.js` 中仍在断言 `IfErrors 0 +3` 的过时用例
+- 下载文件名可越出下载目录并互相覆盖：远端文件名（含 `content-disposition` 返回值）此前只做字符白名单过滤，`..` 能完整通过，`os.path.join(dir, '..')` 会把下载与 `.part` 临时文件写到下载目录之外；`CON`/`NUL`/`aux.txt` 等 Windows 保留名、以点或空格结尾、超长名字会直接 `OSError`；同一群内两个不同文件同名时先命中「已存在且大小一致」分支被误跳过，大小不同则互相覆盖。新增 `backend/download_paths.py` 统一「只取 basename + 白名单 + 保留名转义 + 首尾点空格清理 + 保留扩展名截断 + 真实路径越界校验」，下载器、单文件任务、状态查询共用同一套规则；同名冲突追加 `__<file_id>` 后缀；数据库已登记且仍在下载目录内的 `local_path` 优先沿用，升级后不会把已有文件当成缺失重新下载
+- 首页群组列表会长时间卡住整个后端：`GET /api/groups` 每次请求都 `force_refresh` 重新扫描目录，并对每个群 `os.walk` 整棵目录统计占用（图片 BLOB、视频、下载文件），且直接跑在事件循环上。现在目录索引按 `LOCAL_GROUPS_CACHE_TTL`（默认 15 秒）缓存、占用统计按 `GROUP_STORAGE_CACHE_TTL`（默认 60 秒）缓存，任务结束/删除群/重置数据时主动失效；同时把 87 个不含 `await` 的路由处理函数改为同步 `def`，由 FastAPI 线程池执行，SQLite 与文件 IO 不再阻塞事件循环（`get_groups`、`get_group_topics`、图片 BLOB/本地图片读取等）
+- 任务汇总行被误判为错误：`_infer_task_log_level` 按关键字猜级别，图片/话题入库的正常收尾行「已处理 50，入库 50，失败 0」含「失败」二字被写成 ERROR，错误日志文件与面板筛选因此混入成功任务。现在先抽取「失败/错误 N」的计数，只有数量大于 0 才判错误；`异常`、`❌`、`failed`、`error`、`traceback` 仍直接判错误，无计数的「失败」字样按错误处理，避免漏报
+- 长跑后任务状态与日志只增不减：`task_logs` 无上限累积、`current_tasks` 完成后从不清空，配合内存日志窗口会让 SSE 与日志入口一起变慢。现在单任务内存日志保留尾部 `TASK_LOG_MEMORY_LIMIT`（默认 2000 条，完整日志仍落盘），裁剪偏移记录在 `task_log_offsets` 中以保证 SSE 事件序号连续；终态任务只保留最近 `MAX_RETAINED_FINISHED_TASKS`（默认 200）条，历史日志仍按磁盘恢复；启动恢复也只载入每个任务最后 2000 条并保留真实总条数
+- 群组到期状态静默失效：`get_groups` 里用 `datetime.fromisoformat(...) - datetime.now(timezone.utc)`，接口返回不带时区的时间时抛 `TypeError`，被 `except Exception: pass` 吞掉，`status` 永远是 `None`，卡片上的「即将到期/已过期」不再出现。现在 naive 时间统一按 UTC 解释，只捕获 `TypeError`/`ValueError` 并写 `log_warning`，便于定位
+- 构建不可复现：`pyproject.toml` 未声明 `certifi`/`starlette`/`httpx`，测试与静态检查工具全装在本机全局 site-packages（`.venv` 开启了 `include-system-site-packages`），干净机器上跑不了 `pytest`、`ruff`；后端打包脚本也不跑任何后端测试。现在补齐运行时与 `[dependency-groups] dev`（pytest/pytest-asyncio/pytest-cov/ruff/mypy/pyinstaller/httpx）并写入 `[tool.pytest.ini_options]`、`[tool.ruff]`、`[tool.mypy]`；`scripts/build-backend.{sh,bat}` 在打包前执行 `pytest tests -q` 与 `ruff check .`；`fastapi/starlette/pydantic` 加上上界，避免一次 `uv lock` 顺带升到未验证的大版本
+- 仓库卫生：`.gitignore` 补 `.coverage*`、`.ruff_cache/`、`.mypy_cache/`、`.pytest_cache/`、`opencode.json(c)`、`.env`；移除已失效的 `frontend/tailwind.config.js`（Tailwind v4 只用 `@theme`，`components.json` 里 `config` 为空，该文件不再被读取）
+- 应用内使用手册：新增 `/manual` 页面（`frontend/src/lib/manual-content.ts` 为内容源、`frontend/src/components/ManualPageShell.tsx` 渲染），共 14 章，覆盖安装、账号配置、七个导航入口、社群详情六标签、五种采集模式、文件下载与节奏、图片入库、定时采集、导入导出、采集参数范围、数据目录与备份、MCP、桌面菜单与托盘、常见故障。入口有三处：左侧导航「使用手册」、页脚链接、原生菜单 `Help → 使用手册`。页面随 Next.js 静态导出进入 `frontend/out/manual/`，再由 `electron-builder.yml` 的 `frontend/out/**/*` 打包进 `app.asar`，因此**离线可用且随 exe 分发**（已实测从 `dist/win-unpacked/resources/app.asar` 提取出 `frontend/out/manual/index.html` 且正文完整）。同步把 `/manual` 加入 `electron/security.js` 的路由白名单与 `electron/preload.js` 的 `onNavigate` 过滤，并补充 `electron/security.test.js` 断言（含 `?query` 被拒绝的用例）；新增 `docs/使用手册.md` 作为可版本化的目录索引与维护说明
+- 话题导出支持 Word(.docx) 与图片内嵌：新增 `backend/zsxq_docx_exporter.py`（`build_topics_docx`），「打印 PDF」入口升级为「导出话题文档」，可选择 **PDF / Word(.docx)** 两种格式。Word 可把话题正文、问答、评论与图片一并写入同一份文档，单文件离线可读。图片解析走新增的 `_topic_image_bytes_resolver`：**优先读三库（话题/文件/专栏）的 SQLite BLOB**，未入库时才回退远程下载并复用 `image_cache_manager` 的本地缓存——既不受平台图片签名过期影响，也避免和采集任务重复下载。图片缺失或格式损坏只跳过该图，不影响其余内容；PDF 路径保持原有纯文本行为不变。`TopicsPdfExportRequest` 新增 `format`（`pdf`/`docx`）与 `include_images` 字段，两个导出端点（同步 + 后台任务）共用 `_build_export_document` 以避免两份循环逻辑漂移；任务结果新增 `format` 键，下载端点按扩展名返回正确的 `media_type`。新增 `python-docx>=1.1.0` 依赖与 `tests/test_docx_export.py`（10 项，覆盖 BLOB 优先、远程回退、图片损坏容错、无图模式、格式路由）
+- `.venv` 未与全局 site-packages 隔离：该环境由 `virtualenv` 创建且 `pyvenv.cfg` 写着 `include-system-site-packages = true`，于是本机全局装的 `pandas`/`PySide6`/`cantools`/`ida-pro-mcp` 等无关包混进 `sys.path`——`sys.path` 里出现两条 site-packages，`import tomli` 实际命中的是全局包（`.venv` 自己并没有），本机全绿的测试在干净机器上会装不上。已把该开关改为 `false`（`python -m venv --clear` 与 `uv venv` 默认都是 `false`，已实测）；并新增 `tests/test_env_isolation.py` 三条守卫（`site.ENABLE_USER_SITE` 必须为 `False`、`sys.path` 只能有一条 site-packages、`pyvenv.cfg` 不得含 `include-system-site-packages = true`），注入全局包时可复现失败。`docs/开发指南.md` 增加「4.0 虚拟环境」小节，说明推荐用 `uv venv` 创建、以及如何自检与修好被污染的环境；核对 `.venv` 现有 47 个包与 `uv.lock` 完全一致，无 lock 之外的残留
 - 社群详情页响应式错位：六标签工作区标签栏原用 `inline-flex` 基类，Tailwind 中 `inline-flex` 排在 `grid` 之后生效，导致窄屏 390px 下六个标签挤在一行、文字互相重叠；`TabsList` 基类改为 `flex` 并把标签网格设为窄屏 3 列、`2xl` 起 6 列，中等宽度顶栏动作区改为可换行，实测 390/768/900/1024/1280/1440/1536/1600 宽度均无横向溢出、无标签重叠、无文字裁切
 - 空文件库统计接口 404：群组尚未建立文件数据库时 `GET /api/files/stats/{groupId}` 直接抛 404，社群详情页「文件记录/已下载/待下载」加载报错；改为返回 `database_stats: {}` 与全 0 的 `download_stats`，前端按 0 展示
 - 保存采集设置等读请求被图片入库冻住：三库默认 `journal_mode=delete`，图片入库批量写大 BLOB 时独占锁，把事件循环上的话题详情等读请求冻结 6~16 秒，保存设置在界面上一路转圈；现统一 `PRAGMA journal_mode=WAL` + `busy_timeout=5000`（`tune_sqlite_conn`，三库初始化与 `migrate_images_columns` 时生效，WAL 持久化在库文件上），实测写入 200×256KB BLOB 期间读请求零阻塞；前端采集设置读写加 20 秒超时，后端无响应时明确报错而不是无限转圈
@@ -41,8 +65,6 @@
 - 控制台导航重构：修复新版"快速采集"与"社群管理"死链问题；快速采集改为内联社群选择并直接调用采集 API；新增 `/groups` 社群管理列表页与 `/group` 单群详情页；`/` 重定向到 `/console` 并删除旧版工作台组件（CrawlPanel/FilePanel/DataPanel/ConfigPanel）；账号页改用商业版外壳；Electron 启动直达 `/console`
 - 话题内容本地化展示：修复雪花图 ID 精度丢失导致已入库图片无法显示的问题（后端 image_id 统一转字符串、前端禁止 Number 转换）；图片展示改为仅使用数据库已入库 BLOB，未入库显示占位而不再回退远程代理；新增问答图片入库与归属类型（owner_type）隔离，问答话题的提问/回答图片可正常展示；修复评论图片导入使用 INSERT OR REPLACE 抹掉已入库 BLOB 的问题；专栏文章图片列表改用本地 BLOB 展示
 - 定时采集认证失败处理：HTTP 401/403 立即中止任务而不再无意义重试 10 次；失败任务不再被误标为「完成」并计入成功次数；失败后回滚本时段计数、保留重试机会；定时任务强制刷新账号检测缓存，避免启动时 DNS 故障留下失效 Cookie 映射；手动触发不再污染定时统计；误导性的「停止获取」文案改为明确的认证失败提示
-
-### 新增
 - 任务时间与历史日志：任务新增 started_at 字段，概览页「最近任务」展示真实开始时间（回退到创建时间）；任务面板新增「历史日志」入口，可查看已完成/失败/停止任务的完整历史日志，并提供「清除历史日志」选项（保留运行中/等待中任务的日志）
 - 任务列表增强：展示任务所属社群（单群显示群名、多群显示汇总文案）；新增暂停/继续/停止操作图标，运行中任务点击图标可暂停并在检查点阻塞等待，暂停后再次点击可继续执行，图标随状态切换；后端引入 task_pause_events 实现真实暂停/继续 API
 - 数据目录一键打开：侧边栏与数据中心页的「数据目录」改为可点击入口，复用 Electron `openLocalDatabaseFolder` 用资源管理器打开 `output/databases` 子目录
@@ -61,7 +83,7 @@
 - 新增 `packaged_path.py` 打包路径适配模块，支持 `ZSXQ_DATA_DIR` 数据目录
 - 新增 Electron 主进程 (`electron/main.js`) 与本地静态文件服务
 - 新增 `DESKTOP_APP.md` 桌面应用用户文档
-- 新增软件架构设计文档和需求规格说明书
+- 新增软件架构设计文档和需求规格说明书（现已合并进 `docs/开发指南.md`）
 - 新增 `scripts/export_output_package.py`，可将现有 `output/` 打包为带 `manifest.json` 的可导入 ZIP
 - 补充导出/导入包格式、manifest 字段、手工打包和冲突处理文档
 - **定时采集 + 下载**：新增 `backend/schedule_manager.py` 常驻调度器，可在每天的多个时间段内按随机分钟间隔自动采集并下载；支持跨午夜时间段、随机间隔最小/最大值、按星球选择、采集/下载动作勾选，配置独立存放于数据目录 `schedule.toml`
@@ -84,6 +106,9 @@
 - API 客户端支持打包模式动态获取后端端口（每次请求动态解析，避免旧端口竞态）
 - 后端路径管理、日志路径、数据库路径适配打包环境
 - **安装版数据目录改为 exe 所在安装目录**（与绿色版一致），不再使用 `%APPDATA%\zsxq-crawler-desktop`；安装目录不可写时自动回退到 userData
+  > 后续已调整：当前实现（`electron/main.js` 的 `getDataDir()`）为绿色版用
+  > `PORTABLE_EXECUTABLE_DIR`、安装版用 Electron `userData`，避免向安装目录
+  > （可能位于 `Program Files`）写用户数据。以代码为准。
 - 安装版升级时自动将旧 userData 数据复制到新目录（保留旧目录作为备份）
 - 新增英文原生菜单栏（File / Edit / View / Window / Help），`File → Open Local Database Folder`（`Ctrl+Shift+D`）可用系统文件管理器打开本地数据库目录
 - 新增系统托盘支持：点击窗口最小化按钮后窗口隐藏到右下角托盘、任务栏不显示图标；单击托盘图标或右键菜单 `Show Window` 恢复窗口（并恢复任务栏图标），`Quit` 退出应用
@@ -91,8 +116,6 @@
 - 导出压缩统一使用内置 `zipfile.ZIP_DEFLATED`，manifest 增加 `compression` 标识，不依赖外部压缩软件
 - 专栏设置项「缓存图片」更名为「下载图片」，后端兼容旧字段 `cacheImages`
 - 统一导入/导出图标语义：导入向下箭头、导出向上箭头
-
-### 修复
 - 修复 Windows 安装器未明确阻止在应用/后端仍运行时安装的问题：新增 NSIS 自定义检测，发现 `知识星球数据采集器.exe` 或 `zsxq-backend.exe` 仍运行时弹窗提示并中止安装
 - 修复定时启用状态重启后需手动重新启用、运行状态在首个调度周期前显示「已停止」的问题
 - 修复定时任务状态接口返回采集日志时因深拷贝退化为普通字典导致的 500 错误
@@ -108,6 +131,10 @@
 - 修复导入解析器不识别 `selected_groups` 导出类型导致 400 的问题
 - 修复大数据包在前端文件选择后无响应、无提示的问题
 - 导入预览/失败改为持久错误展示，成功后自动刷新并打开导入报告
+
+### 变更
+- 文档精简合并：`docs/` 由 14 份收敛为 6 份，删除同一批「初稿」骨架中的重复内容。`docs/软件架构设计文档.md`、`docs/软件需求规格说明书.md`、`docs/扩展指南.md` 的有效内容并入 `docs/开发指南.md`（架构分层、数据模型、目录布局、接口分类、扩展做法）；`docs/商业版UI重构与授权预留方案.md`、`docs/商业版品牌设计规范.md`、`docs/商业版高保真视觉稿规范.md`、`docs/闭源商业分发边界说明.md`、`docs/依赖授权审计清单.md`、`docs/开源许可证合规审查报告.md` 合并为 `docs/商业与合规.md`。`docs/维护手册.md` 与 `docs/使用手册.md` 保留并补齐导航，`CONTRIBUTING.md` 的过时命令与文档指引同步更新。同时按代码实况校正：安装版数据目录为 Electron `userData`（非安装目录）、导入报告位于 `output/logs/imports/`、版本与环境变量清单、`GET/POST /api/settings/{crawl,crawler,downloader}` 路由、技术栈实际版本（Electron 45.5.0 / Next.js 16.4.6 / Tailwind v4）。法务文件 `docs/THIRD_PARTY_NOTICES.md`、`docs/COMMERCIAL_LICENSE.md` 保持独立、不改名（由 `extraResources` 随包分发），并为新增的 `python-docx` 补上许可声明
+- 构建残留清理：删除 `dist/output`（含导入时自动生成的 6 GB `import_backups` 快照）、`dist/win-unpacked`、`dist/cache`、`dist` 下的 `P_*.txt` / `ZSXQ_PROBE*.txt` 探针文件、`cache/images`、`build/` 与各缓存目录，释放约 7.9 GB；保留安装包与绿色版 exe
 
 ---
 

@@ -3,15 +3,14 @@
 
 import os
 import re
-import sys
 from typing import Dict, Any
 
 # 导入打包路径适配器
 try:
-    from .packaged_path import get_data_dir, get_project_root, is_packaged
+    from .packaged_path import get_data_dir, get_project_root
 except ImportError:
     # 直接运行时的回退
-    from packaged_path import get_data_dir, get_project_root, is_packaged
+    from packaged_path import get_data_dir, get_project_root
 
 _DEFAULT_CONFIG_TOML = """# 知识星球数据采集器配置文件
 # 首次启动自动生成；请按需修改
@@ -138,7 +137,6 @@ class DatabasePathManager:
     
     def list_group_databases(self, group_id: str) -> Dict[str, str]:
         """列出指定群组的所有数据库文件"""
-        group_dir = self.get_group_dir(group_id)
         databases = {}
         
         # 话题数据库

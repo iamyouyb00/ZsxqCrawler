@@ -11,8 +11,8 @@ import os
 import random
 import threading
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, time, timedelta
-from typing import Any, Callable, Dict, List, Optional
+from datetime import date, datetime, time, timedelta
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # 面板最多展示的采集日志条数（超出后丢弃最旧的，防止文件无限增长）
 MAX_RUN_LOGS = 100
@@ -54,6 +54,9 @@ class ScheduleSettings:
     run_download: bool = True
     keep_logs: bool = True
     runs_per_window: int = 1
+    # 启动时补跑错过的时段：应用长期关闭后重新打开，若当天已错过的时间段
+    # 尚未执行过，则立即补一次，而不是等下一个窗口。
+    catch_up_missed_windows: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -86,6 +89,9 @@ class ScheduleStatus:
     session_runs: int = 0
     session_done: bool = False
     session_skipped: bool = False
+    # 启动补跑：记录本次启动补跑了哪些时段（供前端提示与排障）
+    catch_up_windows: List[str] = field(default_factory=list)
+    catch_up_pending: bool = False
     logs: List[RunLog] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -175,13 +181,21 @@ def save_run_history(data: Dict[str, Any]) -> None:
 def load_schedule_settings() -> ScheduleSettings:
     path = get_schedule_config_path()
     if not os.path.isfile(path):
-        return ScheduleSettings()
+        settings = ScheduleSettings()
+        # 首次运行时直接落盘一份完整配置，避免出现「文件存在但缺字段」的半成品
+        try:
+            save_schedule_settings(settings)
+        except Exception:
+            pass
+        return settings
     try:
         with open(path, "rb") as fh:
             raw = tomllib.load(fh)
     except Exception:
         return ScheduleSettings()
     section = raw.get("schedule") or {}
+    if not isinstance(section, dict):
+        section = {}
 
     windows: List[TimeWindow] = []
     for item in section.get("windows") or []:
@@ -211,7 +225,7 @@ def load_schedule_settings() -> ScheduleSettings:
     if isinstance(group_ids, str):
         group_ids = [group_ids]
 
-    return ScheduleSettings(
+    settings = ScheduleSettings(
         enabled=as_bool("enabled", False),
         windows=windows,
         interval_min=as_int("interval_min", 5),
@@ -221,7 +235,33 @@ def load_schedule_settings() -> ScheduleSettings:
         run_download=as_bool("run_download", True),
         keep_logs=as_bool("keep_logs", True),
         runs_per_window=max(1, as_int("runs_per_window", 1)),
+        catch_up_missed_windows=as_bool("catch_up_missed_windows", True),
     )
+
+    # 老版本写出的 schedule.toml 会缺少后来新增的字段（例如 runs_per_window），
+    # 读取时虽有默认值兜底，但文件里看不到该配置，用户也没法判断「到底生效了没」。
+    # 这里检测缺失键并回写一份完整配置，让磁盘内容与默认行为保持一致。
+    missing = _missing_schedule_keys(section)
+    if missing:
+        try:
+            save_schedule_settings(settings)
+        except Exception as exc:
+            # 回写失败不影响本次读取结果，只记录原因
+            print(f"⚠️ 补全 schedule.toml 失败: {exc}")
+
+    return settings
+
+
+# schedule.toml 中应出现的全部标量键（windows 单独处理）
+_SCHEDULE_SCALAR_KEYS = (
+    "enabled", "interval_min", "interval_max", "run_crawl", "run_download",
+    "keep_logs", "runs_per_window", "catch_up_missed_windows", "group_ids",
+)
+
+
+def _missing_schedule_keys(section: Dict[str, Any]) -> List[str]:
+    """返回 schedule.toml 中缺失的键名（不含 windows）。"""
+    return [key for key in _SCHEDULE_SCALAR_KEYS if key not in section]
 
 
 def save_schedule_settings(settings: ScheduleSettings) -> None:
@@ -241,6 +281,7 @@ def save_schedule_settings(settings: ScheduleSettings) -> None:
         f"run_download = {'true' if settings.run_download else 'false'}",
         f"keep_logs = {'true' if settings.keep_logs else 'false'}",
         f"runs_per_window = {max(1, settings.runs_per_window)}",
+        f"catch_up_missed_windows = {'true' if settings.catch_up_missed_windows else 'false'}",
         "group_ids = [" + ", ".join(f'"{_escape_toml_string(str(g))}"' for g in settings.group_ids) + "]",
         "",
     ]
@@ -294,9 +335,13 @@ class ScheduleManager:
         self._stop_event: Optional[Any] = None
         self._next_run_by_window: Dict[str, datetime] = {}
         self._active_session_key: Optional[str] = None
+        # 本次进程内已经触发过的时段实例（含启动补跑），用于避免重复补跑
+        self._fired_sessions: set = set()
         # 已记录过“跳过”的时段实例，避免短间隔重试时刷屏采集日志
         self._skip_logged_sessions: set = set()
         self._runs_date = datetime.now().date()
+        # 启动补跑只做一次：进程生命周期内不再重复补
+        self._catch_up_done = False
 
     def settings(self) -> ScheduleSettings:
         with self._lock:
@@ -310,6 +355,7 @@ class ScheduleManager:
                 run_download=self._settings.run_download,
                 keep_logs=self._settings.keep_logs,
                 runs_per_window=self._settings.runs_per_window,
+                catch_up_missed_windows=self._settings.catch_up_missed_windows,
             )
 
     def status(self) -> ScheduleStatus:
@@ -325,6 +371,8 @@ class ScheduleManager:
                 session_runs=self._status.session_runs,
                 session_done=self._status.session_done,
                 session_skipped=self._status.session_skipped,
+                catch_up_windows=list(self._status.catch_up_windows),
+                catch_up_pending=self._status.catch_up_pending,
                 logs=[RunLog(**asdict(log)) for log in self._status.logs],
             )
 
@@ -418,6 +466,63 @@ class ScheduleManager:
             day = day - timedelta(days=1)
         return f"{window.start}-{window.end}@{day.isoformat()}"
 
+    def _window_bounds(self, window: TimeWindow, day: date) -> Optional[Tuple[datetime, datetime]]:
+        """返回该时段在指定日期的 (开始, 结束) 绝对时间；跨午夜时结束落在次日。"""
+        start = _parse_hhmm(window.start)
+        end = _parse_hhmm(window.end)
+        if not start or not end:
+            return None
+        begin = datetime.combine(day, start)
+        finish = datetime.combine(day, end)
+        if finish <= begin:
+            # 跨午夜：结束时间推到次日（start == end 视为整段 24 小时）
+            finish += timedelta(days=1)
+        return begin, finish
+
+    def _missed_sessions(
+        self, settings: ScheduleSettings, now: datetime
+    ) -> List[Tuple[TimeWindow, str, datetime, datetime]]:
+        """找出“今天已经开始且已经整体结束、但从未执行过”的时段实例。
+
+        返回 (window, session_key, 开始时间, 结束时间)。
+
+        只判断“今天”的时段实例：
+        - 跨午夜时段（如 22:00-06:00）在凌晨属于昨天的实例，此时它仍在进行中
+          （结束时间 > now），不会被当成错过；到了晚上 22:00 之后是今天的新实例，
+          同样还没结束。因此不需要额外回看昨天，也就不会把昨天的时段重复补跑。
+        - 尚未开始的时段（开始时间 > now）不算错过，它会在到达时由常规调度处理。
+        """
+        if not settings.catch_up_missed_windows:
+            return []
+        missed: List[Tuple[TimeWindow, str, datetime, datetime]] = []
+        today = now.date()
+        for raw in settings.windows:
+            window = raw.normalized()
+            bounds = self._window_bounds(window, today)
+            if not bounds:
+                continue
+            begin, finish = bounds
+            if begin > now or finish > now:
+                # 尚未开始，或仍在进行中：交给常规调度在时段内处理
+                continue
+            session_key = f"{window.start}-{window.end}@{today.isoformat()}"
+            if session_key in self._skipped_sessions:
+                # 用户已手动停止该时段（当日），不补跑
+                continue
+            missed.append((window, session_key, begin, finish))
+        # 按结束时间升序补跑，保证“先错过的先补”
+        missed.sort(key=lambda item: item[3])
+        return missed
+
+    def _is_session_recorded_locked(self, session_key: str) -> bool:
+        """本次进程内该时段实例是否已触发过（或已被手动跳过）。调用方需持有 self._lock。"""
+        return session_key in self._fired_sessions or session_key in self._skipped_sessions
+
+    def mark_session_fired(self, session_key: str) -> None:
+        """外部（任务完成回调）确认某时段实例已执行，补跑逻辑不再重复处理。"""
+        with self._lock:
+            self._fired_sessions.add(session_key)
+
     def _random_delay(self) -> timedelta:
         minimum = max(1, self._settings.interval_min)
         maximum = max(minimum, self._settings.interval_max)
@@ -478,7 +583,19 @@ class ScheduleManager:
                     item for item in self._skip_logged_sessions
                     if any(item.endswith(f"@{day}") for day in keep_days)
                 }
+                self._fired_sessions = {
+                    item for item in self._fired_sessions
+                    if any(item.endswith(f"@{day}") for day in keep_days)
+                }
+                # 跨天后重新允许一次补跑，覆盖“应用连续运行但某时段整天未触发”
+                self._catch_up_done = False
+                self._status.catch_up_windows = []
                 self._persist_history_locked()
+
+        # 启动补跑：进程启动时（以及跨天后）把“今天已整体过去、且从未执行过”的
+        # 时段补跑一次。否则应用在 21:02 启动、而窗口是 08:00-09:00 时，
+        # 会整天一次都不采集。
+        await self._catch_up_missed(settings, now)
 
         window = self._current_window(now)
         if not window:
@@ -524,7 +641,7 @@ class ScheduleManager:
             self._status.next_run_at = None if should_fire else next_run.isoformat(timespec="seconds")
 
         if should_fire:
-            status = await self._fire(settings, key, now)
+            status = await self._fire(settings, key, now, session_key)
             with self._lock:
                 if status == "started":
                     # 成功启动一次采集：累计本时段次数，未达配置次数则重新随机排期继续
@@ -546,11 +663,76 @@ class ScheduleManager:
                     self._next_run_by_window.pop(session_key, None)
                     self._status.next_run_at = None
 
-    async def _fire(self, settings: ScheduleSettings, window_key: str, now: datetime) -> str:
+    async def _catch_up_missed(self, settings: ScheduleSettings, now: datetime) -> None:
+        """补跑今天已彻底过去、且尚未执行过的时段。
+
+        只在进程生命周期内做一次（``_catch_up_done``），避免每 20 秒评估时重复补跑；
+        跨天后会重新允许补跑，覆盖“应用跨天持续运行但某时段整天没触发”的情况。
+        每个时段实例是否已执行由 ``_fired_sessions``（进程内）与
+        ``_skipped_sessions``（用户手动停止）共同判断。
+        """
+        if not settings.catch_up_missed_windows:
+            return
+        with self._lock:
+            if self._catch_up_done:
+                return
+            self._catch_up_done = True
+            self._status.catch_up_pending = False
+
+        missed = self._missed_sessions(settings, now)
+        if not missed:
+            return
+
+        # 逐个补跑：同一时刻只补一个时段，避免同时起多个采集任务争抢群锁。
+        # 若已有活跃任务，本次补跑放弃（由该时段后续的常规调度兜底）。
+        for window, session_key, begin, finish in missed:
+            with self._lock:
+                if self._is_session_recorded_locked(session_key):
+                    continue
+            label = f"{window.start}-{window.end}"
+            self._log(
+                f"⏰ 补跑错过的时段：{label}（原定 {begin.strftime('%H:%M')} 已结束），现在补采一次"
+            )
+            status = await self._fire(settings, label, now, session_key)
+            with self._lock:
+                if status == "started":
+                    self._fired_sessions.add(session_key)
+                    self._status.catch_up_windows.append(
+                        f"{label}@{begin.date().isoformat()}"
+                    )
+                    self._status.last_message = f"已补跑错过的时段 {label}"
+                elif status == "skipped":
+                    # 有活跃任务/无可用群组：不标记已执行，留待下次评估重试
+                    self._status.catch_up_pending = True
+                else:
+                    # 触发异常：同样不标记，交给后续重试
+                    self._status.catch_up_pending = True
+            if status == "started":
+                # 一次补跑就够了，其余错过的时段在下一轮评估里继续补
+                break
+
+        if self._status.catch_up_windows:
+            with self._lock:
+                self._append_log_locked(
+                    RunLog(
+                        at=now.isoformat(timespec="seconds"),
+                        window="启动补跑",
+                        result="已补跑错过的时段：" + "、".join(self._status.catch_up_windows),
+                    )
+                )
+                self._persist_history_locked()
+
+    async def _fire(
+        self,
+        settings: ScheduleSettings,
+        window_key: str,
+        now: datetime,
+        session_key: str = "",
+    ) -> str:
         """触发一次采集；返回 started / skipped / failed 供调用方决定后续排期。"""
         self._log(f"⏰ 定时触发：{window_key}，间隔范围 {settings.interval_min}-{settings.interval_max} 分钟")
         try:
-            result = self._trigger(settings, window_key)
+            result = self._trigger(settings, window_key, session_key)
             if hasattr(result, "__await__"):
                 result = await result
             reason = ""
@@ -632,6 +814,7 @@ class ScheduleManager:
         result: str = "",
         lines: Optional[List[str]] = None,
         empty_run: bool = False,
+        session_key: str = "",
     ) -> None:
         """任务执行完成回调。
 
@@ -640,6 +823,10 @@ class ScheduleManager:
         清除排期让调度器按随机间隔继续重试，直到窗口结束。
         失败：回滚本时段计数并保留重试机会。
         """
+        if session_key:
+            # 该时段实例已有执行结果：启动补跑不应再重复补跑它
+            with self._lock:
+                self._fired_sessions.add(session_key)
         if success:
             self.mark_run(window=window, result=result, lines=lines)
         else:

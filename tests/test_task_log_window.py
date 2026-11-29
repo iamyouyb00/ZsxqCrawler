@@ -1,0 +1,139 @@
+# -*- coding: utf-8 -*-
+"""任务日志内存窗口与任务回收的回归测试。"""
+
+import asyncio
+import importlib
+import os
+from datetime import datetime, timedelta
+
+import pytest
+from starlette.requests import Request
+
+
+@pytest.fixture(scope="module")
+def backend_main(tmp_path_factory):
+    data_dir = tmp_path_factory.mktemp("task_log_window")
+    old_data = os.environ.get("ZSXQ_DATA_DIR")
+    old_logs = os.environ.get("ZSXQ_LOG_DIR")
+    os.environ["ZSXQ_DATA_DIR"] = str(data_dir)
+    os.environ["ZSXQ_LOG_DIR"] = str(data_dir / "logs")
+    try:
+        module = importlib.import_module("backend.main")
+        module.TASK_LOG_MEMORY_LIMIT = 5
+        return module
+    finally:
+        if old_data is None:
+            os.environ.pop("ZSXQ_DATA_DIR", None)
+        else:
+            os.environ["ZSXQ_DATA_DIR"] = old_data
+        if old_logs is None:
+            os.environ.pop("ZSXQ_LOG_DIR", None)
+        else:
+            os.environ["ZSXQ_LOG_DIR"] = old_logs
+
+
+def _reset(module, task_id):
+    with module.task_state_lock:
+        module.current_tasks.pop(task_id, None)
+        module.task_logs.pop(task_id, None)
+        module.task_log_offsets.pop(task_id, None)
+        module.task_log_sequences.pop(task_id, None)
+
+
+def test_memory_window_keeps_tail_and_tracks_offset(backend_main):
+    task_id = "window-test"
+    try:
+        for index in range(12):
+            backend_main.add_task_log(task_id, f"line-{index}")
+        with backend_main.task_state_lock:
+            logs, offset = backend_main._log_absolute_range(task_id)
+        assert len(logs) <= backend_main.TASK_LOG_MEMORY_LIMIT
+        assert offset == 12 - len(logs)
+        # 最后一条仍在窗口内，最老的已被裁剪
+        assert logs[-1].endswith("line-11")
+        assert not any("line-0]" in item for item in logs)
+        # 绝对序号仍等于累计写入条数
+        assert backend_main.task_log_sequences[task_id] == 12
+    finally:
+        _reset(backend_main, task_id)
+
+
+def test_stream_uses_absolute_sequence_after_trimming(backend_main, monkeypatch):
+    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    task_id = "stream-window-test"
+    try:
+        for index in range(12):
+            backend_main.add_task_log(task_id, f"line-{index}")
+        with backend_main.task_state_lock:
+            backend_main.current_tasks[task_id] = {"status": "completed", "message": "done"}
+
+        request = Request(
+            {"type": "http", "method": "GET", "path": "/", "headers": [(b"last-event-id", b"0")]}
+        )
+
+        async def consume():
+            response = await backend_main.stream_task_logs(task_id, request)
+            return "".join([chunk async for chunk in response.body_iterator])
+
+        body = asyncio.run(consume())
+        # 只推送内存窗口内的日志，事件 ID 使用绝对序号（不重复、不回到 1）
+        assert "line-0]" not in body
+        assert "line-11" in body
+        assert "id: 12" in body
+    finally:
+        _reset(backend_main, task_id)
+
+
+def test_expired_task_states_are_retired(backend_main, monkeypatch):
+    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(backend_main, "MAX_RETAINED_FINISHED_TASKS", 3)
+    created = []
+    try:
+        for index in range(6):
+            task_id = f"retire-{index}"
+            created.append(task_id)
+            with backend_main.task_state_lock:
+                backend_main.current_tasks[task_id] = {
+                    "task_id": task_id,
+                    "status": "completed",
+                    "message": "done",
+                    "created_at": datetime(2026, 1, 1) + timedelta(minutes=index),
+                    "updated_at": datetime(2026, 1, 1) + timedelta(minutes=index),
+                }
+            backend_main.update_task(task_id, "completed", "done")
+            backend_main.update_task(f"retire-{index}", "completed", "done")
+        retained = [item for item in created if item in backend_main.current_tasks]
+        assert len(retained) <= 3
+        # 最新创建的任务一定保留
+        assert created[-1] in retained
+    finally:
+        for task_id in created:
+            _reset(backend_main, task_id)
+
+
+def test_clear_history_drops_offsets(backend_main):
+    task_id = "clear-offsets"
+    try:
+        for index in range(8):
+            backend_main.add_task_log(task_id, f"x-{index}")
+        backend_main.clear_task_log_history()
+        assert task_id not in backend_main.task_logs
+        assert task_id not in backend_main.task_log_offsets
+        assert task_id not in backend_main.task_log_sequences
+    finally:
+        _reset(backend_main, task_id)
+
+
+def test_summary_zero_failures_is_info(backend_main):
+    """汇总行里的「失败 0」是正常收尾，不应写入错误日志。"""
+    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 50，失败 0") == "INFO"
+    assert backend_main._infer_task_log_level("处理完成，错误 0") == "INFO"
+    # 有实际失败数量时仍判错误
+    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 48，失败 2") == "ERROR"
+    assert backend_main._infer_task_log_level("处理完成，错误=3") == "ERROR"
+    # 无计数的失败/错误字样不能被吞掉
+    assert backend_main._infer_task_log_level("[topics] 处理失败: timeout") == "ERROR"
+    assert backend_main._infer_task_log_level("❌ 写入失败") == "ERROR"
+    assert backend_main._infer_task_log_level("failed to fetch") == "ERROR"
+    assert backend_main._infer_task_log_level("[images] 重试 1/3") == "WARNING"
+    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 50") == "INFO"

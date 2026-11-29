@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -40,6 +40,8 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   const [keyword, setKeyword] = useState('');
   // 用户点击某个群组卡片后正在跳转到详情页的群组 id；用于立即显示全屏加载遮罩
   const [navigatingTo, setNavigatingTo] = useState<{ id: number; name: string } | null>(null);
+  // 是否已经有可渲染的群组数据（本地快照或上一次成功结果）；用于网络失败时避免整页报错
+  const hasRenderedGroupsRef = useRef(false);
 
   useEffect(() => {
     loadGroups();
@@ -148,9 +150,11 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
   }, [groups, groupStats]);
 
   const loadGroups = async (currentRetryCount = 0) => {
+    // 已有可渲染数据时做「静默刷新」，不要用 loading 全屏遮住现有卡片
+    const softRefresh = hasRenderedGroupsRef.current;
     try {
       if (currentRetryCount === 0) {
-        setLoading(true);
+        if (!softRefresh) setLoading(true);
         setError(null);
         setRetryCount(0);
         setIsRetrying(false);
@@ -159,11 +163,35 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
         setRetryCount(currentRetryCount);
       }
 
+      // 本地优先：先用纯本地目录群把列表画出来（毫秒级，不触发账号探测）。
+      // 完整列表可能因 Cookie 失效要等 1~10s，先渲染本地数据避免整页空白。
+      if (currentRetryCount === 0 && !softRefresh) {
+        try {
+          const localData = await apiClient.getLocalGroups();
+          if (localData?.groups?.length) {
+            hasRenderedGroupsRef.current = true;
+            setGroups(localData.groups);
+            setLoading(false);
+          }
+        } catch (localErr) {
+          console.warn('读取本地群列表失败，等待完整列表:', localErr);
+        }
+      }
+
       const data = await apiClient.getGroups();
 
       // 检查返回数据（允许为空，显示空态，不再抛错）
+      // 但静默刷新时若网络侧返回空列表（例如远端全失败），不要用空数组覆盖已渲染的本地卡片
+      if (!data?.groups?.length && softRefresh) {
+        console.warn('完整群组列表返回为空，保留当前已渲染数据');
+        setRetryCount(0);
+        setIsRetrying(false);
+        setLoading(false);
+        return;
+      }
 
       setGroups(data.groups);
+      hasRenderedGroupsRef.current = true;
 
       // 注：原本会为每个群组拉取 /v3/users/self 信息，但该数据未在本组件渲染中使用，
       // 同时会导致每次进入首页都为 N 个群组各发一次 self 请求，徒增后端负担
@@ -198,6 +226,16 @@ export default function GroupSelector({ onGroupSelected }: GroupSelectorProps) {
 
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : '加载群组列表失败';
+
+      // 已经渲染出群组（本地快照或上一次成功结果）时，网络侧的临时失败不该把整页替换成错误页
+      if (hasRenderedGroupsRef.current) {
+        console.warn('完整群组列表获取失败，继续使用本地/已有数据:', errorMessage);
+        setError(null);
+        setRetryCount(0);
+        setIsRetrying(false);
+        setLoading(false);
+        return;
+      }
 
       // 如果是API保护机制导致的错误，持续重试
       if (errorMessage.includes('未知错误') || errorMessage.includes('空数据') || errorMessage.includes('反爬虫')) {

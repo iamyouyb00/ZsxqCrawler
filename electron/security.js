@@ -45,7 +45,7 @@ function isAllowedNavigationRoute(route) {
   try {
     const url = new URL(route, "http://127.0.0.1");
     return url.origin === "http://127.0.0.1" && url.pathname === route
-      && ["/terms", "/privacy", "/licenses-notice"].includes(url.pathname);
+      && ["/manual", "/terms", "/privacy", "/licenses-notice"].includes(url.pathname);
   } catch {
     return false;
   }

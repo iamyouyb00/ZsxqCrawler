@@ -39,7 +39,7 @@ contextBridge.exposeInMainWorld("electron", {
   onNavigate: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = (_event, route) => {
-      if (["/terms", "/privacy", "/licenses-notice"].includes(route)) callback(route);
+      if (["/manual", "/terms", "/privacy", "/licenses-notice"].includes(route)) callback(route);
     };
     ipcRenderer.on("navigate-to", listener);
     return () => ipcRenderer.removeListener("navigate-to", listener);

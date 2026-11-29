@@ -28,6 +28,8 @@ const DEFAULT_SETTINGS: ScheduleSettings = {
   run_download: true,
   keep_logs: true,
   runs_per_window: 1,
+  // 与后端默认值一致：启动时补跑当天已错过且未执行过的时段
+  catch_up_missed_windows: true,
 };
 
 export default function SchedulePanel({ groups: groupsProp, embedded = false }: SchedulePanelProps) {
@@ -250,6 +252,14 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <span>今日采集：{status?.runs_today ?? 0} 次</span>
             <span>累计采集：{status?.runs_total ?? 0} 次</span>
             {status?.last_run_at && <span>上次触发：{new Date(status.last_run_at).toLocaleString('zh-CN')}</span>}
+            {status?.catch_up_pending && (
+              <span className="text-amber-600">有错过的时段待补跑（当前有任务占用或无可用星球）</span>
+            )}
+            {(status?.catch_up_windows?.length ?? 0) > 0 && (
+              <span title={status?.catch_up_windows?.join('、')}>
+                启动补跑：{status?.catch_up_windows?.length} 个时段
+              </span>
+            )}
           </div>
 
           <div className="space-y-2">
@@ -371,8 +381,20 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 />
                 保留采集日志
               </label>
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={settings.catch_up_missed_windows}
+                  onChange={(e) => setSettings((prev) => ({ ...prev, catch_up_missed_windows: e.target.checked }))}
+                  className="h-4 w-4 accent-emerald-600"
+                />
+                启动时补跑错过的时段
+              </label>
             </div>
             <p className="text-xs text-muted-foreground">开启后每次采集、失败或跳过都会记录一条日志并在此打印；今日/累计次数只统计成功完成的采集，关闭后不再新增日志。</p>
+            <p className="text-xs text-muted-foreground">
+              开启「启动时补跑」后，若程序在某个时段结束之后才启动（例如 21:02 启动、而时段是 08:00–09:00），会立即补采一次，不必等到第二天。每个时段每天最多补跑一次；当天手动停止过的时段不会补跑。
+            </p>
           </div>
 
           <div className="space-y-2">
