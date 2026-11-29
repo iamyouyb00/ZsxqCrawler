@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Download, FileArchive, Loader2, Trash2, Upload } from 'lucide-react';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
@@ -18,6 +18,10 @@ interface DataOperationsProps {
   groups: Group[];
   onDataChanged?: () => void;
 }
+
+const EXPORT_POLL_INTERVAL_MS = 500;
+const EXPORT_POLL_TIMEOUT_MS = 10 * 60 * 1000;
+const IMPORT_POLL_INTERVAL_MS = 500;
 
 const formatBytes = (bytes?: number) => {
   if (!bytes || bytes <= 0) return '0 B';
@@ -55,6 +59,33 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
   const [reportDialogOpen, setReportDialogOpen] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const importInputRef = useRef<HTMLInputElement | null>(null);
+  const importPollTimerRef = useRef<number | null>(null);
+  const importPollGenerationRef = useRef(0);
+  const importingRef = useRef(false);
+  const exportingRef = useRef(false);
+  const exportControllerRef = useRef<AbortController | null>(null);
+  const previewGenerationRef = useRef(0);
+  const previewControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  const stopImportPolling = useCallback(() => {
+    importPollGenerationRef.current += 1;
+    if (importPollTimerRef.current !== null) {
+      window.clearTimeout(importPollTimerRef.current);
+      importPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopImportPolling();
+      exportControllerRef.current?.abort();
+      previewControllerRef.current?.abort();
+      previewGenerationRef.current += 1;
+    };
+  }, [stopImportPolling]);
 
   const triggerDownload = (url: string) => {
     const link = document.createElement('a');
@@ -63,41 +94,87 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
   };
 
   const handleStartExport = async (mode: 'groups' | 'all', groupIds: number[]) => {
-    if (exportingAll) return;
+    if (exportingRef.current) return;
+    exportingRef.current = true;
+    const controller = new AbortController();
+    exportControllerRef.current = controller;
     setExportingAll(true);
     setExportAllProgress(null);
     try {
       const started = mode === 'all'
-        ? await apiClient.startAllExport()
-        : await apiClient.startGroupsExport(groupIds);
-      toast.info(started.started ? '已开始生成导出包，请稍候' : '导出包已准备好');
-      while (true) {
-        const progress = await apiClient.getAllExportProgress();
-        setExportAllProgress(progress);
-        if (progress.status === 'ready') {
-          triggerDownload(apiClient.getAllExportDownloadUrl());
-          toast.success(`导出完成：${progress.filename || '数据包'}`);
-          break;
+        ? await apiClient.startAllExport(controller.signal)
+        : await apiClient.startGroupsExport(groupIds, controller.signal);
+      if (!mountedRef.current || controller.signal.aborted) return;
+
+      // started=false 可能只是后端保留了上次的 ready 包，不能误认为本次导出完成。
+      if (!started.started) {
+        toast.info('导出包已准备好，本次未自动下载');
+        return;
+      }
+      toast.info('已开始生成导出包，请稍候');
+
+      const deadline = Date.now() + EXPORT_POLL_TIMEOUT_MS;
+      const deadlineTimer = window.setTimeout(() => controller.abort(), EXPORT_POLL_TIMEOUT_MS);
+      try {
+        while (mountedRef.current && !controller.signal.aborted) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw new Error('导出轮询超时（10 分钟），请稍后重试');
+          const progress = await apiClient.getAllExportProgress({
+            signal: controller.signal,
+            timeoutMs: remaining,
+          });
+          if (!mountedRef.current || controller.signal.aborted) return;
+          setExportAllProgress(progress);
+          if (progress.status === 'ready') {
+            triggerDownload(apiClient.getAllExportDownloadUrl());
+            toast.success(`导出完成：${progress.filename || '数据包'}`);
+            break;
+          }
+          if (progress.status === 'error') {
+            toast.error(`导出失败：${progress.error || progress.message || '未知错误'}`);
+            break;
+          }
+          if (progress.status === 'idle') break;
+
+          const delay = Math.min(EXPORT_POLL_INTERVAL_MS, deadline - Date.now());
+          if (delay > 0) {
+            await new Promise<void>((resolve, reject) => {
+              const onAbort = () => {
+                window.clearTimeout(timer);
+                reject(new DOMException('Aborted', 'AbortError'));
+              };
+              const timer = window.setTimeout(() => {
+                controller.signal.removeEventListener('abort', onAbort);
+                resolve();
+              }, delay);
+              controller.signal.addEventListener('abort', onAbort, { once: true });
+            });
+          }
         }
-        if (progress.status === 'error') {
-          toast.error(`导出失败：${progress.error || progress.message || '未知错误'}`);
-          break;
-        }
-        if (progress.status === 'idle') break;
-        await new Promise((resolve) => window.setTimeout(resolve, 500));
+      } finally {
+        window.clearTimeout(deadlineTimer);
       }
     } catch (err) {
-      toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+      if (mountedRef.current && !controller.signal.aborted) {
+        toast.error(`导出失败：${err instanceof Error ? err.message : String(err)}`);
+      } else if (mountedRef.current && controller.signal.aborted) {
+        toast.error('导出轮询超时（10 分钟），请稍后重试');
+      }
     } finally {
-      setExportingAll(false);
+      if (exportControllerRef.current === controller) exportControllerRef.current = null;
+      exportingRef.current = false;
+      if (mountedRef.current) setExportingAll(false);
     }
   };
 
   const handleImportClick = async () => {
+    const generation = ++previewGenerationRef.current;
+    previewControllerRef.current?.abort();
     const electronApi = (window as any).electron;
     if (electronApi?.selectImportFile) {
       try {
         const filePath = await electronApi.selectImportFile();
+        if (!mountedRef.current || generation !== previewGenerationRef.current) return;
         if (!filePath) return;
         if (!String(filePath).toLowerCase().endsWith('.zip')) {
           toast.error('请选择 zip 文件');
@@ -108,22 +185,28 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
         setImportPreview(null);
         setImportError(null);
         setImportPreviewing(true);
+        const controller = new AbortController();
+        previewControllerRef.current = controller;
         try {
-          const preview = await apiClient.previewImportByPath(String(filePath));
+          const preview = await apiClient.previewImportByPath(String(filePath), controller.signal);
+          if (!mountedRef.current || generation !== previewGenerationRef.current) return;
           setImportPreview(preview);
           setImportDialogOpen(true);
           if (Array.isArray(preview.conflicts) && preview.conflicts.length > 0) {
             toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
           }
         } catch (err) {
+          if (!mountedRef.current || generation !== previewGenerationRef.current || controller.signal.aborted) return;
           const msg = err instanceof Error ? err.message : String(err);
           setImportError(`读取导入包失败：${msg}`);
           toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
           setImportFilePath(null);
         } finally {
-          setImportPreviewing(false);
+          if (previewControllerRef.current === controller) previewControllerRef.current = null;
+          if (mountedRef.current && generation === previewGenerationRef.current) setImportPreviewing(false);
         }
       } catch (err) {
+        if (!mountedRef.current || generation !== previewGenerationRef.current) return;
         const msg = err instanceof Error ? err.message : String(err);
         setImportError(`选择文件失败：${msg}`);
         toast.error(`选择文件失败: ${msg}`, { duration: 8000 });
@@ -134,6 +217,8 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
   };
 
   const handleImportFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const generation = ++previewGenerationRef.current;
+    previewControllerRef.current?.abort();
     const file = event.target.files?.[0];
     event.target.value = '';
     if (!file) return;
@@ -146,43 +231,62 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
     setImportPreview(null);
     setImportError(null);
     setImportPreviewing(true);
+    const controller = new AbortController();
+    previewControllerRef.current = controller;
     try {
-      const preview = await apiClient.previewImportArchive(file);
+      const preview = await apiClient.previewImportArchive(file, controller.signal);
+      if (!mountedRef.current || generation !== previewGenerationRef.current) return;
       setImportPreview(preview);
       setImportDialogOpen(true);
       if (Array.isArray(preview.conflicts) && preview.conflicts.length > 0) {
         toast.warning('导入包中存在同 ID 社群，可选择跳过、合并或替换');
       }
     } catch (err) {
+      if (!mountedRef.current || generation !== previewGenerationRef.current || controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       setImportError(`读取导入包失败：${msg}`);
       toast.error(`读取导入包失败: ${msg}`, { duration: 8000 });
       setImportFile(null);
     } finally {
-      setImportPreviewing(false);
+      if (previewControllerRef.current === controller) previewControllerRef.current = null;
+      if (mountedRef.current && generation === previewGenerationRef.current) setImportPreviewing(false);
     }
   };
 
   const handleConfirmImport = async () => {
-    if ((!importFile && !importFilePath) || importing || !importPreview?.can_import) return;
+    if ((!importFile && !importFilePath) || importingRef.current || importing || !importPreview?.can_import) return;
+    importingRef.current = true;
     setImporting(true);
     setImportProgress(null);
-    // 后端导入进度是独立状态，需主动轮询才能 drive ImportProgressBar
-    const pollTimer = window.setInterval(async () => {
+
+    // 使用递归 setTimeout，确保上一次进度请求结束后才发起下一次，避免轮询重入。
+    const generation = ++importPollGenerationRef.current;
+    let stopped = false;
+    const pollImportProgress = async () => {
+      importPollTimerRef.current = null;
+      if (stopped || generation !== importPollGenerationRef.current || !mountedRef.current) return;
+
       try {
         const progress = await apiClient.getImportProgress();
+        if (stopped || generation !== importPollGenerationRef.current || !mountedRef.current) return;
         setImportProgress(progress);
-        if (progress.status === 'success' || progress.status === 'error') {
-          window.clearInterval(pollTimer);
+        if (progress.status !== 'success' && progress.status !== 'error') {
+          importPollTimerRef.current = window.setTimeout(() => void pollImportProgress(), IMPORT_POLL_INTERVAL_MS);
         }
       } catch {
-        // 轮询期间短暂网络异常不中断导入
+        // 轮询期间短暂网络异常不中断导入。
+        if (!stopped && generation === importPollGenerationRef.current && mountedRef.current) {
+          importPollTimerRef.current = window.setTimeout(() => void pollImportProgress(), IMPORT_POLL_INTERVAL_MS);
+        }
       }
-    }, 500);
+    };
+    importPollTimerRef.current = window.setTimeout(() => void pollImportProgress(), IMPORT_POLL_INTERVAL_MS);
+
     try {
       const result = importFilePath
         ? await apiClient.confirmImportByPath(importFilePath, importStrategy)
         : await apiClient.confirmImportArchive(importFile!, importStrategy);
+      if (!mountedRef.current || stopped) return;
       toast.success(`${result.message || '导入成功'}${result.report_path ? `；报告：${result.report_path}` : ''}`, { duration: 8000 });
       setImportDialogOpen(false);
       setImportFile(null);
@@ -191,12 +295,15 @@ export default function DataOperations({ groups, onDataChanged }: DataOperations
       setReportDialogOpen(true);
       onDataChanged?.();
     } catch (err) {
+      if (!mountedRef.current || stopped) return;
       const msg = err instanceof Error ? err.message : String(err);
       setImportError(`导入失败：${msg}`);
       toast.error(`导入失败: ${msg}`, { duration: 8000 });
     } finally {
-      window.clearInterval(pollTimer);
-      setImporting(false);
+      stopped = true;
+      stopImportPolling();
+      importingRef.current = false;
+      if (mountedRef.current) setImporting(false);
     }
   };
 

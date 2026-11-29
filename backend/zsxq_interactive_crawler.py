@@ -573,7 +573,8 @@ class ZSXQInteractiveCrawler:
             self.log(f"   🔍 调试模式:")
             self.log(f"   📍 基础URL: {url}")
             self.log(f"   📊 所有参数: {params}")
-            self.log(f"   🔧 请求头: {json.dumps(headers, ensure_ascii=False, indent=4)}")
+            safe_headers = {key: ("***" if key.lower() in {"cookie", "authorization", "x-signature"} else value) for key, value in headers.items()}
+            self.log(f"   🔧 请求头: {json.dumps(safe_headers, ensure_ascii=False, indent=4)}")
             self.log(f"   🍪 Cookie长度: {len(self.cookie)}字符")
             self.log(f"   ⏰ 当前时间: {time.strftime('%Y-%m-%d %H:%M:%S')}")
         
@@ -1159,7 +1160,6 @@ class ZSXQInteractiveCrawler:
                         self.log(f"   ⏰ 大幅度跳过时间段: {end_time} (减去1小时)")
                     except Exception as e:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
-                completed_pages += 1  # 跳过这一页
             else:
                 # 页面成功处理后进行长休眠检查（基于页面数而非请求数）
                 self.check_page_long_delay()

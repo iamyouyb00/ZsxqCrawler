@@ -1,8 +1,17 @@
 const { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } = require("electron");
+const crypto = require("crypto");
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
+const { migrateData } = require("./data-migration");
+const {
+  getContentSecurityPolicy, getInlineScriptHashes, getTrustedOrigin, getGroupDownloadsDir,
+  isAllowedNavigationRoute, isSafeExternalUrl, isValidGroupId,
+} = require("./security");
+
+// 每次应用启动生成独立凭据，只通过 preload 注入受信任页面并传给本地后端。
+const backendToken = crypto.randomBytes(32).toString("hex");
 
 let backendProcess = null;
 let mainWindow = null;
@@ -11,31 +20,52 @@ let isQuitting = false;
 let backendPort = 8208;
 let staticServer = null;
 let staticServerPort = 0;
+let trustedRendererOrigin = "";
+let backendReady = false;
+let backendStopping = false;
+let shutdownPromise = null;
+let shutdownComplete = false;
+let windowCreationPromise = null;
+
+const BACKEND_START_TIMEOUT_MS = 30_000;
+const BACKEND_HEALTH_TIMEOUT_MS = 1_500;
+const BACKEND_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 function isDev() {
   return !app.isPackaged;
 }
 
-/**
- * 数据目录：
- * - 开发环境：仓库根目录
- * - 绿色便携版：portable exe 同级目录（electron-builder 注入 PORTABLE_EXECUTABLE_DIR）
- * - 安装版：exe 所在目录（与绿色版一致，便于查找和整体迁移）
- *   - 若安装目录不可写（如装在 Program Files），自动回退到系统 userData 目录
- */
-function getInstallDir() {
-  return path.dirname(app.getPath("exe"));
+/** 精确匹配当前渲染器 origin，不信任其他本机端口或路径。 */
+function setTrustedRendererUrl(rawUrl) {
+  const origin = getTrustedOrigin(rawUrl);
+  if (!origin) throw new Error(`页面地址仅允许 localhost/127.0.0.1: ${rawUrl}`);
+  trustedRendererOrigin = origin;
+  console.log(`受信任页面 origin: ${trustedRendererOrigin}`);
 }
 
-function isDirWritable(dir) {
+function isTrustedRendererUrl(rawUrl) {
+  return !!trustedRendererOrigin && getTrustedOrigin(rawUrl) === trustedRendererOrigin;
+}
+
+/** 主窗口创建前也必须安全返回 false；子框架和其他 WebContents 一律拒绝。 */
+function isTrustedIpcEvent(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || !event) return false;
+  const webContents = mainWindow.webContents;
+  if (!webContents || webContents.isDestroyed()) return false;
   try {
-    fs.accessSync(dir, fs.constants.W_OK);
-    return true;
-  } catch (e) {
+    if (event.sender !== webContents || event.senderFrame !== webContents.mainFrame) return false;
+    return isTrustedRendererUrl(event.senderFrame.url);
+  } catch {
     return false;
   }
 }
 
+/**
+ * 数据目录：
+ * - 开发环境：仓库根目录
+ * - 绿色便携版：portable exe 同级目录
+ * - 安装版：Electron userData，避免写入 Program Files 或安装目录
+ */
 function getDataDir() {
   if (isDev()) {
     return path.join(__dirname, "..");
@@ -43,41 +73,20 @@ function getDataDir() {
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     return process.env.PORTABLE_EXECUTABLE_DIR;
   }
-  const installDir = getInstallDir();
-  if (isDirWritable(installDir)) {
-    return installDir;
+  // electron-builder portable 通常注入环境变量；重命名便携包时按文件名兜底。
+  if (/-portable(?:\.exe)?$/i.test(path.basename(app.getPath("exe")))) {
+    return path.dirname(app.getPath("exe"));
   }
   return app.getPath("userData");
 }
 
-/**
- * 把旧 userData 目录中的应用数据迁移到安装目录。
- * 只在目标目录尚无数据、旧目录有数据时执行；采用复制，保留旧数据作为备份。
- */
+/** 逐项迁移全部候选旧目录；任何目标标记文件都不会阻止其余数据迁移。 */
 function migrateLegacyData() {
   if (isDev()) return;
   const target = getDataDir();
-  const legacy = app.getPath("userData");
-  if (path.resolve(target) === path.resolve(legacy)) return;
-
-  const hasData = (dir) =>
-    fs.existsSync(path.join(dir, "output")) || fs.existsSync(path.join(dir, "config.toml"));
-  if (hasData(target) || !hasData(legacy)) return;
-
-  try {
-    fs.mkdirSync(target, { recursive: true });
-    for (const name of ["config.toml", "schedule.toml", "output", "accounts.json"]) {
-      const src = path.join(legacy, name);
-      if (!fs.existsSync(src)) continue;
-      const dst = path.join(target, name);
-      if (fs.existsSync(dst)) continue;
-      console.log(`迁移历史数据: ${src} -> ${dst}`);
-      fs.cpSync(src, dst, { recursive: true, errorOnExist: false, force: false });
-    }
-    console.log(`历史数据迁移完成，旧目录已保留: ${legacy}`);
-  } catch (e) {
-    console.error(`历史数据迁移失败（旧目录已保留）: ${e.message}`);
-  }
+  const candidates = [app.getPath("userData"), path.dirname(app.getPath("exe"))];
+  const result = migrateData({ target, sources: candidates });
+  console.log(`历史数据逐项迁移完成: ${JSON.stringify(result)}；旧目录均已保留`);
 }
 
 function getDatabasesDir() {
@@ -103,8 +112,35 @@ async function openLocalDatabaseFolder() {
   }
 }
 
+/** 只允许打开当前群组固定下载目录，拒绝路径穿越与任意路径访问。 */
+async function openGroupDownloadFolder(groupId) {
+  if (!isValidGroupId(groupId)) {
+    console.warn("拒绝打开非法群组下载目录");
+    return null;
+  }
+  try {
+    const target = getGroupDownloadsDir(getDatabasesDir(), groupId);
+    fs.mkdirSync(target, { recursive: true });
+    const error = await shell.openPath(target);
+    if (error) {
+      console.error(`打开群组下载目录失败: ${error}`);
+      dialog.showErrorBox("Open Group Download Folder", error);
+      return null;
+    }
+    return target;
+  } catch (e) {
+    console.error(`打开群组下载目录失败: ${e.message}`);
+    dialog.showErrorBox("Open Group Download Folder", e.message);
+    return null;
+  }
+}
+
 /** 请求前端跳转到应用内页面（协议、许可等），避免原生弹窗承载长文本 */
 function navigateInApp(route) {
+  if (!isAllowedNavigationRoute(route)) {
+    console.warn(`拒绝非法应用内导航: ${route}`);
+    return;
+  }
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send("navigate-to", route);
   if (mainWindow.isMinimized()) mainWindow.restore();
@@ -286,6 +322,35 @@ function getBackendCwd() {
   return path.join(process.resourcesPath, "backend");
 }
 
+/** 可选 vendor 的 ffmpeg 仅通过子进程 PATH 暴露；后端继续使用 shutil.which("ffmpeg")。 */
+function getVendoredFfmpegPath() {
+  if (isDev()) return "";
+  const osName = process.platform === "win32" ? "win" : process.platform === "darwin" ? "mac" : "linux";
+  const executable = process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg";
+  const candidate = path.join(
+    process.resourcesPath, "vendor", "ffmpeg", `${osName}-${process.arch}`, executable
+  );
+  return fs.existsSync(candidate) ? candidate : "";
+}
+
+function getBackendEnvironment(dataDir) {
+  const env = {
+    ...process.env,
+    ZSXQ_DATA_DIR: dataDir,
+    ZSXQ_API_TOKEN: backendToken,
+    ZSXQ_LOG_DIR: path.join(dataDir, "output", "logs"),
+    PYTHONIOENCODING: "utf-8",
+  };
+  const ffmpeg = getVendoredFfmpegPath();
+  if (ffmpeg) {
+    const pathKey = process.platform === "win32" ? "Path" : "PATH";
+    env[pathKey] = `${path.dirname(ffmpeg)}${path.delimiter}${env[pathKey] || ""}`;
+    env.ZSXQ_FFMPEG_PATH = ffmpeg;
+    console.log(`使用随包 ffmpeg: ${ffmpeg}`);
+  }
+  return env;
+}
+
 function isPortAvailable(port) {
   return new Promise((resolve) => {
     const server = require("net").createServer();
@@ -308,109 +373,144 @@ async function findAvailablePort(startPort) {
   return startPort;
 }
 
-/**
- * 启动窗口前强制清理所有后端进程。
- * 应用已通过 single-instance lock 保证只有一个实例，因此不会误杀本应用的正常后端。
- */
-function killExistingBackends() {
-  if (process.platform !== "win32") return;
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = BACKEND_HEALTH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    spawnSync("taskkill", ["/IM", "zsxq-backend.exe", "/F", "/T"], {
-      windowsHide: true,
-      stdio: "ignore",
-    });
-  } catch (e) {
-    // ignore
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-function startBackend() {
-  return new Promise(async (resolve, reject) => {
-    const backendPath = getBackendExecutable();
-    const cwd = getBackendCwd();
-
-    if (!isDev() && !fs.existsSync(backendPath)) {
-      reject(new Error(`后端可执行文件不存在: ${backendPath}`));
-      return;
-    }
-
-    backendPort = await findAvailablePort(8208);
-
-    const args = isDev()
-      ? [path.join(__dirname, "..", "main.py"), "--port", String(backendPort), "--host", "127.0.0.1"]
-      : ["--port", String(backendPort), "--host", "127.0.0.1"];
-
-    const dataDir = getDataDir();
-    fs.mkdirSync(dataDir, { recursive: true });
-
-    console.log(`启动后端: ${backendPath} ${args.join(" ")}`);
-    console.log(`数据目录: ${dataDir}`);
-
-    backendProcess = spawn(backendPath, args, {
-      cwd,
-      windowsHide: true,
-      stdio: isDev() ? "inherit" : "pipe",
-      env: {
-        ...process.env,
-        ZSXQ_DATA_DIR: dataDir,
-        ZSXQ_LOG_DIR: path.join(dataDir, "output", "logs"),
-        PYTHONIOENCODING: "utf-8",
-      },
-    });
-
-    if (!isDev()) {
-      backendProcess.stdout.on("data", (data) => {
-        console.log(`[backend] ${data}`);
+/** 仅允许清理本次 spawn 返回的 PID 及其子进程，绝不按映像名全局匹配。 */
+function forceTerminateBackend(child) {
+  if (!child || child.pid == null) return;
+  try {
+    if (process.platform === "win32") {
+      const result = spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        timeout: 5_000,
       });
-      backendProcess.stderr.on("data", (data) => {
-        console.error(`[backend] ${data}`);
-      });
+      if (result.error) console.error(`清理后端进程树失败: ${result.error.message}`);
+    } else {
+      // A separate process group lets shutdown clean up only this backend and its
+      // ffmpeg children, never unrelated processes with the same image name.
+      try { process.kill(-child.pid, "SIGTERM"); } catch (_) { child.kill("SIGTERM"); }
     }
+  } catch (err) {
+    console.error(`清理后端进程失败: ${err.message}`);
+  }
+}
 
-    // 等待后端就绪
-    let retries = 0;
-    let settled = false;
-    const maxRetries = 60;
-    const checkInterval = setInterval(async () => {
-      if (settled) return;
-      try {
-        const response = await fetch(`http://127.0.0.1:${backendPort}/api/health`);
-        if (response.ok && !settled) {
-          settled = true;
-          clearInterval(checkInterval);
-          console.log(`后端已就绪，端口: ${backendPort}`);
-          resolve(backendPort);
-        }
-      } catch (e) {
-        // 继续等待
-      }
-      retries++;
-      if (retries >= maxRetries && !settled) {
-        settled = true;
-        clearInterval(checkInterval);
-        reject(new Error("后端启动超时"));
-      }
-    }, 500);
-
-    backendProcess.on("error", (err) => {
-      if (settled) return;
-      settled = true;
-      clearInterval(checkInterval);
-      reject(new Error(`后端进程启动失败: ${err.message}`));
-    });
-
-    backendProcess.on("exit", (code) => {
-      if (settled) {
-        if (code !== 0 && code !== null) {
-          console.error(`后端进程异常退出，退出码: ${code}`);
-        }
-        return;
-      }
-      settled = true;
-      clearInterval(checkInterval);
-      reject(new Error(`后端进程提前退出，退出码: ${code}`));
-    });
+function waitForBackendExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (exited) => {
+      clearTimeout(timer);
+      child.removeListener("exit", onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    child.once("exit", onExit);
+    timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
   });
+}
+
+async function startBackend() {
+  if (backendProcess) return backendPort;
+
+  const deadline = Date.now() + BACKEND_START_TIMEOUT_MS;
+  const backendPath = getBackendExecutable();
+  const cwd = getBackendCwd();
+
+  if (!isDev() && !fs.existsSync(backendPath)) {
+    throw new Error(`后端可执行文件不存在: ${backendPath}`);
+  }
+
+  backendPort = await findAvailablePort(8208);
+  const args = isDev()
+    ? [path.join(__dirname, "..", "main.py"), "--port", String(backendPort), "--host", "127.0.0.1"]
+    : ["--port", String(backendPort), "--host", "127.0.0.1"];
+  const dataDir = getDataDir();
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  console.log(`启动后端: ${backendPath} ${args.join(" ")}`);
+  console.log(`数据目录: ${dataDir}`);
+
+  const child = spawn(backendPath, args, {
+    cwd,
+    windowsHide: true,
+    detached: process.platform !== "win32",
+    stdio: isDev() ? "inherit" : "pipe",
+    env: getBackendEnvironment(dataDir),
+  });
+  backendProcess = child;
+  backendReady = false;
+
+  if (child.stdout) child.stdout.on("data", (data) => console.log(`[backend] ${data}`));
+  if (child.stderr) child.stderr.on("data", (data) => console.error(`[backend] ${data}`));
+
+  let rejectStartup;
+  const startupFailure = new Promise((_, reject) => { rejectStartup = reject; });
+  // 已完成后保留监听器，用于识别运行期意外退出；启动失败路径由下方统一清理。
+  startupFailure.catch(() => {});
+  child.once("error", (err) => {
+    rejectStartup(new Error(`后端进程启动失败: ${err.message}`));
+  });
+  child.once("exit", (code, signal) => {
+    rejectStartup(new Error(`后端进程提前退出，退出码: ${code}, 信号: ${signal}`));
+    if (backendProcess === child && backendReady && !backendStopping && !isQuitting) {
+      console.error(`后端进程异常退出，退出码: ${code}, 信号: ${signal}`);
+      if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send("backend-exit", { code, signal });
+      }
+    }
+  });
+
+  try {
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error(`后端进程提前退出，退出码: ${child.exitCode}, 信号: ${child.signalCode}`);
+      }
+      const remainingMs = deadline - Date.now();
+      try {
+        const response = await Promise.race([
+          fetchWithTimeout(`http://127.0.0.1:${backendPort}/api/health`, {
+            headers: { "X-API-Token": backendToken },
+          }, Math.min(BACKEND_HEALTH_TIMEOUT_MS, remainingMs)),
+          startupFailure,
+        ]);
+        if (response.body) await response.body.cancel().catch(() => {});
+        if (response.ok) {
+          backendReady = true;
+          console.log(`后端已就绪，端口: ${backendPort}`);
+          return backendPort;
+        }
+      } catch (err) {
+        if (err.name === "AbortError" || err instanceof TypeError) {
+          // 单次探测超时或连接失败：在总体 deadline 内继续重试。
+        } else {
+          throw err;
+        }
+      }
+      await delay(Math.min(250, Math.max(0, deadline - Date.now())));
+    }
+    throw new Error(`后端启动超时（${BACKEND_START_TIMEOUT_MS / 1000} 秒）`);
+  } catch (err) {
+    if (backendProcess === child) backendProcess = null;
+    forceTerminateBackend(child);
+    await waitForBackendExit(child, 2_000);
+    throw err;
+  }
 }
 
 const MIME_TYPES = {
@@ -432,17 +532,23 @@ const MIME_TYPES = {
   ".map": "application/json; charset=utf-8",
 };
 
-/**
- * 用本地 HTTP 服务托管 Next.js 静态导出产物。
- * 相比 file://，这样可以正常工作：客户端路由、相对资源路径、CORS。
- */
 function startStaticServer() {
   const root = path.resolve(path.join(__dirname, "..", "frontend", "out"));
 
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       try {
+        if (req.method !== "GET" && req.method !== "HEAD") {
+          res.writeHead(405, { Allow: "GET, HEAD" });
+          res.end("Method not allowed");
+          return;
+        }
         const urlPath = decodeURIComponent((req.url || "/").split("?")[0]);
+        if (urlPath.includes("\0")) {
+          res.writeHead(400);
+          res.end("Bad request");
+          return;
+        }
         const relPath = urlPath.replace(/^\/+/, "");
         const rootAbs = root;
         let fileAbs = path.resolve(rootAbs, relPath || "index.html");
@@ -468,12 +574,31 @@ function startStaticServer() {
         }
 
         const ext = path.extname(fileAbs).toLowerCase();
+        const inlineScripts = ext === ".html" && !isDev()
+          ? getInlineScriptHashes(fs.readFileSync(fileAbs, "utf8"))
+          : [];
         res.writeHead(200, {
           "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
           "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=3600",
+          "Content-Security-Policy": getContentSecurityPolicy({ dev: isDev(), inlineScripts, backendPort }),
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+          "Cross-Origin-Resource-Policy": "same-origin",
+          "Cross-Origin-Opener-Policy": "same-origin",
+          "X-Frame-Options": "DENY",
+          "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
         });
+        if (req.method === "HEAD") {
+          res.end();
+          return;
+        }
         fs.createReadStream(fileAbs).pipe(res);
       } catch (err) {
+        if (err instanceof URIError) {
+          res.writeHead(400);
+          res.end("Bad request");
+          return;
+        }
         console.error("静态服务错误:", err);
         res.writeHead(500);
         res.end("Server error");
@@ -490,7 +615,7 @@ function startStaticServer() {
   });
 }
 
-async function createWindow() {
+async function createWindowOnce() {
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -499,25 +624,56 @@ async function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
       preload: path.join(__dirname, "preload.js"),
     },
     icon: getTrayIconPath(),
     title: "知识星球数据采集器",
   });
 
+  const webContents = mainWindow.webContents;
+  // 默认拒绝摄像头、麦克风、地理位置、剪贴板等渲染器权限请求。
+  webContents.session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+  webContents.session.setPermissionCheckHandler(() => false);
+  webContents.setWindowOpenHandler(({ url }) => {
+    if (!isSafeExternalUrl(url)) return { action: "deny" };
+    void shell.openExternal(url);
+    return { action: "deny" };
+  });
+
+  // 主框架只能留在当前精确 origin；子框架导航全部拒绝。
+  const preventUntrustedNavigation = (event, url) => {
+    if (event.senderFrame !== webContents.mainFrame || !isTrustedRendererUrl(url)) {
+      event.preventDefault();
+    }
+  };
+  webContents.on("will-navigate", preventUntrustedNavigation);
+  webContents.on("will-redirect", preventUntrustedNavigation);
+  webContents.on("will-frame-navigate", preventUntrustedNavigation);
+
   if (isDev()) {
-    // 开发模式：加载 Next.js dev server（前端需先 npm run dev）
+    // 开发模式：仅加载本机 Next.js dev server（前端需先 npm run dev）。
     const devUrl = process.env.ELECTRON_START_URL || "http://localhost:3060";
+    setTrustedRendererUrl(devUrl);
     console.log(`加载开发页面: ${devUrl}`);
-    await mainWindow.loadURL(devUrl).catch(async (err) => {
+    try {
+      await mainWindow.loadURL(devUrl);
+    } catch (err) {
       console.warn(`无法加载 ${devUrl}: ${err.message}，尝试加载构建产物`);
       const port = await startStaticServer();
-      await mainWindow.loadURL(`http://127.0.0.1:${port}/console`);
-    });
+      const fallbackUrl = `http://127.0.0.1:${port}/console`;
+      // 回退后必须同步信任边界，preload 的同步 IPC 才能取得新 origin 的凭据。
+      setTrustedRendererUrl(fallbackUrl);
+      await mainWindow.loadURL(fallbackUrl);
+    }
     mainWindow.webContents.openDevTools();
   } else {
     const port = await startStaticServer();
-    await mainWindow.loadURL(`http://127.0.0.1:${port}/console`);
+    const appUrl = `http://127.0.0.1:${port}/console`;
+    setTrustedRendererUrl(appUrl);
+    await mainWindow.loadURL(appUrl);
   }
 
   mainWindow.on("minimize", (event) => {
@@ -529,7 +685,8 @@ async function createWindow() {
     // app.quit()（托盘 Quit / 菜单退出）触发的关闭不再询问
     if (isQuitting) return;
     event.preventDefault();
-    void dialog.showMessageBox(mainWindow, {
+    const closingWindow = mainWindow;
+    void dialog.showMessageBox(closingWindow, {
       type: "question",
       buttons: ["最小化到托盘", "退出程序", "取消"],
       defaultId: 0,
@@ -538,13 +695,15 @@ async function createWindow() {
       message: "要退出程序，还是最小化到系统托盘？",
       detail: "最小化后程序继续在后台运行，可通过托盘图标恢复。",
     }).then(({ response }) => {
+      // A stale dialog must never hide or quit a newer window.
+      if (isQuitting || mainWindow !== closingWindow || closingWindow.isDestroyed()) return;
       if (response === 0) {
         hideWindowToTray();
       } else if (response === 1) {
         isQuitting = true;
         app.quit();
       }
-    });
+    }).catch((err) => console.warn(`关闭确认框失败: ${err.message}`));
   });
 
   mainWindow.on("closed", () => {
@@ -552,33 +711,96 @@ async function createWindow() {
   });
 }
 
-function stopAll() {
-  if (backendProcess) {
-    const pid = backendProcess.pid;
-    try {
-      if (process.platform === "win32" && pid) {
-        // PyInstaller onefile 会派生子进程，必须同步结束整个进程树，
-        // 否则应用退出后后端仍占用端口。spawnSync 保证退出前完成清理。
-        spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-          windowsHide: true,
-          stdio: "ignore",
-        });
-      } else if (pid) {
-        backendProcess.kill();
+function createWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    restoreMainWindow();
+    return Promise.resolve();
+  }
+  if (isQuitting || shutdownComplete) return Promise.resolve();
+  if (!windowCreationPromise) {
+    windowCreationPromise = createWindowOnce().finally(() => { windowCreationPromise = null; });
+  }
+  return windowCreationPromise;
+}
+
+async function stopBackendGracefully() {
+  const child = backendProcess;
+  backendStopping = true;
+  try {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const deadline = Date.now() + BACKEND_SHUTDOWN_TIMEOUT_MS;
+      try {
+        const response = await fetchWithTimeout(
+          `http://127.0.0.1:${backendPort}/api/shutdown`,
+          {
+            method: "POST",
+            headers: { "X-API-Token": backendToken },
+          },
+          Math.min(3_000, BACKEND_SHUTDOWN_TIMEOUT_MS)
+        );
+        if (response.body) await response.body.cancel().catch(() => {});
+        if (!response.ok) {
+          console.warn(`后端优雅关闭返回 HTTP ${response.status}，将在期限内等待进程退出`);
+        }
+      } catch (err) {
+        // 旧版后端没有该端点或已断连：仍等待剩余时间，再按本实例 PID 兜底。
+        console.warn(`后端优雅关闭请求未完成: ${err.message}`);
       }
-    } catch (e) {
-      // ignore
+
+      const exited = await waitForBackendExit(child, deadline - Date.now());
+      if (!exited) {
+        console.warn(`后端 ${BACKEND_SHUTDOWN_TIMEOUT_MS / 1000} 秒内未退出，清理本实例进程树`);
+        forceTerminateBackend(child);
+        await waitForBackendExit(child, 2_000);
+      }
     }
+  } finally {
+    if (backendProcess === child) backendProcess = null;
+    backendReady = false;
+    backendStopping = false;
+  }
+}
+
+function stopStaticServer() {
+  if (!staticServer) return;
+  try {
+    staticServer.close();
+  } catch (err) {
+    console.error(`关闭静态服务失败: ${err.message}`);
+  }
+  staticServer = null;
+  staticServerPort = 0;
+}
+
+async function shutdownApplication() {
+  await stopBackendGracefully();
+  stopStaticServer();
+}
+
+/** process exit 无法等待异步清理，仅作为本实例 PID 的最后兜底。 */
+function stopAllSynchronously() {
+  const child = backendProcess;
+  if (child) {
+    forceTerminateBackend(child);
     backendProcess = null;
   }
-  if (staticServer) {
-    try {
-      staticServer.close();
-    } catch (e) {
-      // ignore
-    }
-    staticServer = null;
+  stopStaticServer();
+}
+
+function beginShutdown() {
+  if (shutdownComplete) return;
+  isQuitting = true;
+  if (tray) {
+    tray.destroy();
+    tray = null;
   }
+  if (!shutdownPromise) shutdownPromise = shutdownApplication();
+  void shutdownPromise
+    .catch((err) => console.error(`应用退出清理失败: ${err.message}`))
+    .finally(() => {
+      shutdownComplete = true;
+      app.quit();
+    });
 }
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
@@ -587,15 +809,23 @@ if (!gotSingleInstanceLock) {
   // 已经有一个实例在运行：立即退出，避免两个后端同时写数据库。
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  app.on("second-instance", (_event, argv) => {
+    if (argv.includes("--quit-for-upgrade")) {
+      console.log("收到升级安装器退出请求，开始优雅关闭后端与 ffmpeg");
+      beginShutdown();
+      return;
+    }
     restoreMainWindow();
   });
 
   app.whenReady().then(async () => {
+    if (process.argv.includes("--quit-for-upgrade")) {
+      app.quit();
+      return;
+    }
     try {
       buildApplicationMenu();
       createTray();
-      killExistingBackends();
       migrateLegacyData();
       await startBackend();
       await createWindow();
@@ -608,25 +838,22 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on("window-all-closed", () => {
-  stopAll();
-  app.quit();
+  // before-quit 统一执行带超时的异步优雅关闭。
+  if (!shutdownPromise) app.quit();
 });
 
-app.on("before-quit", () => {
-  isQuitting = true;
-  if (tray) {
-    tray.destroy();
-    tray = null;
-  }
-  stopAll();
+app.on("before-quit", (event) => {
+  if (shutdownComplete) return;
+  event.preventDefault();
+  beginShutdown();
 });
 
 app.on("will-quit", () => {
-  stopAll();
+  stopAllSynchronously();
 });
 
 process.on("exit", () => {
-  stopAll();
+  stopAllSynchronously();
 });
 
 app.on("activate", () => {
@@ -637,41 +864,43 @@ app.on("activate", () => {
   }
 });
 
-// 处理 IPC 通信
-// 同步接口：preload 在页面脚本执行前调用，确保首个 API 请求就拿到正确端口。
+// 处理 IPC 通信：所有异步 handler 统一经过主进程 / 主框架 / 本机 URL 三重校验。
+function handleTrustedIpc(channel, handler) {
+  ipcMain.handle(channel, (event, ...args) => {
+    if (!isTrustedIpcEvent(event)) return null;
+    return handler(event, ...args);
+  });
+}
+
+// 同步接口：preload 在页面脚本执行前调用，确保首个 API 请求就拿到端口和 Token。
 ipcMain.on("get-backend-port-sync", (event) => {
-  event.returnValue = backendPort;
+  event.returnValue = isTrustedIpcEvent(event) ? backendPort : 0;
 });
 
-ipcMain.handle("get-backend-port", () => {
-  return backendPort;
+ipcMain.on("get-api-token-sync", (event) => {
+  event.returnValue = isTrustedIpcEvent(event) ? backendToken : "";
 });
 
-ipcMain.handle("get-output-dir", () => {
-  return path.join(getDataDir(), "output");
-});
+handleTrustedIpc("get-backend-port", () => backendPort);
+handleTrustedIpc("get-output-dir", () => path.join(getDataDir(), "output"));
+handleTrustedIpc("get-data-dir", () => getDataDir());
+handleTrustedIpc("open-local-database-folder", () => openLocalDatabaseFolder());
+handleTrustedIpc("open-group-download-folder", (_event, groupId) => openGroupDownloadFolder(groupId));
 
-ipcMain.handle("get-data-dir", () => {
-  return getDataDir();
-});
-
-ipcMain.handle("open-local-database-folder", () => {
-  return openLocalDatabaseFolder();
-});
-
-ipcMain.handle("get-auto-launch", () => {
+handleTrustedIpc("get-auto-launch", () => {
   if (process.platform !== "win32" && process.platform !== "darwin") return false;
   return app.getLoginItemSettings().openAtLogin;
 });
 
-ipcMain.handle("set-auto-launch", (_event, enabled) => {
+handleTrustedIpc("set-auto-launch", (_event, enabled) => {
+  if (typeof enabled !== "boolean") return false;
   if (process.platform !== "win32" && process.platform !== "darwin") return false;
   app.setLoginItemSettings({ openAtLogin: !!enabled });
   buildApplicationMenu();
   return app.getLoginItemSettings().openAtLogin;
 });
 
-ipcMain.handle("select-import-file", async () => {
+handleTrustedIpc("select-import-file", async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     title: "选择导入数据包",
     filters: [
@@ -683,7 +912,7 @@ ipcMain.handle("select-import-file", async () => {
   return result.canceled || !result.filePaths.length ? null : result.filePaths[0];
 });
 
-ipcMain.handle("select-directory", async () => {
+handleTrustedIpc("select-directory", async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ["openDirectory"],
   });

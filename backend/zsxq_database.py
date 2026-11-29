@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
-from .image_blob_store import migrate_images_columns, tune_sqlite_conn
+from .image_blob_store import migrate_images_columns, preferred_image_url, tune_sqlite_conn
 from .db_unique_index import apply_unique_index_migrations
 
 
@@ -864,7 +864,7 @@ class ZSXQDatabase:
             large.get('url', ''),
             large.get('width'),
             large.get('height'),
-            original.get('url', ''),
+            preferred_image_url(image_data),
             original.get('width'),
             original.get('height'),
             original.get('size'),

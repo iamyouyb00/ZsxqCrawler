@@ -12,27 +12,16 @@ echo ========================================
 
 call scripts\build-backend.bat
 if errorlevel 1 goto :error
-
-cd frontend
-if not exist node_modules (
-    echo 安装前端依赖...
-    call npm install
-    if errorlevel 1 goto :error
-)
-echo 执行 Next.js 静态导出...
-set NEXT_PUBLIC_PACKAGED=true
-call npm run build
+call scripts\build-frontend.bat
 if errorlevel 1 goto :error
-cd ..
 
-if not exist node_modules\electron-builder (
-    echo 安装 Electron 打包依赖...
-    call npm install electron electron-builder --save-dev
-    if errorlevel 1 goto :error
-)
-
-REM Patch NSIS template to disable unreliable built-in running-process check
-node scripts\patch-nsis.js
+call npm.cmd ci
+if errorlevel 1 goto :error
+call npm.cmd run verify
+if errorlevel 1 goto :error
+call npm.cmd run release:check -- --platform win --arch x64
+if errorlevel 1 goto :error
+node scripts\prepare-ffmpeg.js
 if errorlevel 1 goto :error
 
 echo 生成便携版 exe...

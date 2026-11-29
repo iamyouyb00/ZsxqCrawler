@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
 import { History, Trash2, FileText, RefreshCw, Terminal } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -55,50 +55,84 @@ export default function TaskHistoryDialog({ open, onOpenChange }: TaskHistoryDia
   const [logs, setLogs] = useState<string[]>([]);
   const [logsLoading, setLogsLoading] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
+  const mountedRef = useRef(true);
+  const historyGenerationRef = useRef(0);
+  const logsGenerationRef = useRef(0);
 
-  const loadHistory = async () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    const generation = ++historyGenerationRef.current;
+    const isCurrent = () => mountedRef.current && open && generation === historyGenerationRef.current;
     setLoading(true);
     try {
       const result = await apiClient.getTaskLogHistory();
+      if (!isCurrent()) return;
       setTasks(result.tasks || []);
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(`加载历史任务失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (open) {
-      loadHistory();
-      setSelected(null);
-      setLogs([]);
+      if (isCurrent()) setLoading(false);
     }
   }, [open]);
 
+  useEffect(() => {
+    ++historyGenerationRef.current;
+    ++logsGenerationRef.current;
+    setSelected(null);
+    setLogs([]);
+    setLogsLoading(false);
+    setConfirmClear(false);
+    if (open) {
+      setLoading(false);
+      void loadHistory();
+    } else {
+      setLoading(false);
+    }
+  }, [open, loadHistory]);
+
   const viewLogs = async (task: HistoryTask) => {
+    const generation = ++logsGenerationRef.current;
+    const isCurrent = () => mountedRef.current && open && generation === logsGenerationRef.current;
     setSelected(task);
+    setLogs([]);
     setLogsLoading(true);
     try {
       const result = await apiClient.getTaskLogs(task.task_id);
+      if (!isCurrent()) return;
       setLogs(result.logs || []);
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(`加载任务日志失败：${err instanceof Error ? err.message : String(err)}`);
       setLogs([]);
     } finally {
-      setLogsLoading(false);
+      if (isCurrent()) setLogsLoading(false);
     }
   };
 
   const clearHistory = async () => {
+    const generation = ++historyGenerationRef.current;
+    ++logsGenerationRef.current;
+    const isCurrent = () => mountedRef.current && open && generation === historyGenerationRef.current;
     try {
       const result = await apiClient.clearHistoricalTaskLogs();
-      toast.success(`已清除 ${result.cleared_tasks} 个任务的 ${result.cleared_logs} 条日志`);
-      setConfirmClear(false);
-      setSelected(null);
-      setLogs([]);
+      if (!mountedRef.current || !open) return;
+      if (isCurrent()) {
+        toast.success(`已清除 ${result.cleared_tasks} 个任务的 ${result.cleared_logs} 条日志`);
+        setConfirmClear(false);
+        setSelected(null);
+        setLogs([]);
+      }
+      // 清除成功即使与刷新并发，也要再拉取一次，避免保留清除前列表。
       await loadHistory();
     } catch (err) {
+      if (!isCurrent()) return;
       toast.error(`清除失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };

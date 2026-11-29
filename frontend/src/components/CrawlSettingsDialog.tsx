@@ -44,8 +44,8 @@ export default function CrawlSettingsDialog({
   lightSyncDays = 5,
   onSettingsChange,
 }: CrawlSettingsDialogProps) {
-  const [localCrawlInterval, setLocalCrawlInterval] = useState<number | ''>(crawlInterval);
-  const [localLongSleepInterval, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
+  const [, setLocalCrawlInterval] = useState<number | ''>(crawlInterval);
+  const [, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
   const [localPagesPerBatch, setLocalPagesPerBatch] = useState<number | ''>(pagesPerBatch);
   const [localLightSyncDays, setLocalLightSyncDays] = useState<number | ''>(lightSyncDays);
 
@@ -172,9 +172,9 @@ export default function CrawlSettingsDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
-          <DialogTitle>采集间隔设置</DialogTitle>
+          <DialogTitle>采集频率设置</DialogTitle>
           <DialogDescription>
-            调整请求间隔与批次设置，以避免触发反爬虫机制。保存后话题、评论、文件列表与图片入库都按这里的节奏请求（图片/文件按 20 次请求折算 1 页）。
+            设置请求间隔与长休眠触发页数，降低触发平台限流的风险。图片与文件请求会按比例折算为采集页数。
           </DialogDescription>
         </DialogHeader>
 
@@ -206,7 +206,7 @@ export default function CrawlSettingsDialog({
 
           {/* 爬取间隔范围 */}
           <div className="space-y-2">
-            <Label>页面爬取间隔范围 (秒)</Label>
+            <Label>页面采集间隔范围（秒）</Label>
             <div className="flex gap-2 items-center">
               <Input
                 type="number"
@@ -322,15 +322,15 @@ export default function CrawlSettingsDialog({
             </div>
             <p className="text-xs text-gray-500">
               {useRandomInterval
-                ? '达到批次大小后的随机长时间休眠范围'
-                : `达到批次大小后的固定长时间休眠 (取中间值: ${Math.round(((longSleepIntervalMin || 0) + (longSleepIntervalMax || 0)) / 2)}秒)`
+                ? '达到长休眠触发页数后的随机等待时间范围'
+                : `达到长休眠触发页数后的固定等待时间（${Math.round(((longSleepIntervalMin || 0) + (longSleepIntervalMax || 0)) / 2)} 秒）`
               }
             </p>
           </div>
 
           {/* 批次大小 */}
           <div className="space-y-2">
-            <Label>批次大小 (页面数)</Label>
+            <Label>长休眠触发页数</Label>
             <Input
               type="number"
               min="5"

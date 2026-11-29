@@ -1,32 +1,37 @@
 @echo off
-chcp 936 >nul
 setlocal
-REM 本文件必须保存为 GBK(CP936) 编码；UTF-8 会导致 cmd 解析中文行时错位
-REM 切换到项目根目录，保证从任意目录启动都能正确解析相对路径
 cd /d "%~dp0.."
-REM 前端静态导出脚本 (Windows)
+REM ASCII-only script; quality gates must pass before Next.js static export.
 
-echo === 开始构建前端 ===
-
+echo === Build frontend ===
 cd frontend
 if errorlevel 1 goto :error
 
-if not exist node_modules (
-    echo 安装前端依赖...
-    call npm install
-    if errorlevel 1 goto :error
-)
+REM Always restore the exact lockfile tree; never reuse an unknown node_modules.
+call npm.cmd ci
+if errorlevel 1 goto :error
 
-echo 执行 Next.js 静态导出...
+echo TypeScript typecheck...
+call npm.cmd run typecheck
+if errorlevel 1 goto :error
+
+echo Frontend tests...
+call npm.cmd test
+if errorlevel 1 goto :error
+
+echo ESLint...
+call npm.cmd run lint
+if errorlevel 1 goto :error
+
+echo Next.js static export...
 set NEXT_PUBLIC_PACKAGED=true
-call npm run build
+call npm.cmd run build
 if errorlevel 1 goto :error
 cd ..
 
-echo === 前端构建完成 ===
-echo 输出目录: frontend/out/
+echo === Frontend build complete: frontend\out\ ===
 exit /b 0
 
 :error
-echo [错误] 前端构建失败
+echo [ERROR] Frontend build failed.
 exit /b 1

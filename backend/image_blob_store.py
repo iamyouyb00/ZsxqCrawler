@@ -70,6 +70,9 @@ BLOB_COLUMNS: Dict[str, str] = {
 # 读取图片详情时必须排除的 BLOB 列（防止列表查询把二进制拉进内存）
 BLOB_ONLY_COLUMN = "image_data"
 
+# images 表结构版本：URL 历史补齐只随版本升级执行一次。
+IMAGE_BLOB_SCHEMA_VERSION = 1
+
 
 @dataclass
 class PreparedImage:
@@ -247,13 +250,80 @@ def looks_like_image(raw: bytes) -> bool:
     return _guess_content_type(raw) != "application/octet-stream"
 
 
+def preferred_image_url(image_data: Dict[str, Any]) -> str:
+    """按 original → large → thumbnail 选择可下载的图片 URL。"""
+    if not isinstance(image_data, dict):
+        return ""
+    for key in ("original", "large", "thumbnail"):
+        variant = image_data.get(key)
+        if not isinstance(variant, dict):
+            continue
+        url = variant.get("url")
+        if isinstance(url, str) and url.strip():
+            return url.strip()
+    return ""
+
+
+def _backfill_missing_original_urls(conn: sqlite3.Connection, table: str) -> int:
+    """执行 URL 补齐但不提交，供迁移逻辑与公开 helper 复用。"""
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if "original_url" not in columns:
+        return 0
+    fallback_columns = [
+        column for column in ("large_url", "thumbnail_url") if column in columns
+    ]
+    if not fallback_columns:
+        return 0
+    fallback_parts = [f"NULLIF(TRIM({column}), '')" for column in fallback_columns]
+    fallback_expr = (
+        fallback_parts[0]
+        if len(fallback_parts) == 1
+        else "COALESCE(" + ", ".join(fallback_parts) + ")"
+    )
+    cursor = conn.execute(
+        f"UPDATE {table} SET original_url={fallback_expr} "
+        f"WHERE (original_url IS NULL OR TRIM(original_url)='')"
+    )
+    return cursor.rowcount or 0
+
+
+def backfill_missing_original_urls(conn: sqlite3.Connection, table: str = "images") -> int:
+    """把历史数据中缺失的 original_url 补齐为 large/thumbnail URL。"""
+    try:
+        updated = _backfill_missing_original_urls(conn, table)
+        conn.commit()
+        return updated
+    except sqlite3.Error:
+        conn.rollback()
+        return 0
+
+
+def _pending_url_expression(conn: sqlite3.Connection, table: str, alias: str = "") -> str:
+    """返回待入库查询使用的 URL 兜底表达式，兼容缺少 URL 列的旧表。"""
+    prefix = f"{alias}." if alias else ""
+    try:
+        columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        columns = set()
+    available = [
+        column for column in ("original_url", "large_url", "thumbnail_url")
+        if column in columns
+    ]
+    if not available:
+        return f"{prefix}original_url"
+    parts = [f"NULLIF(TRIM({prefix}{column}), '')" for column in available]
+    return parts[0] if len(parts) == 1 else "COALESCE(" + ", ".join(parts) + ")"
+
+
 def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> int:
     """给指定库的 images 表补齐 BLOB 列。返回新增列数。
 
     幂等：已存在的列跳过。适用于话题库/文件库/专栏库。
+    历史 URL 补齐仅随 schema 版本变化执行，避免每次启动全表 UPDATE。
     """
     # 顺手把连接切到 WAL：批量写大 BLOB 时不再独占锁冻住所有读请求
     tune_sqlite_conn(conn)
+    previous_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
     existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     added = 0
     for name, col_type in BLOB_COLUMNS.items():
@@ -273,6 +343,15 @@ def migrate_images_columns(conn: sqlite3.Connection, table: str = "images") -> i
         conn.commit()
     except sqlite3.Error:
         pass
+    # 仅首次升级或确实新增列时补齐历史 URL；失败则不推进版本，下次启动重试。
+    if added or previous_version < IMAGE_BLOB_SCHEMA_VERSION:
+        try:
+            _backfill_missing_original_urls(conn, table)
+            next_version = max(previous_version, IMAGE_BLOB_SCHEMA_VERSION)
+            conn.execute(f"PRAGMA user_version = {next_version}")
+            conn.commit()
+        except sqlite3.Error:
+            conn.rollback()
     return added
 
 
@@ -387,17 +466,22 @@ def list_pending_images(
     after_image_id: int = 0,
     skip_marked: bool = False,
 ) -> List[Tuple[int, str]]:
-    """列出尚未入库且有原图 URL 的图片，供批量补入库使用。
+    """列出尚未入库且有可用 URL 的图片，供批量补入库使用。
 
     按 image_id 升序稳定分页。after_image_id 用于游标推进：调用方处理完一批后
     把最后一条 image_id 作为下一轮的起点，避免持续失败的图片被反复选中导致死循环。
     ``skip_marked=True`` 时排除已标记不可恢复（blob_skip_at 非空）的图片，即永久跳过。
     """
+    url_expr = (
+        _pending_url_expression(conn, table)
+        if url_column == "original_url"
+        else url_column
+    )
     where = [
         "image_data IS NULL",
         "image_id > ?",
-        f"{url_column} IS NOT NULL",
-        f"{url_column} != ''",
+        f"({url_expr}) IS NOT NULL",
+        f"({url_expr}) != ''",
     ]
     params: List[Any] = [after_image_id]
     if skip_marked:
@@ -407,7 +491,7 @@ def list_pending_images(
         return [
             (row[0], row[1])
             for row in conn.execute(
-                f"SELECT image_id, {url_column} FROM {table} "
+                f"SELECT image_id, {url_expr} FROM {table} "
                 f"WHERE {' AND '.join(where)} "
                 f"ORDER BY image_id ASC LIMIT ?",
                 params,
@@ -430,11 +514,12 @@ def list_pending_images_with_topic(
     过期（知识星球签名 URL 的 e 参数过期）时重新拉取话题详情刷新链接。
     表结构没有 topic_id 列时返回空列表，由调用方回退到旧查询。
     """
+    url_expr = _pending_url_expression(conn, table)
     where = [
         "image_data IS NULL",
         "image_id > ?",
-        "original_url IS NOT NULL",
-        "original_url != ''",
+        f"({url_expr}) IS NOT NULL",
+        f"({url_expr}) != ''",
     ]
     params: List[Any] = [after_image_id]
     if skip_marked:
@@ -444,7 +529,7 @@ def list_pending_images_with_topic(
         return [
             (int(row[0]), str(row[1] or ""), str(row[2] or ""))
             for row in conn.execute(
-                f"SELECT image_id, original_url, topic_id FROM {table} "
+                f"SELECT image_id, {url_expr}, topic_id FROM {table} "
                 f"WHERE {' AND '.join(where)} "
                 f"ORDER BY image_id ASC LIMIT ?",
                 params,
@@ -490,7 +575,8 @@ def list_pending_images_recent(
     以 (create_time, image_id) 作为游标稳定翻页；没有 topics 表或没有该列时
     退化为 image_id 倒序（仍是「尽量新」的顺序）。
     """
-    where = ["i.image_data IS NULL", "i.original_url IS NOT NULL", "i.original_url != ''"]
+    url_expr = _pending_url_expression(conn, table, alias="i")
+    where = ["i.image_data IS NULL", f"({url_expr}) IS NOT NULL", f"({url_expr}) != ''"]
     if skip_marked:
         where.append("i.blob_skip_at IS NULL")
 
@@ -504,7 +590,7 @@ def list_pending_images_recent(
     params: List[Any] = []
     if use_topic_time:
         select = (
-            f"SELECT i.image_id, i.original_url, {topic_expr}, "
+            f"SELECT i.image_id, {url_expr}, {topic_expr}, "
             f"COALESCE(t.create_time, '') FROM {table} i "
             f"LEFT JOIN topics t ON t.topic_id = i.topic_id"
         )
@@ -516,7 +602,7 @@ def list_pending_images_recent(
             params.extend([after_create_time, after_create_time, after_image_id])
         order = "ORDER BY COALESCE(t.create_time,'') DESC, i.image_id DESC"
     else:
-        select = f"SELECT i.image_id, i.original_url, {topic_expr}, '' FROM {table} i"
+        select = f"SELECT i.image_id, {url_expr}, {topic_expr}, '' FROM {table} i"
         if after_image_id:
             where.append("i.image_id < ?")
             params.append(after_image_id)
@@ -660,38 +746,14 @@ def find_image_ids_by_url(conn: sqlite3.Connection, url: str, table: str = "imag
 
 
 def fetch_url(url: str, timeout: int = 30, cookie: Optional[str] = None) -> Optional[Tuple[bytes, str]]:
-    """从 original_url 下载原图字节。带账号 Cookie 并拒绝占位图；失败返回 None。"""
+    """安全下载原图字节；复用图片缓存的 URL、DNS、重定向与大小限制。"""
     if not url:
         return None
     try:
-        import requests
+        # 延迟导入避免 image_cache_manager 与当前模块的初始化循环依赖。
+        from .image_cache_manager import download_image_bytes
 
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
-            "Referer": "https://wx.zsxq.com/",
-            "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
-        }
-        if cookie and cookie != "your_cookie_here":
-            headers["Cookie"] = cookie
-        response = requests.get(url, headers=headers, timeout=timeout)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
-        raw = response.content
-        if not raw or is_placeholder_image(raw):
-            return None
-        # 校验 1：Content-Type 必须是图片类型
-        if content_type and not (
-            content_type.startswith("image/") or "octet-stream" in content_type
-        ):
-            return None
-        # 校验 2：按文件头识别，拒绝 HTML/文本伪装的"图片"
-        guessed = _guess_content_type(raw)
-        if guessed == "application/octet-stream" and not content_type.startswith("image/"):
-            return None
-        if not content_type.startswith("image/"):
-            content_type = guessed
-        return raw, content_type
+        return download_image_bytes(url, timeout=timeout, cookie=cookie)
     except Exception:
         return None
 

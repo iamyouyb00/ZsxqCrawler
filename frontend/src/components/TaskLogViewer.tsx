@@ -6,8 +6,9 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { ScrollArea } from '@/components/ui/scroll-area';
 import { X, Minimize2, Maximize2, Terminal, MessageSquare, Square, AlertTriangle } from 'lucide-react';
-import { getApiBaseUrl } from '@/lib/api';
+import { apiClient, getApiBaseUrl, withApiToken } from '@/lib/api';
 import { getTaskStatusLabel } from '@/lib/task-utils';
+import { claimUniqueLogEvent, isTerminalTaskStatus } from '@/lib/task-log-utils';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -31,6 +32,7 @@ interface LogMessage {
   type: 'log' | 'status' | 'heartbeat';
   message?: string;
   status?: string;
+  id?: string | number;
 }
 
 export default function TaskLogViewer({
@@ -49,74 +51,112 @@ export default function TaskLogViewer({
   const [expiredMessage, setExpiredMessage] = useState('');
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const eventSourceRef = useRef<EventSource | null>(null);
+  const seenEventIdsRef = useRef(new Set<string>());
+  const connectionGenerationRef = useRef(0);
+  const onTaskStopRef = useRef(onTaskStop);
 
   useEffect(() => {
-    if (!taskId) return;
+    onTaskStopRef.current = onTaskStop;
+  }, [onTaskStop]);
 
-    // 建立SSE连接（打包环境端口由 Electron 动态分配）
-    const API_BASE_URL = getApiBaseUrl();
-    const eventSource = new EventSource(`${API_BASE_URL}/api/tasks/${taskId}/stream`);
-    eventSourceRef.current = eventSource;
+  useEffect(() => {
+    const generation = ++connectionGenerationRef.current;
+    setLogs([]);
+    setStatus('pending');
+    setIsConnected(false);
+    setStopping(false);
+    setShowExpiredDialog(false);
+    setExpiredMessage('');
+    seenEventIdsRef.current = new Set();
 
-    eventSource.onopen = () => {
-      setIsConnected(true);
-      console.log('SSE连接已建立');
+    if (!taskId) {
+      eventSourceRef.current?.close();
+      eventSourceRef.current = null;
+      return;
+    }
+
+    let disposed = false;
+    const statusController = new AbortController();
+    const closeStream = (stream: EventSource) => {
+      if (eventSourceRef.current === stream) eventSourceRef.current = null;
+      stream.close();
+      if (!disposed && generation === connectionGenerationRef.current) setIsConnected(false);
     };
 
-    eventSource.onmessage = (event) => {
+    // 历史终态先查询再决定是否连接，避免 EventSource 对已结束任务无限重连。
+    const connectStream = async () => {
+      if (disposed || generation !== connectionGenerationRef.current) return;
       try {
-        const data: LogMessage = JSON.parse(event.data);
-        
-        if (data.type === 'log' && data.message) {
-          setLogs(prev => [...prev, data.message!]);
-
-          // 检测过期相关的日志消息
-          if (data.message.includes('会员已过期') || data.message.includes('成员体验已到期')) {
-            setExpiredMessage(data.message);
-            setShowExpiredDialog(true);
+        const task = await apiClient.getTask(taskId, {
+          signal: statusController.signal,
+          timeoutMs: 10_000,
+        });
+        if (disposed || generation !== connectionGenerationRef.current) return;
+        if (isTerminalTaskStatus(task.status)) {
+          setStatus(task.status);
+          try {
+            const history = await apiClient.getTaskLogs(taskId, { signal: statusController.signal, timeoutMs: 10_000 });
+            if (!disposed && generation === connectionGenerationRef.current) {
+              setLogs(history.logs || []);
+            }
+          } catch {
+            // 历史日志读取失败不影响终态展示。
           }
-        } else if (data.type === 'status' && data.status) {
-          setStatus(data.status);
-          // 不再将状态信息添加到日志中，只更新状态
+          if (task.status === 'unknown') onTaskStopRef.current?.();
+          return;
+        }
+      } catch {
+        // 状态查询失败或取消时仍允许当前任务尝试 SSE；取消后会被 generation 拦住。
+      }
+      if (disposed || generation !== connectionGenerationRef.current) return;
 
-          // 如果任务完成或失败，关闭SSE连接
-          if (data.status === 'completed' || data.status === 'failed') {
-            console.log(`任务${data.status}，关闭SSE连接`);
-            eventSource.close();
-            setIsConnected(false);
+      const API_BASE_URL = getApiBaseUrl();
+      const streamUrl = withApiToken(`${API_BASE_URL}/api/tasks/${taskId}/stream`);
+      const eventSource = new EventSource(streamUrl);
+      eventSourceRef.current = eventSource;
 
-            // 调用任务停止回调
-            if (onTaskStop) {
-              onTaskStop();
+      eventSource.onopen = () => {
+        if (!disposed && generation === connectionGenerationRef.current) setIsConnected(true);
+      };
+
+      eventSource.onmessage = (event) => {
+        if (disposed || generation !== connectionGenerationRef.current) return;
+        try {
+          const data: LogMessage = JSON.parse(event.data);
+          if (data.type === 'log' && data.message) {
+            const message = data.message;
+            if (!claimUniqueLogEvent(event.lastEventId || data.id, seenEventIdsRef.current)) return;
+            setLogs(prev => [...prev, message]);
+            if (message.includes('会员已过期') || message.includes('成员体验已到期')) {
+              setExpiredMessage(message);
+              setShowExpiredDialog(true);
+            }
+          } else if (data.type === 'status' && data.status) {
+            setStatus(data.status);
+            if (isTerminalTaskStatus(data.status)) {
+              closeStream(eventSource);
+              onTaskStopRef.current?.();
             }
           }
+        } catch (error) {
+          console.error('解析SSE消息失败:', error);
         }
-        // heartbeat 不需要处理
-      } catch (error) {
-        console.error('解析SSE消息失败:', error);
-      }
-    };
+      };
 
-    eventSource.onerror = (error) => {
-      console.error('SSE连接错误:', error);
-      setIsConnected(false);
+      eventSource.onerror = () => {
+        if (!disposed && generation === connectionGenerationRef.current) setIsConnected(false);
+      };
     };
+    void connectStream();
 
     return () => {
-      eventSource.close();
+      disposed = true;
+      statusController.abort();
+      if (connectionGenerationRef.current === generation) connectionGenerationRef.current += 1;
+      eventSourceRef.current?.close();
       eventSourceRef.current = null;
     };
   }, [taskId]);
-
-  // 监听状态变化，确保任务完成时关闭连接
-  useEffect(() => {
-    if ((status === 'completed' || status === 'failed' || status === 'cancelled') && eventSourceRef.current) {
-      console.log(`状态变为${status}，确保SSE连接已关闭`);
-      eventSourceRef.current.close();
-      eventSourceRef.current = null;
-      setIsConnected(false);
-    }
-  }, [status]);
 
   // 自动滚动到底部
   useEffect(() => {
@@ -179,36 +219,16 @@ export default function TaskLogViewer({
   const handleStopTask = async () => {
     if (!taskId || stopping) return;
 
+    const generation = connectionGenerationRef.current;
     try {
       setStopping(true);
-      const { apiClient } = await import('@/lib/api');
       await apiClient.stopTask(taskId);
 
-      if (onTaskStop) {
-        onTaskStop();
-      }
+      if (generation === connectionGenerationRef.current) onTaskStopRef.current?.();
     } catch (error) {
       console.error('停止任务失败:', error);
     } finally {
-      setStopping(false);
-    }
-  };
-
-  const getLogIcon = (type: string): string => {
-    switch (type) {
-      case 'start': return '🚀';
-      case 'success': return '✅';
-      case 'error': return '❌';
-      case 'stats': return '📊';
-      case 'storage': return '💾';
-      case 'time': return '⏰';
-      case 'debug': return '🔍';
-      case 'warning': return '⚠️';
-      case 'network': return '📡';
-      case 'summary': return '🎉';
-      case 'progress': return '📄';
-      case 'status': return '🔄';
-      default: return 'ℹ️';
+      if (generation === connectionGenerationRef.current) setStopping(false);
     }
   };
 

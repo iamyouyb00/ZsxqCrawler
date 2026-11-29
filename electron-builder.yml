@@ -6,10 +6,14 @@ directories:
   output: dist
   buildResources: assets
 
+npmRebuild: false
+
 files:
   - electron/**/*
+  - '!electron/**/*.test.js'
   - frontend/out/**/*
   - assets/**/*
+  - '!assets/vendor/ffmpeg/**/*'
   - package.json
 
 extraResources:
@@ -29,6 +33,11 @@ extraResources:
     to: LICENSE.txt
   - from: docs/COMMERCIAL_LICENSE.md
     to: COMMERCIAL_LICENSE.txt
+  # Optional. Stage a user-supplied build with scripts/prepare-ffmpeg.js first.
+  - from: assets/vendor/ffmpeg/${os}-${arch}
+    to: vendor/ffmpeg/${os}-${arch}
+    filter:
+      - '**/*'
 
 win:
   target:
@@ -49,6 +58,8 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: 知识星球数据采集器
   artifactName: ZsxqCrawler-Setup-${version}.${ext}
+  deleteAppDataOnUninstall: false
+  uninstallDisplayName: ${productName}
 
 portable:
   artifactName: ZsxqCrawler-${version}-portable.${ext}

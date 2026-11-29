@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { Activity, Download, FolderOpen, Settings2, ShieldCheck, Wrench } from 'lucide-react';
+import { Activity, AlertCircle, Download, FolderOpen, Loader2, RefreshCw, Settings2, ShieldCheck, Wrench } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
 import McpPromptDialog from '@/components/McpPromptDialog';
@@ -29,15 +29,65 @@ export default function SettingsPage() {
     long_delay_min: 30,
     long_delay_max: 60,
   });
+  const [settingsLoading, setSettingsLoading] = useState(true);
+  const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [settingsReloadKey, setSettingsReloadKey] = useState(0);
 
   useEffect(() => {
-    apiClient.getCrawlSettings().then(setCrawlSettings).catch(() => undefined);
-    apiClient.getDownloaderSettings().then(setDownloadSettings).catch(() => undefined);
-  }, []);
+    let cancelled = false;
+    setSettingsLoading(true);
+    setSettingsError(null);
+
+    Promise.allSettled([
+      apiClient.getCrawlSettings(),
+      apiClient.getDownloaderSettings(),
+    ]).then(([crawlResult, downloadResult]) => {
+      if (cancelled) return;
+
+      if (crawlResult.status === 'fulfilled') {
+        setCrawlSettings(crawlResult.value);
+      }
+      if (downloadResult.status === 'fulfilled') {
+        setDownloadSettings(downloadResult.value);
+      }
+
+      const failures: string[] = [];
+      if (crawlResult.status === 'rejected') {
+        failures.push(`采集设置：${crawlResult.reason instanceof Error ? crawlResult.reason.message : String(crawlResult.reason)}`);
+      }
+      if (downloadResult.status === 'rejected') {
+        failures.push(`下载设置：${downloadResult.reason instanceof Error ? downloadResult.reason.message : String(downloadResult.reason)}`);
+      }
+      if (failures.length > 0) {
+        setSettingsError(`设置加载失败（${failures.join('；')}）`);
+      }
+    }).finally(() => {
+      if (!cancelled) setSettingsLoading(false);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [settingsReloadKey]);
 
   return (
     <ProductShell title="系统设置" description="常规、采集、下载、桌面集成与高级工具">
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      {settingsLoading && (
+        <div role="status" className="mb-4 flex items-center gap-2 rounded-lg border border-border bg-muted/30 p-3 text-sm text-muted-foreground">
+          <Loader2 className="h-4 w-4 animate-spin" />
+          正在加载设置...
+        </div>
+      )}
+      {!settingsLoading && settingsError && (
+        <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/30 bg-destructive/5 p-3 text-sm text-destructive">
+          <span className="flex min-w-0 items-center gap-2"><AlertCircle className="h-4 w-4 shrink-0" />{settingsError}</span>
+          <Button type="button" size="sm" variant="outline" onClick={() => setSettingsReloadKey((value) => value + 1)}>
+            <RefreshCw className="mr-2 h-4 w-4" />
+            重试
+          </Button>
+        </div>
+      )}
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3" aria-busy={settingsLoading}>
         <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Settings2 className="h-4 w-4" />常规与桌面集成</CardTitle></CardHeader>
           <CardContent className="space-y-3">
@@ -50,7 +100,7 @@ export default function SettingsPage() {
           <CardHeader><CardTitle className="flex items-center gap-2"><Activity className="h-4 w-4" />采集设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数与轻量同步窗口，保存后写入配置；话题、评论、文件与图片入库都按这里的节奏请求。</p>
-            <Button variant="outline" onClick={() => setCrawlOpen(true)}>编辑采集设置</Button>
+            <Button variant="outline" onClick={() => setCrawlOpen(true)} disabled={settingsLoading}>编辑采集设置</Button>
           </CardContent>
         </Card>
 
@@ -58,7 +108,7 @@ export default function SettingsPage() {
           <CardHeader><CardTitle className="flex items-center gap-2"><Download className="h-4 w-4" />下载设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">文件下载间隔、长休眠与批次大小。</p>
-            <Button variant="outline" onClick={() => setDownloadOpen(true)}>编辑下载设置</Button>
+            <Button variant="outline" onClick={() => setDownloadOpen(true)} disabled={settingsLoading}>编辑下载设置</Button>
           </CardContent>
         </Card>
 

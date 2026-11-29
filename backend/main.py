@@ -8,21 +8,23 @@ import sys
 import asyncio
 import base64
 import gc
+import ipaddress
 import shutil
 import io
 import posixpath
+import socket
 import sqlite3
 import tempfile
 import threading
 import zipfile
-from typing import Dict, Any, Optional, List, Literal, Tuple
+from typing import Dict, Any, Optional, List, Literal, NamedTuple, Tuple
 from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 import json
 import re
 import requests
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, FileResponse
 from pydantic import BaseModel, Field, field_validator
@@ -30,8 +32,9 @@ from starlette.background import BackgroundTask
 import uvicorn
 import mimetypes
 import random
+import secrets
 import time
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 
 async def async_requests_get(url, headers=None, timeout=30, **kwargs):
@@ -86,12 +89,14 @@ from .logger_config import (
     list_task_log_files,
     log_info,
     log_task_event,
+    redact_sensitive,
     log_warning,
     read_task_log_file,
 )
 from .zsxq_retry import (
     GLOBAL_API_MAX_RETRIES,
     is_global_retry_code,
+    normalize_error_code,
     retry_wait_seconds,
     should_retry_api_code,
 )
@@ -157,13 +162,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log_error(f"应用启动: 定时调度器启动失败: {e}", exception=e)
 
-    yield
-    if _schedule_manager:
-        try:
-            await _schedule_manager.stop()
-        except Exception as e:
-            log_error(f"应用关闭: 定时调度器停止失败: {e}", exception=e)
-    log_info("应用关闭: lifespan 退出")
+    try:
+        yield
+    finally:
+        await _shutdown_runtime()
+        log_info("应用关闭: lifespan 退出")
 
 
 app = FastAPI(
@@ -173,11 +176,31 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# 配置CORS
+# Electron 启动时通过环境变量注入随机令牌；直接运行后端未设置令牌时保持兼容。
+API_TOKEN = os.getenv("ZSXQ_API_TOKEN", "").strip()
+
+
+@app.middleware("http")
+async def require_api_token(request: Request, call_next):
+    """为桌面端本机 API 增加令牌校验，阻止局域网页面和恶意网站调用。"""
+    if not API_TOKEN or request.method == "OPTIONS" or request.url.path == "/api/health":
+        return await call_next(request)
+
+    supplied_token = request.headers.get("X-API-Token") or request.query_params.get("access_token", "")
+    if not supplied_token or not secrets.compare_digest(supplied_token.encode("utf-8"), API_TOKEN.encode("utf-8")):
+        return Response(
+            status_code=401,
+            content='{"detail":"Unauthorized"}',
+            media_type="application/json",
+        )
+    return await call_next(request)
+
+
+# 配置CORS；鉴权使用 X-API-Token，不依赖 Cookie，因此关闭凭据模式。
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # 前端地址
-    allow_credentials=True,
+    allow_origins=["*"],  # 令牌鉴权下允许任意源，无令牌请求仍会被拒绝
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -233,6 +256,7 @@ current_tasks: Dict[str, Dict[str, Any]] = {}
 task_counter = 0
 task_state_lock = threading.Lock()
 task_logs: Dict[str, List[str]] = {}  # 存储任务日志
+task_log_sequences: Dict[str, int] = {}  # SSE 单调递增日志序号
 # 从磁盘恢复的历史任务元数据（current_tasks 里没有这些任务，避免误显示为运行中）
 task_log_metadata: Dict[str, Dict[str, Any]] = {}
 
@@ -286,6 +310,21 @@ sse_connections: Dict[str, List] = {}  # 存储SSE连接
 task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
 task_pause_events: Dict[str, threading.Event] = {}  # 任务暂停/继续事件：set=运行，clear=暂停
 file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
+
+# 同一群组的采集/下载任务必须串行，避免并发写 SQLite 和重复请求。
+_GROUP_EXCLUSIVE_TASK_TYPES = {
+    "crawl_historical", "crawl_all", "crawl_incremental", "crawl_latest_until_complete",
+    "crawl_time_range", "collect_files", "download_files", "download_file", "download_single_file", "columns_fetch",
+    "image_backfill", "image_repair",
+}
+_active_group_tasks: Dict[str, str] = {}
+_group_mutations_in_progress: set = set()
+_background_asyncio_tasks: set = set()
+_background_asyncio_task_ids: Dict[asyncio.Task, str] = {}
+_background_threads: set = set()
+_task_worker_events: Dict[str, threading.Event] = {}
+_background_threads_lock = threading.Lock()
+_shutdown_event = threading.Event()
 
 # 定时采集+下载调度器（在 lifespan 中启动）
 _schedule_manager: Optional[ScheduleManager] = None
@@ -504,7 +543,9 @@ class CrawlSettingsRequest(BaseModel):
 class FileDownloadRequest(BaseModel):
     max_files: Optional[int] = Field(default=None, description="最大下载文件数")
     sort_by: str = Field(default="download_count", description="排序方式: download_count 或 create_time")
-    collect_mode: Optional[str] = Field(default=None, description="按时间下载前的文件列表刷新模式: latest 或 range")
+    status_filter: str = Field(default="pending", min_length=1, max_length=32, pattern=r"^[a-z_]+$", description="数据库下载状态筛选")
+    file_ids: Optional[List[str]] = Field(default=None, description="仅下载指定文件ID，ID按字符串传递以避免精度丢失")
+    collect_mode: Optional[Literal["latest", "range", "none"]] = Field(default=None, description="下载前的文件列表刷新模式，none 表示跳过收集")
     start_time: Optional[str] = Field(default=None, description="按时间下载的开始时间，支持 YYYY-MM-DD 或 ISO8601")
     end_time: Optional[str] = Field(default=None, description="按时间下载的结束时间，默认当前时间")
     last_days: Optional[int] = Field(default=None, ge=1, le=3650, description="按时间下载最近N天")
@@ -516,6 +557,16 @@ class FileDownloadRequest(BaseModel):
     download_interval_max: Optional[float] = Field(default=None, ge=1.0, le=300.0, description="随机下载间隔最大值（秒）")
     long_sleep_interval_min: Optional[float] = Field(default=None, ge=10.0, le=3600.0, description="随机长休眠间隔最小值（秒）")
     long_sleep_interval_max: Optional[float] = Field(default=None, ge=10.0, le=3600.0, description="随机长休眠间隔最大值（秒）")
+
+    @field_validator("file_ids")
+    @classmethod
+    def normalize_file_ids(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return None
+        normalized = [file_id.strip() for file_id in value]
+        if any(not file_id for file_id in normalized):
+            raise ValueError("file_ids 不能包含空ID")
+        return normalized
 
 class ScheduleWindowModel(BaseModel):
     start: str = Field(default="08:00", description="时间段开始 HH:MM")
@@ -675,35 +726,112 @@ def is_configured() -> bool:
     """检查是否已配置至少一个可用的认证Cookie（账号管理或config.toml 均可）"""
     return get_primary_cookie() is not None
 
-def create_task(task_type: str, description: str, group_id: Optional[str] = None) -> str:
-    """创建新任务。group_id 用于任务列表展示所属社群。"""
+def validate_group_id(group_id: str) -> str:
+    """统一校验群组 ID，避免路径穿越和无效数据库请求。"""
+    normalized = str(group_id)
+    if not normalized or not normalized.isascii() or not normalized.isdigit():
+        raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
+    return normalized
+
+
+def validate_pagination(page: int, per_page: int, max_per_page: int = 200) -> Tuple[int, int]:
+    if page < 1 or page > 1_000_000:
+        raise HTTPException(status_code=400, detail="页码超出有效范围")
+    if per_page < 1 or per_page > max_per_page:
+        raise HTTPException(status_code=400, detail=f"每页数量必须在 1 到 {max_per_page} 之间")
+    return page, per_page
+
+
+def create_task(
+    task_type: str,
+    description: str,
+    group_id: Optional[str] = None,
+    group_ids: Optional[List[str]] = None,
+    reserve_groups: bool = True,
+) -> str:
+    """创建新任务；同群采集/下载任务原子互斥，返回 409 而非静默并发。"""
     global task_counter
+    normalized_group_id: Optional[str] = None
+    if group_id is not None:
+        raw_group_id = str(group_id)
+        # 定时多群任务使用显示文案；真实群组 ID 必须通过 group_ids 校验并登记。
+        if task_type == "scheduled_cycle" and re.fullmatch(r"\d+ 个群组", raw_group_id):
+            normalized_group_id = raw_group_id
+        else:
+            normalized_group_id = validate_group_id(raw_group_id)
+
+    normalized_group_ids: List[str] = []
+    if group_ids is not None:
+        normalized_group_ids = list(dict.fromkeys(validate_group_id(item) for item in group_ids))
+
+    exclusive_group_ids = normalized_group_ids or (
+        [normalized_group_id]
+        if task_type in _GROUP_EXCLUSIVE_TASK_TYPES
+        and normalized_group_id
+        and normalized_group_id.isascii()
+        and normalized_group_id.isdigit()
+        else []
+    )
+
+    all_group_ids = list(dict.fromkeys(normalized_group_ids + exclusive_group_ids))
+    if not reserve_groups:
+        exclusive_group_ids = []
+
     with task_state_lock:
+        if _shutdown_event.is_set():
+            raise HTTPException(status_code=503, detail="服务正在关闭，无法创建新任务")
+        if (
+            normalized_group_id in _group_mutations_in_progress
+            or "*" in _group_mutations_in_progress
+            or any(group in _group_mutations_in_progress for group in all_group_ids)
+        ):
+            raise HTTPException(status_code=409, detail="本地数据正在删除或重置，请稍后重试")
+        for exclusive_group_id in exclusive_group_ids:
+            active_task_id = _active_group_tasks.get(exclusive_group_id)
+            if active_task_id:
+                active_task = current_tasks.get(active_task_id) or {}
+                if active_task.get("status") in {"pending", "running", "paused", "stopping"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"群组 {exclusive_group_id} 已有正在执行的任务: {active_task_id}",
+                    )
+                _active_group_tasks.pop(exclusive_group_id, None)
+
         task_counter += 1
         task_id = f"task_{task_counter}_{int(datetime.now().timestamp())}"
-
         current_tasks[task_id] = {
             "task_id": task_id,
             "type": task_type,
             "status": "pending",
             "message": description,
-            "group_id": str(group_id) if group_id else None,
+            "group_id": normalized_group_id,
             "result": None,
             "progress": None,
             "created_at": datetime.now(),
             "updated_at": datetime.now(),
-            "started_at": None
+            "started_at": None,
         }
-
-        # 初始化任务日志、停止标志与暂停事件
+        if all_group_ids:
+            current_tasks[task_id]["group_ids"] = all_group_ids
         task_logs[task_id] = []
+        task_log_sequences[task_id] = 0
         task_stop_flags[task_id] = False
         pause_event = threading.Event()
         pause_event.set()  # set=运行中；clear=已暂停
         task_pause_events[task_id] = pause_event
+        if reserve_groups:
+            for exclusive_group_id in exclusive_group_ids:
+                _active_group_tasks[exclusive_group_id] = task_id
+        else:
+            # 采集完成后自动入库复用父任务的群组租约，避免父任务退出后出现并发空窗。
+            for group in all_group_ids:
+                owner_id = _active_group_tasks.get(group)
+                owner = current_tasks.get(owner_id, {})
+                if owner_id and owner.get("status") in {"pending", "running", "paused", "stopping"}:
+                    if group in {str(item) for item in (owner.get("group_ids") or [])}:
+                        _active_group_tasks[group] = task_id
 
     add_task_log(task_id, f"任务创建: {description}")
-
     return task_id
 
 # 采集/下载日志中的进度特征：页面 3/10、检查页面 3、下载器 【3/10】/【第3个文件】
@@ -792,15 +920,15 @@ def _update_task_progress_from_log(task_id: str, log_message: str) -> None:
 
 def add_task_log(task_id: str, log_message: str, group_id: Optional[str] = None):
     """添加任务日志；group_id 用于覆盖落盘归属（多群任务按当前处理的群记录）。"""
-    if task_id not in task_logs:
-        task_logs[task_id] = []
-
+    log_message = redact_sensitive(log_message)
     timestamp = datetime.now().strftime("%H:%M:%S")
     formatted_log = f"[{timestamp}] {log_message}"
-    task_logs[task_id].append(formatted_log)
-
-    task_info = current_tasks.get(task_id, {})
-    _update_task_progress_from_log(task_id, log_message)
+    with task_state_lock:
+        logs = task_logs.setdefault(task_id, [])
+        logs.append(formatted_log)
+        task_log_sequences[task_id] = task_log_sequences.get(task_id, len(logs) - 1) + 1
+        task_info = current_tasks.get(task_id, {})
+        _update_task_progress_from_log(task_id, log_message)
 
     log_level = _infer_task_log_level(log_message)
     try:
@@ -815,7 +943,7 @@ def add_task_log(task_id: str, log_message: str, group_id: Optional[str] = None)
         # 任务日志落盘失败不能影响任务本身，错误仍尽量写入全局日志。
         log_error(f"写入任务日志失败: task_id={task_id}, error={exc}", exception=exc)
 
-    # 广播日志到所有SSE连接
+    # SSE 当前采用有界轮询，保留扩展点供后续主动广播。
     broadcast_log(task_id, formatted_log)
 
 
@@ -831,10 +959,12 @@ def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
                 continue
 
             task_logs[task_id] = []
+            task_log_sequences[task_id] = 0
             for entry in entries:
                 ts = entry.get("timestamp", "")
                 short_ts = ts[11:19] if len(ts) >= 19 else datetime.fromtimestamp(mtime).strftime("%H:%M:%S")
                 task_logs[task_id].append(f"[{short_ts}] {entry['message']}")
+                task_log_sequences[task_id] += 1
 
             metadata = next(
                 (entry for entry in entries if entry.get("group_id") not in (None, "", "-")),
@@ -926,9 +1056,20 @@ def update_task(
     message: str,
     result: Any = _TASK_RESULT_UNSET,
 ):
-    """更新任务状态；不传 result 时保留已有结果，避免暂停/停止/继续清空结果。"""
-    if task_id in current_tasks:
-        task = current_tasks[task_id]
+    """更新任务状态；stopping 只能收敛为 cancelled，避免停止后僵尸复活。"""
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if not task:
+            return
+        previous_status = task.get("status")
+        if previous_status in {"completed", "failed", "cancelled"}:
+            return
+        if previous_status == "stopping" and status in {"completed", "failed"}:
+            status = "cancelled"
+            message = "任务已被用户停止"
+        if previous_status == "stopping" and status not in {"cancelled", "stopping"}:
+            return
+
         now = datetime.now()
         updates: Dict[str, Any] = {
             "status": status,
@@ -937,20 +1078,18 @@ def update_task(
         }
         if result is not _TASK_RESULT_UNSET:
             updates["result"] = result
-        # 首次进入 running 时记录真实开始时间（只记一次）
         if status == "running" and not task.get("started_at"):
             updates["started_at"] = now
-
         task.update(updates)
 
-        # 状态日志先落盘，再把完成态进度收尾为 100%，避免被后续日志解析覆盖
-        add_task_log(task_id, f"状态更新: {message}")
         if status == "completed":
             progress = dict(task.get("progress") or {})
             progress["percent"] = 100.0
             if progress.get("total"):
                 progress["current"] = progress["total"]
             task["progress"] = progress
+
+    add_task_log(task_id, f"状态更新: {message}")
 
 
 def _get_latest_topic_time(group_id: str) -> Optional[str]:
@@ -1016,88 +1155,120 @@ def complete_crawl_task(
 
 
 def stop_task(task_id: str) -> bool:
-    """停止任务"""
-    if task_id not in current_tasks:
-        return False
+    """请求停止任务；工作线程退出或宽限期结束后才标记 cancelled。"""
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if not task:
+            return False
+        if task.get("status") == "stopping":
+            return True
+        if task.get("status") not in {"pending", "running", "paused"}:
+            return False
+        task_stop_flags[task_id] = True
+        task["status"] = "stopping"
+        task["message"] = "任务正在停止"
+        task["updated_at"] = datetime.now()
+        pause_event = task_pause_events.get(task_id)
+        if pause_event is not None:
+            pause_event.set()
+        crawler = crawler_instance
+        downloader = file_downloader_instances.get(task_id)
 
-    task = current_tasks[task_id]
-
-    if task["status"] not in ["pending", "running", "paused"]:
-        return False
-
-    # 设置停止标志，并唤醒可能阻塞在暂停等待中的检查点
-    task_stop_flags[task_id] = True
-    pause_event = task_pause_events.get(task_id)
-    if pause_event is not None:
-        pause_event.set()
     add_task_log(task_id, "🛑 收到停止请求，正在停止任务...")
+    if crawler:
+        try:
+            crawler.set_stop_flag()
+        except Exception as exc:
+            log_warning(f"停止任务 {task_id} 爬虫失败: {exc}")
+    if downloader:
+        try:
+            downloader.set_stop_flag()
+        except Exception as exc:
+            log_warning(f"停止任务 {task_id} 下载器失败: {exc}")
 
-    # 如果有爬虫实例，也设置爬虫的停止标志
-    global crawler_instance, file_downloader_instances
-    if crawler_instance:
-        crawler_instance.set_stop_flag()
-
-    # 如果有文件下载器实例，也设置停止标志
-    if task_id in file_downloader_instances:
-        downloader = file_downloader_instances[task_id]
-        downloader.set_stop_flag()
-
-    update_task(task_id, "cancelled", "任务已被用户停止")
-
+    threading.Thread(
+        target=_finalize_stopped_task_after_grace,
+        args=(task_id,),
+        daemon=True,
+        name=f"task-stop-{task_id}",
+    ).start()
     return True
 
-def is_task_stopped(task_id: str) -> bool:
-    """检查任务是否被停止；若任务处于暂停状态则阻塞等待直到继续或停止。
 
-    爬虫/下载器在检查点调用本函数作为 stop_check_func，因此在这里阻塞即可
-    实现"暂停任务执行、继续后从检查点恢复"的行为。
-    """
-    event = task_pause_events.get(task_id)
+def _finalize_stopped_task_after_grace(task_id: str, grace_seconds: float = 15.0) -> None:
+    """停止宽限期兜底；正常路径由工作线程的终态更新提前收敛。"""
+    deadline = time.monotonic() + grace_seconds
+    while time.monotonic() < deadline and not _shutdown_event.is_set():
+        with task_state_lock:
+            task = current_tasks.get(task_id)
+            if not task or task.get("status") != "stopping":
+                return
+        time.sleep(0.2)
+    update_task(task_id, "cancelled", "任务已被用户停止")
+
+def is_task_stopped(task_id: str) -> bool:
+    """检查停止状态；暂停时阻塞等待继续或停止。"""
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if task and task.get("status") in {"stopping", "cancelled"}:
+            return True
+        if task_stop_flags.get(task_id, False):
+            return True
+        event = task_pause_events.get(task_id)
+
     if event is not None:
         while not event.is_set():
-            # 暂停期间若收到停止请求，立即退出等待，让调用方中止任务
-            if task_stop_flags.get(task_id, False):
-                return True
+            with task_state_lock:
+                task = current_tasks.get(task_id)
+                if task_stop_flags.get(task_id, False):
+                    return True
+                if task and task.get("status") in {"stopping", "cancelled"}:
+                    return True
             event.wait(timeout=0.3)
-    return task_stop_flags.get(task_id, False)
+    return False
 
 
 def pause_task(task_id: str) -> bool:
     """暂停运行中的任务（在下一个检查点生效）。"""
-    task = current_tasks.get(task_id)
-    if not task or task.get("status") not in ("pending", "running"):
-        return False
-    event = task_pause_events.get(task_id)
-    if event is None:
-        event = threading.Event()
-        event.set()
-        task_pause_events[task_id] = event
-    event.clear()
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if not task or task.get("status") not in ("pending", "running"):
+            return False
+        event = task_pause_events.get(task_id)
+        if event is None:
+            event = threading.Event()
+            event.set()
+            task_pause_events[task_id] = event
+        event.clear()
     update_task(task_id, "paused", "任务已暂停")
     add_task_log(task_id, "⏸️ 任务已暂停，将在检查点等待继续")
     return True
 
 
 def resume_task(task_id: str) -> bool:
-    """继续已暂停的任务。"""
-    task = current_tasks.get(task_id)
-    if not task or task.get("status") != "paused":
-        return False
-    event = task_pause_events.get(task_id)
-    if event is None:
-        event = threading.Event()
-        task_pause_events[task_id] = event
-    event.set()
-    update_task(task_id, "running", "任务已继续")
+    """继续已暂停的任务；与停止请求在同一把锁内完成状态判断。"""
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if not task or task.get("status") != "paused" or task_stop_flags.get(task_id, False):
+            return False
+        event = task_pause_events.get(task_id)
+        if event is None:
+            event = threading.Event()
+            task_pause_events[task_id] = event
+        event.set()
+        task["status"] = "running"
+        task["message"] = "任务已继续"
+        task["updated_at"] = datetime.now()
     add_task_log(task_id, "▶️ 任务已继续")
     return True
 
 def get_active_task_ids() -> List[str]:
-    return [
-        task_id
-        for task_id, task in current_tasks.items()
-        if task.get("status") in {"pending", "running", "paused"}
-    ]
+    with task_state_lock:
+        return [
+            task_id
+            for task_id, task in current_tasks.items()
+            if task.get("status") in {"pending", "running", "paused", "stopping"}
+        ]
 
 def remove_sqlite_file(db_path: str) -> bool:
     removed = False
@@ -1152,6 +1323,198 @@ def close_runtime_handles() -> None:
         image_cache_module._cache_managers.clear()
     except Exception as e:
         print(f"⚠️ 清理图片缓存管理器失败: {e}")
+
+
+def _release_group_task(task_id: str) -> None:
+    with task_state_lock:
+        task = current_tasks.get(task_id, {})
+        group_ids = {str(item) for item in (task.get("group_ids") or [])}
+        group_id = task.get("group_id")
+        if group_id and str(group_id).isascii() and str(group_id).isdigit():
+            group_ids.add(str(group_id))
+        for exclusive_group_id in group_ids:
+            if _active_group_tasks.get(exclusive_group_id) == task_id:
+                _active_group_tasks.pop(exclusive_group_id, None)
+
+
+def _background_task_done(task: asyncio.Task) -> None:
+    _background_asyncio_tasks.discard(task)
+    task_id = _background_asyncio_task_ids.pop(task, None)
+    if task_id:
+        _release_group_task(task_id)
+        if task.cancelled():
+            update_task(task_id, "cancelled", "后台任务已取消")
+            return
+        error = task.exception()
+        if error is not None:
+            log_error(f"后台协程异常: {error}", exception=error)
+            update_task(task_id, "failed", f"后台任务执行失败: {error}")
+
+
+def _spawn_background_task(coroutine, task_id: Optional[str] = None) -> bool:
+    """登记后台协程；返回是否成功启动，关闭或启动失败时不留残留状态。"""
+    if _shutdown_event.is_set():
+        coroutine.close()
+        if task_id:
+            update_task(task_id, "cancelled", "服务正在关闭，任务未启动")
+            _release_group_task(task_id)
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        def runner():
+            if _shutdown_event.is_set():
+                coroutine.close()
+                if task_id:
+                    update_task(task_id, "cancelled", "服务正在关闭，任务未启动")
+                return
+            try:
+                asyncio.run(coroutine)
+            except asyncio.CancelledError:
+                if task_id:
+                    update_task(task_id, "cancelled", "后台任务已取消")
+            except Exception as exc:
+                log_error(f"后台任务异常: {exc}", exception=exc)
+                if task_id:
+                    update_task(task_id, "failed", f"后台任务执行失败: {exc}")
+            finally:
+                with _background_threads_lock:
+                    _background_threads.discard(threading.current_thread())
+                if task_id:
+                    _release_group_task(task_id)
+
+        thread = threading.Thread(target=runner, daemon=True, name="zsxq-background")
+        with _background_threads_lock:
+            _background_threads.add(thread)
+        try:
+            thread.start()
+        except Exception:
+            coroutine.close()
+            with _background_threads_lock:
+                _background_threads.discard(thread)
+            if task_id:
+                update_task(task_id, "failed", "后台任务线程启动失败")
+                _release_group_task(task_id)
+            raise
+        return True
+
+    try:
+        task = loop.create_task(coroutine)
+    except Exception:
+        coroutine.close()
+        if task_id:
+            update_task(task_id, "failed", "后台任务创建失败")
+            _release_group_task(task_id)
+        raise
+    _background_asyncio_tasks.add(task)
+    if task_id:
+        _background_asyncio_task_ids[task] = task_id
+    task.add_done_callback(_background_task_done)
+    return True
+
+
+def _spawn_task_worker(task_id: str, target, *args) -> None:
+    """将同步业务任务登记为可等待、可停止的守护线程。"""
+    if _shutdown_event.is_set():
+        update_task(task_id, "cancelled", "服务正在关闭，任务未启动")
+        _release_group_task(task_id)
+        raise HTTPException(status_code=503, detail="服务正在关闭，无法创建新任务")
+    done = threading.Event()
+    _task_worker_events[task_id] = done
+
+    def runner() -> None:
+        try:
+            target(*args)
+        except Exception as exc:
+            log_error(f"任务工作线程异常: task_id={task_id}, error={exc}", exception=exc)
+            update_task(task_id, "failed", f"任务执行失败: {exc}")
+        finally:
+            with task_state_lock:
+                task = current_tasks.get(task_id, {})
+                if task.get("status") in {"pending", "running", "paused", "stopping"}:
+                    task["status"] = "cancelled"
+                    task["message"] = "任务工作线程已退出"
+                    task["updated_at"] = datetime.now()
+            _release_group_task(task_id)
+            with _background_threads_lock:
+                _background_threads.discard(threading.current_thread())
+            _task_worker_events.pop(task_id, None)
+            done.set()
+
+    thread = None
+    try:
+        thread = threading.Thread(target=runner, daemon=True, name=f"zsxq-{task_id}")
+        with _background_threads_lock:
+            _background_threads.add(thread)
+        thread.start()
+    except Exception:
+        done.set()
+        _task_worker_events.pop(task_id, None)
+        if thread is not None:
+            with _background_threads_lock:
+                _background_threads.discard(thread)
+        update_task(task_id, "failed", "任务线程启动失败")
+        _release_group_task(task_id)
+        raise
+
+
+def _ensure_no_active_group_task(group_id: str) -> None:
+    """删除数据前拒绝活跃任务，并预留删除期，防止检查后立刻启动新任务。"""
+    global _group_mutations_in_progress
+    normalized = validate_group_id(group_id)
+    with task_state_lock:
+        if _shutdown_event.is_set():
+            raise HTTPException(status_code=503, detail="服务正在关闭")
+        blocking = [
+            task_id for task_id, task in current_tasks.items()
+            if (
+                str(task.get("group_id")) == normalized
+                or normalized in {str(item) for item in (task.get("group_ids") or [])}
+            )
+            and task.get("status") in {"pending", "running", "paused", "stopping"}
+        ]
+        if blocking:
+            raise HTTPException(status_code=409, detail=f"群组 {normalized} 有正在执行的任务，请先停止并等待任务退出")
+        _group_mutations_in_progress.add(normalized)
+
+
+async def _shutdown_runtime() -> None:
+    """停止调度器与业务任务，取消登记协程并释放数据库/会话资源。"""
+    _shutdown_event.set()
+
+    if _schedule_manager:
+        try:
+            await _schedule_manager.stop()
+        except Exception as exc:
+            log_error(f"应用关闭: 定时调度器停止失败: {exc}", exception=exc)
+
+    for task_id in get_active_task_ids():
+        try:
+            stop_task(task_id)
+        except Exception as exc:
+            log_warning(f"应用关闭: 停止任务 {task_id} 失败: {exc}")
+
+    deadline = time.monotonic() + 15.0
+    worker_events = list(_task_worker_events.values())
+    while worker_events and not all(event.is_set() for event in worker_events) and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    for task_id in get_active_task_ids():
+        update_task(task_id, "cancelled", "应用关闭，任务已取消")
+
+    pending = [task for task in list(_background_asyncio_tasks) if not task.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+    await asyncio.to_thread(close_runtime_handles)
+    for thread in list(_background_threads):
+        if thread.is_alive():
+            await asyncio.to_thread(thread.join, 1.0)
+    _background_threads.clear()
+    _task_worker_events.clear()
+    _group_mutations_in_progress.clear()
+    _background_asyncio_task_ids.clear()
 
 
 def _get_output_dir() -> str:
@@ -1930,7 +2293,66 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     ).fetchone() is not None
 
 
+MAX_IMPORT_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_IMPORT_ENTRIES = 20_000
+MAX_IMPORT_FILE_BYTES = 512 * 1024 * 1024
+MAX_IMPORT_TOTAL_BYTES = 5 * 1024 * 1024 * 1024
+MAX_IMPORT_COMPRESSION_RATIO = 200
+
+
+def _validate_import_archive(archive_bytes: bytes) -> None:
+    if not archive_bytes:
+        raise HTTPException(status_code=400, detail="请上传 zip 文件")
+    if len(archive_bytes) > MAX_IMPORT_ARCHIVE_BYTES:
+        raise HTTPException(status_code=413, detail="导入包超过 512MB 大小限制")
+    try:
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_IMPORT_ENTRIES:
+                raise HTTPException(status_code=413, detail="导入包条目超过 20000 个限制")
+            total = sum(item.file_size for item in infos if not item.is_dir())
+            if total > MAX_IMPORT_TOTAL_BYTES:
+                raise HTTPException(status_code=413, detail="导入包解压后超过 5GB 限制")
+            for item in infos:
+                if item.is_dir():
+                    continue
+                if item.file_size > MAX_IMPORT_FILE_BYTES:
+                    raise HTTPException(status_code=413, detail=f"导入包单文件超过 512MB 限制: {item.filename}")
+                if item.compress_size and item.file_size / item.compress_size > MAX_IMPORT_COMPRESSION_RATIO:
+                    raise HTTPException(status_code=413, detail=f"导入包压缩率异常: {item.filename}")
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(status_code=400, detail="无效的 zip 导入包") from exc
+
+
+async def _read_import_archive(request: Request) -> bytes:
+    content_length = request.headers.get("Content-Length")
+    if content_length:
+        try:
+            if int(content_length) > MAX_IMPORT_ARCHIVE_BYTES:
+                raise HTTPException(status_code=413, detail="导入包超过 512MB 大小限制")
+        except ValueError:
+            raise HTTPException(status_code=400, detail="无效的 Content-Length")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > MAX_IMPORT_ARCHIVE_BYTES:
+            raise HTTPException(status_code=413, detail="导入包超过 512MB 大小限制")
+        chunks.extend(chunk)
+    archive_bytes = bytes(chunks)
+    _validate_import_archive(archive_bytes)
+    return archive_bytes
+
+
+def _read_import_archive_path(file_path: str) -> bytes:
+    if os.path.getsize(file_path) > MAX_IMPORT_ARCHIVE_BYTES:
+        raise HTTPException(status_code=413, detail="导入包超过 512MB 大小限制")
+    with open(file_path, "rb") as f:
+        archive_bytes = f.read(MAX_IMPORT_ARCHIVE_BYTES + 1)
+    _validate_import_archive(archive_bytes)
+    return archive_bytes
+
+
 def _build_import_preview(archive_bytes: bytes) -> Dict[str, Any]:
+    _validate_import_archive(archive_bytes)
     parsed = _parse_import_archive(archive_bytes)
     manifest = _enrich_import_manifest_with_archive_counts(archive_bytes, parsed["manifest"])
     conflicts = _get_import_conflicts(parsed["group_ids"])
@@ -1968,22 +2390,36 @@ def _build_import_preview(archive_bytes: bytes) -> Dict[str, Any]:
 
 
 def _extract_archive_to_temp(archive_bytes: bytes) -> str:
+    _validate_import_archive(archive_bytes)
     temp_root = tempfile.mkdtemp(prefix="zsxq_import_", dir=data_dir)
-    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
-        for member in zf.infolist():
-            name = member.filename
-            if name == "manifest.json" or _is_ignored_export_import_path(name):
-                continue
-            target = _safe_zip_join(temp_root, name)
-            if member.is_dir():
-                os.makedirs(target, exist_ok=True)
-                continue
-            if os.path.isdir(target):
-                raise HTTPException(status_code=400, detail=f"导入路径冲突，目标是目录: {name}")
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with zf.open(member) as src, open(target, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-    return temp_root
+    try:
+        extracted = 0
+        with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+            for member in zf.infolist():
+                name = member.filename
+                if name == "manifest.json" or _is_ignored_export_import_path(name):
+                    continue
+                target = _safe_zip_join(temp_root, name)
+                if member.is_dir():
+                    os.makedirs(target, exist_ok=True)
+                    continue
+                if os.path.isdir(target):
+                    raise HTTPException(status_code=400, detail=f"导入路径冲突，目标是目录: {name}")
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                remaining = MAX_IMPORT_TOTAL_BYTES - extracted
+                with zf.open(member) as src, open(target, "wb") as dst:
+                    while True:
+                        chunk = src.read(min(1024 * 1024, remaining + 1))
+                        if not chunk:
+                            break
+                        extracted += len(chunk)
+                        if extracted > MAX_IMPORT_TOTAL_BYTES:
+                            raise HTTPException(status_code=413, detail="导入包解压后超过 5GB 限制")
+                        dst.write(chunk)
+        return temp_root
+    except Exception:
+        shutil.rmtree(temp_root, ignore_errors=True)
+        raise
 
 
 def _find_extracted_group_dir(temp_root: str, group_id: str) -> Optional[str]:
@@ -2198,6 +2634,21 @@ async def root():
 async def health_check():
     """健康检查"""
     return {"status": "healthy", "timestamp": datetime.now()}
+
+
+@app.post("/api/shutdown")
+async def shutdown_api(request: Request):
+    """供 Electron 请求优雅退出；鉴权由统一中间件执行。"""
+    server = getattr(request.app.state, "uvicorn_server", None)
+    if server is None:
+        return {"success": True, "shutdown": "unavailable"}
+
+    async def trigger_shutdown() -> None:
+        await asyncio.sleep(0.15)
+        server.should_exit = True
+
+    _spawn_background_task(trigger_shutdown())
+    return {"success": True, "shutdown": "requested"}
 
 
 def _find_default_mcp_database_path() -> Optional[str]:
@@ -2484,45 +2935,69 @@ async def _run_export_task(group_ids: Optional[List[str]] = None, mode: str = "a
         )
 
 
+def _reserve_export(mode: str, total: int = 0) -> bool:
+    """原子预留导出任务；False 表示已有运行中或待下载任务。"""
+    with export_state_lock:
+        if _shutdown_event.is_set():
+            raise HTTPException(status_code=503, detail="服务正在关闭，无法启动导出")
+        if export_state["status"] == "running" or (
+            export_state["status"] == "ready" and export_state.get("zip_path")
+        ):
+            return False
+        export_state.update({
+            "status": "running", "mode": mode, "percent": 0, "phase": "准备导出",
+            "current": 0, "total": total, "message": "任务已启动", "error": None, "zip_path": None,
+        })
+        return True
+
+
+def _start_export_background(coroutine) -> bool:
+    """启动导出协程；失败时回滚预留状态，避免永久停留在 running。"""
+    try:
+        if _spawn_background_task(coroutine):
+            return True
+    except Exception as exc:
+        log_error(f"导出任务启动失败: {exc}", exception=exc)
+    _set_export_state(
+        status="error", phase="导出失败", message="导出任务启动失败",
+        error="导出任务启动失败", zip_path=None,
+    )
+    return False
+
+
 @app.post("/api/export/all/start")
 async def start_all_export():
     """启动后台全量导出任务，立即返回。"""
-    with export_state_lock:
-        if export_state["status"] == "running":
-            return {"started": False, "status": "running"}
-        if export_state["status"] == "ready" and export_state.get("zip_path"):
-            return {
-                "started": False,
-                "status": "ready",
-                "filename": export_state.get("filename"),
-            }
-    _set_export_state(status="running", mode="all_output", percent=0, phase="准备导出",
-                      current=0, total=0, message="任务已启动", error=None, zip_path=None)
-    asyncio.create_task(_run_export_task(None, "all_output"))
+    if not _reserve_export("all_output"):
+        with export_state_lock:
+            return {"started": False, "status": export_state["status"], "filename": export_state.get("filename")}
+    if not _start_export_background(_run_export_task(None, "all_output")):
+        raise HTTPException(status_code=503, detail="导出任务启动失败")
     return {"started": True, "status": "running"}
 
 
 @app.post("/api/export/groups/start")
 async def start_groups_export(request: Request):
     """启动所选社群导出任务，立即返回。"""
-    with export_state_lock:
-        if export_state["status"] == "running":
-            return {"started": False, "status": "running"}
-        if export_state["status"] == "ready" and export_state.get("zip_path"):
-            return {"started": False, "status": "ready", "filename": export_state.get("filename")}
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="请求体必须是 JSON")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
     group_ids = body.get("group_ids")
     if not isinstance(group_ids, list) or not group_ids:
         raise HTTPException(status_code=400, detail="请至少选择一个社群")
-    normalized = [str(item) for item in group_ids]
-    if any(not item.isdigit() for item in normalized):
+    try:
+        normalized = [validate_group_id(item) for item in group_ids]
+    except HTTPException:
         raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
-    _set_export_state(status="running", mode="selected_groups", percent=0, phase="准备导出",
-                      current=0, total=len(normalized), message="任务已启动", error=None, zip_path=None)
-    asyncio.create_task(_run_export_task(normalized, "selected_groups"))
+    normalized = list(dict.fromkeys(normalized))
+    if not _reserve_export("selected_groups", len(normalized)):
+        with export_state_lock:
+            return {"started": False, "status": export_state["status"], "filename": export_state.get("filename")}
+    if not _start_export_background(_run_export_task(normalized, "selected_groups")):
+        raise HTTPException(status_code=503, detail="导出任务启动失败")
     return {"started": True, "status": "running", "groups_count": len(normalized)}
 
 
@@ -2552,21 +3027,19 @@ async def download_all_export():
         raise HTTPException(status_code=404, detail="导出包尚未生成或已失效")
 
     def cleanup() -> None:
+        should_remove = False
         with export_state_lock:
-            export_state.update({
-                "status": "idle",
-                "mode": "",
-                "percent": 0,
-                "phase": "",
-                "message": "",
-                "filename": "",
-                "zip_path": None,
-                "error": None,
-            })
-        try:
-            os.remove(zip_path)
-        except OSError:
-            pass
+            if export_state.get("zip_path") == zip_path:
+                export_state.update({
+                    "status": "idle", "mode": "", "percent": 0, "phase": "", "message": "",
+                    "filename": "", "zip_path": None, "error": None,
+                })
+                should_remove = True
+        if should_remove:
+            try:
+                os.remove(zip_path)
+            except OSError:
+                pass
 
     return FileResponse(
         zip_path,
@@ -2579,9 +3052,7 @@ async def download_all_export():
 @app.post("/api/import/preview")
 async def preview_import_archive(request: Request):
     try:
-        archive_bytes = await request.body()
-        if not archive_bytes:
-            raise HTTPException(status_code=400, detail="请上传 zip 文件")
+        archive_bytes = await _read_import_archive(request)
         return await asyncio.to_thread(_build_import_preview, archive_bytes)
     except HTTPException:
         raise
@@ -2611,8 +3082,7 @@ async def preview_import_local_path(request: Request):
         raise HTTPException(status_code=400, detail="缺少文件路径")
     file_path = _resolve_import_local_path(raw_path)
     try:
-        with open(file_path, "rb") as f:
-            archive_bytes = f.read()
+        archive_bytes = _read_import_archive_path(file_path)
         return await asyncio.to_thread(_build_import_preview, archive_bytes)
     except HTTPException:
         raise
@@ -2642,8 +3112,7 @@ async def confirm_import_local_path(request: Request):
         )
     file_path = _resolve_import_local_path(raw_path)
     try:
-        with open(file_path, "rb") as f:
-            archive_bytes = f.read()
+        archive_bytes = _read_import_archive_path(file_path)
         return await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
     except HTTPException:
         raise
@@ -2660,9 +3129,7 @@ async def confirm_import_archive(request: Request):
                 status_code=409,
                 detail=f"存在正在运行的任务，请先停止后再导入: {', '.join(active_task_ids)}"
             )
-        archive_bytes = await request.body()
-        if not archive_bytes:
-            raise HTTPException(status_code=400, detail="请上传 zip 文件")
+        archive_bytes = await _read_import_archive(request)
         strategy = request.headers.get("X-Import-Strategy", "skip").strip().lower()
         if strategy not in IMPORT_STRATEGIES:
             raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
@@ -2881,13 +3348,11 @@ async def run_schedule_now():
     task_id = create_task(
         "scheduled_cycle", "手动触发生成定时采集+下载",
         str(group_ids[0]) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
+        group_ids=[str(gid) for gid in group_ids],
     )
-    current_tasks[task_id]["group_ids"] = [str(gid) for gid in group_ids]
-    asyncio.create_task(
-        asyncio.to_thread(
-            run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
-            settings.run_download, "手动触发", False,
-        )
+    _spawn_task_worker(
+        task_id, run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
+        settings.run_download, "手动触发", False,
     )
     return {"task_id": task_id, "message": "定时任务已创建", "success": True}
 
@@ -2908,16 +3373,21 @@ async def skip_current_schedule_session():
         raise HTTPException(status_code=500, detail=f"停止本时段采集失败: {str(e)}")
 
 
+def _ensure_no_active_tasks() -> None:
+    with task_state_lock:
+        active = [
+            task_id for task_id, task in current_tasks.items()
+            if task.get("status") in {"pending", "running", "paused", "stopping"}
+        ]
+        if active:
+            raise HTTPException(status_code=409, detail=f"存在正在运行的任务，请先停止后再重置: {', '.join(active)}")
+        _group_mutations_in_progress.add("*")
+
+
 @app.delete("/api/local-data/reset")
 async def reset_all_local_data():
+    _ensure_no_active_tasks()
     try:
-        active_task_ids = get_active_task_ids()
-        if active_task_ids:
-            raise HTTPException(
-                status_code=409,
-                detail=f"存在正在运行的任务，请先停止后再重置: {', '.join(active_task_ids)}"
-            )
-
         details = {
             "output_dir_removed": False,
             "database_dir_removed": False,
@@ -3014,9 +3484,11 @@ async def reset_all_local_data():
         global task_counter
         current_tasks.clear()
         task_logs.clear()
+        task_log_sequences.clear()
         task_stop_flags.clear()
         task_pause_events.clear()
         sse_connections.clear()
+        _active_group_tasks.clear()
         with task_state_lock:
             task_counter = 0
         details["task_state_cleared"] = True
@@ -3032,6 +3504,9 @@ async def reset_all_local_data():
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"重置全部本地数据失败: {str(e)}")
+    finally:
+        with task_state_lock:
+            _group_mutations_in_progress.discard("*")
 
 # 账号管理 API
 @app.get("/api/accounts")
@@ -3057,17 +3532,11 @@ async def create_account(request: AccountCreateRequest):
 
         # 后台异步抓取该账号的 self 信息并落库（不阻塞响应）
         if new_id and request.cookie:
-            try:
-                import threading
-                threading.Thread(
-                    target=_fetch_and_store_account_self,
-                    args=(new_id, request.cookie),
-                    daemon=True,
-                ).start()
-            except Exception as e:
-                print(f"⚠️ 启动后台抓取账号 self 信息失败: {e}")
+            _spawn_background_task(asyncio.to_thread(_fetch_and_store_account_self, new_id, request.cookie))
 
         return {"account": safe_acc}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to create account: {str(e)}")
 
@@ -3450,7 +3919,9 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
                           long_sleep_interval_max: Optional[float] = None,
                           collect_mode: Optional[str] = None,
                           start_time: Optional[str] = None, end_time: Optional[str] = None,
-                          last_days: Optional[int] = None):
+                          last_days: Optional[int] = None,
+                          status_filter: str = 'pending',
+                          file_ids: Optional[List[str]] = None):
     """后台执行文件下载任务"""
     try:
         update_task(task_id, "running", "开始文件下载...")
@@ -3493,8 +3964,11 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         add_task_log(task_id, f"   ⏱️ 单次下载间隔: {download_interval}秒")
         add_task_log(task_id, f"   😴 长休眠间隔: {long_sleep_interval}秒")
         add_task_log(task_id, f"   📦 批次大小: {files_per_batch}个文件")
-        if sort_by == "create_time" and collect_mode:
+        if collect_mode:
             add_task_log(task_id, f"   🔄 文件列表刷新模式: {collect_mode}")
+        add_task_log(task_id, f"   🔍 状态筛选: {status_filter}")
+        if file_ids is not None:
+            add_task_log(task_id, f"   🎯 指定文件数: {len(file_ids)}")
         if sort_by == "create_time" and collect_mode == "range":
             add_task_log(
                 task_id,
@@ -3510,36 +3984,43 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
             add_task_log(task_id, "🛑 任务在初始化过程中被停止")
             return
 
-        add_task_log(task_id, "📡 连接到知识星球API...")
-        add_task_log(task_id, "🔍 开始收集文件列表...")
+        if collect_mode != "none":
+            add_task_log(task_id, "📡 连接到知识星球API...")
+            add_task_log(task_id, "🔍 开始收集文件列表...")
 
-        # 先收集文件列表。按时间下载支持像话题"获取最新"一样先从最新页按范围补齐文件库。
-        if sort_by == "create_time" and collect_mode == "range":
-            collect_result = downloader.collect_files_by_time(
-                sort="by_create_time",
-                range_start_time=start_time,
-                range_end_time=end_time,
-                last_days=last_days
-            )
-        elif sort_by == "create_time" and collect_mode == "latest":
-            collect_result = downloader.collect_files_by_time(sort="by_create_time")
+            # 未指定模式时保持旧的增量收集行为；none 模式完全跳过列表收集。
+            if sort_by == "create_time" and collect_mode == "range":
+                collect_result = downloader.collect_files_by_time(
+                    sort="by_create_time",
+                    range_start_time=start_time,
+                    range_end_time=end_time,
+                    last_days=last_days
+                )
+            elif sort_by == "create_time" and collect_mode == "latest":
+                collect_result = downloader.collect_files_by_time(sort="by_create_time")
+            else:
+                collect_result = downloader.collect_incremental_files()
+
+            # 检查任务是否被停止
+            if is_task_stopped(task_id):
+                return
+
+            add_task_log(task_id, f"📊 文件收集完成: {collect_result}")
         else:
-            collect_result = downloader.collect_incremental_files()
-
-        # 检查任务是否被停止
-        if is_task_stopped(task_id):
-            return
-
-        add_task_log(task_id, f"📊 文件收集完成: {collect_result}")
+            add_task_log(task_id, "⏭️ 已跳过文件列表收集，直接使用数据库记录")
         add_task_log(task_id, "🚀 开始下载文件...")
 
         # 根据排序方式下载文件
         if sort_by == "download_count":
-            result = downloader.download_files_from_database(max_files=max_files, status_filter='pending',order_by='download_count DESC')
+            result = downloader.download_files_from_database(
+                max_files=max_files, status_filter=status_filter, file_ids=file_ids,
+                order_by='download_count DESC'
+            )
         else:
             result = downloader.download_files_from_database(
                 max_files=max_files,
-                status_filter='pending',
+                status_filter=status_filter,
+                file_ids=file_ids,
                 order_by='create_time DESC',
                 start_time=start_time if collect_mode == "range" else None,
                 end_time=end_time if collect_mode == "range" else None,
@@ -3689,7 +4170,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 unit="个群组",
             )
             # 本群组采集完成后触发图片入库（防重由 trigger 内部保证）
-            trigger_auto_image_backfill(group_id, log_callback=emit)
+            trigger_auto_image_backfill(group_id, source_task_id=task_id, log_callback=emit)
 
         result_summary = f"完成 {completed_groups}/{len(group_ids)} 个群组"
         if failed_items:
@@ -3740,19 +4221,17 @@ def trigger_scheduled_cycle(settings: ScheduleSettings, window_key: str) -> str:
         "scheduled_cycle",
         f"定时采集+下载（{window_key}，{len(group_ids)} 个群组）",
         str(group_ids[0]) if len(group_ids) == 1 else f"{len(group_ids)} 个群组",
+        group_ids=[str(gid) for gid in group_ids],
     )
-    current_tasks[task_id]["group_ids"] = [str(gid) for gid in group_ids]
     log_info(f"⏰ 创建定时任务 {task_id}：采集={settings.run_crawl} 下载={settings.run_download}")
-    asyncio.create_task(
-        asyncio.to_thread(
-            run_scheduled_cycle_task,
-            task_id,
-            group_ids,
-            settings.run_crawl,
-            settings.run_download,
-            window_key,
+    try:
+        _spawn_task_worker(
+            task_id, run_scheduled_cycle_task, task_id, group_ids, settings.run_crawl,
+            settings.run_download, window_key,
         )
-    )
+    except Exception as exc:
+        log_error(f"定时任务启动失败: {exc}", exception=exc)
+        return f"定时任务启动失败: {exc}"
     return ""
 
 
@@ -4228,25 +4707,25 @@ def fetch_groups_from_api(cookie: str) -> List[dict]:
 
 # 爬取相关API路由
 @app.post("/api/crawl/historical/{group_id}")
-async def crawl_historical(group_id: str, request: CrawlHistoricalRequest, background_tasks: BackgroundTasks):
+async def crawl_historical(group_id: str, request: CrawlHistoricalRequest):
     """爬取历史数据"""
     try:
         task_id = create_task("crawl_historical", f"爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
-        capture_topic_time_baseline(task_id, group_id)
-
-        # 添加后台任务
-        background_tasks.add_task(run_crawl_historical_task, task_id, group_id, request.pages, request.per_page, request)
+        await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
+        _spawn_task_worker(task_id, run_crawl_historical_task, task_id, group_id, request.pages, request.per_page, request)
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建爬取任务失败: {str(e)}")
 
 @app.post("/api/crawl/all/{group_id}")
-async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tasks: BackgroundTasks):
+async def crawl_all(group_id: str, request: CrawlSettingsRequest):
     """全量爬取所有历史数据"""
     try:
         task_id = create_task("crawl_all", f"全量爬取所有历史数据 (群组: {group_id})", group_id)
-        capture_topic_time_baseline(task_id, group_id)
+        await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_all_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
             try:
@@ -4324,18 +4803,20 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest, background_tas
                 update_task(task_id, "failed", f"全量爬取失败: {str(e)}")
 
         # 添加后台任务
-        background_tasks.add_task(run_crawl_all_task, task_id, group_id, request)
+        _spawn_task_worker(task_id, run_crawl_all_task, task_id, group_id, request)
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建全量爬取任务失败: {str(e)}")
 
 @app.post("/api/crawl/incremental/{group_id}")
-async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, background_tasks: BackgroundTasks):
+async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest):
     """增量爬取历史数据"""
     try:
         task_id = create_task("crawl_incremental", f"增量爬取历史数据 {request.pages} 页 (群组: {group_id})", group_id)
-        capture_topic_time_baseline(task_id, group_id)
+        await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_incremental_task(task_id: str, group_id: str, pages: int, per_page: int, crawl_settings: CrawlHistoricalRequest = None):
             try:
@@ -4391,18 +4872,20 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest, back
                     update_task(task_id, "failed", f"增量爬取失败: {str(e)}")
 
         # 添加后台任务
-        background_tasks.add_task(run_crawl_incremental_task, task_id, group_id, request.pages, request.per_page, request)
+        _spawn_task_worker(task_id, run_crawl_incremental_task, task_id, group_id, request.pages, request.per_page, request)
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建增量爬取任务失败: {str(e)}")
 
 @app.post("/api/crawl/latest-until-complete/{group_id}")
-async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsRequest, background_tasks: BackgroundTasks):
+async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsRequest):
     """获取最新记录：智能增量更新"""
     try:
         task_id = create_task("crawl_latest_until_complete", f"获取最新记录 (群组: {group_id})", group_id)
-        capture_topic_time_baseline(task_id, group_id)
+        await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
 
         def run_crawl_latest_task(task_id: str, group_id: str, crawl_settings: CrawlSettingsRequest = None):
             try:
@@ -4464,20 +4947,22 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
                     update_task(task_id, "failed", f"获取最新记录失败: {str(e)}")
 
         # 添加后台任务
-        background_tasks.add_task(run_crawl_latest_task, task_id, group_id, request)
+        _spawn_task_worker(task_id, run_crawl_latest_task, task_id, group_id, request)
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建获取最新记录任务失败: {str(e)}")
 
 # 文件相关API路由
 @app.post("/api/files/collect/{group_id}")
-async def collect_files(group_id: str, background_tasks: BackgroundTasks):
+async def collect_files(group_id: str, mode: Literal["latest", "incremental"] = "incremental"):
     """收集文件列表"""
     try:
         task_id = create_task("collect_files", "收集文件列表", group_id)
 
-        def run_collect_files_task(task_id: str, group_id: str):
+        def run_collect_files_task(task_id: str, group_id: str, mode: str):
             try:
                 update_task(task_id, "running", "开始收集文件列表...")
 
@@ -4511,7 +4996,10 @@ async def collect_files(group_id: str, background_tasks: BackgroundTasks):
                     return
 
                 add_task_log(task_id, "📡 连接到知识星球API...")
-                result = downloader.collect_incremental_files()
+                if mode == "latest":
+                    result = downloader.collect_files_by_time(sort="by_create_time")
+                else:
+                    result = downloader.collect_incremental_files()
 
                 # 检查任务是否被停止
                 if is_task_stopped(task_id):
@@ -4529,60 +5017,52 @@ async def collect_files(group_id: str, background_tasks: BackgroundTasks):
                     del file_downloader_instances[task_id]
 
         # 添加后台任务
-        background_tasks.add_task(run_collect_files_task, task_id, group_id)
+        _spawn_task_worker(task_id, run_collect_files_task, task_id, group_id, mode)
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建文件收集任务失败: {str(e)}")
 
 @app.post("/api/files/download/{group_id}")
-async def download_files(group_id: str, request: FileDownloadRequest, background_tasks: BackgroundTasks):
+async def download_files(group_id: str, request: FileDownloadRequest):
     """下载文件"""
     try:
         task_id = create_task("download_files", f"下载文件 (排序: {request.sort_by})", group_id)
 
         # 添加后台任务
-        background_tasks.add_task(
-            run_file_download_task,
-            task_id,
-            group_id,
-            request.max_files,
-            request.sort_by,
-            request.download_interval,
-            request.long_sleep_interval,
-            request.files_per_batch,
-            request.download_interval_min,
-            request.download_interval_max,
-            request.long_sleep_interval_min,
-            request.long_sleep_interval_max,
-            request.collect_mode,
-            request.start_time,
-            request.end_time,
-            request.last_days
+        _spawn_task_worker(
+            task_id, run_file_download_task, task_id, group_id, request.max_files, request.sort_by,
+            request.download_interval, request.long_sleep_interval, request.files_per_batch,
+            request.download_interval_min, request.download_interval_max,
+            request.long_sleep_interval_min, request.long_sleep_interval_max, request.collect_mode,
+            request.start_time, request.end_time, request.last_days,
+            request.status_filter, request.file_ids,
         )
 
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建文件下载任务失败: {str(e)}")
 
 @app.post("/api/files/download-single/{group_id}/{file_id}")
-async def download_single_file(group_id: str, file_id: int, background_tasks: BackgroundTasks,
+async def download_single_file(group_id: str, file_id: int,
                               file_name: Optional[str] = None, file_size: Optional[int] = None):
     """下载单个文件"""
     try:
         task_id = create_task("download_single_file", f"下载单个文件 (ID: {file_id})", group_id)
 
         # 添加后台任务
-        background_tasks.add_task(
-            run_single_file_download_task_with_info,
-            task_id,
-            group_id,
-            file_id,
-            file_name,
-            file_size
+        _spawn_task_worker(
+            task_id, run_single_file_download_task_with_info,
+            task_id, group_id, file_id, file_name, file_size,
         )
 
         return {"task_id": task_id, "message": "单个文件下载任务已创建"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建单个文件下载任务失败: {str(e)}")
 
@@ -4726,7 +5206,17 @@ async def get_file_stats(group_id: str):
         }
 
         return result
-    except HTTPException:
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return {
+                "database_stats": {},
+                "download_stats": {
+                    "total_files": 0,
+                    "downloaded": 0,
+                    "pending": 0,
+                    "failed": 0,
+                },
+            }
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取文件统计失败: {str(e)}")
@@ -4734,142 +5224,63 @@ async def get_file_stats(group_id: str):
         if file_db:
             file_db.close()
 
+def _clear_group_image_cache(group_id: str) -> None:
+    from .image_cache_manager import clear_group_cache_manager, get_image_cache_manager
+    try:
+        manager = get_image_cache_manager(group_id)
+        manager.clear_cache()
+    finally:
+        clear_group_cache_manager(group_id)
+
+
 @app.post("/api/files/clear/{group_id}")
 async def clear_file_database(group_id: str):
-    """删除指定群组的文件数据库文件"""
+    """删除指定群组的文件数据库及图片缓存，活跃任务期间拒绝执行。"""
+    _ensure_no_active_group_task(group_id)
     try:
-        path_manager = get_db_path_manager()
-        db_path = path_manager.get_files_db_path(group_id)
-
-        print(f"🗑️ 尝试删除文件数据库: {db_path}")
-
-        if os.path.exists(db_path):
-            # 强制关闭所有可能的数据库连接
-            import gc
-            import sqlite3
-
-            # 尝试多种方式关闭连接
-            try:
-                # 方式1：通过爬虫实例关闭
-                crawler = get_crawler_for_group(group_id)
-                downloader = crawler.get_file_downloader()
-                if hasattr(downloader, 'file_db') and downloader.file_db:
-                    downloader.file_db.close()
-                if hasattr(crawler, 'db') and crawler.db:
-                    crawler.db.close()
-                print(f"✅ 已关闭爬虫实例的数据库连接")
-            except Exception as e:
-                print(f"⚠️ 关闭爬虫数据库连接时出错: {e}")
-
-            # 方式2：强制垃圾回收
-            gc.collect()
-
-            # 方式3：等待一小段时间让连接释放
-            import time
-            time.sleep(0.5)
-
-            # 删除数据库文件
-            try:
-                os.remove(db_path)
-                print(f"✅ 文件数据库已删除: {db_path}")
-
-                # 同时删除该群组的图片缓存
-                try:
-                    from .image_cache_manager import get_image_cache_manager, clear_group_cache_manager
-                    cache_manager = get_image_cache_manager(group_id)
-                    success, message = cache_manager.clear_cache()
-                    if success:
-                        print(f"✅ 图片缓存已清空: {message}")
-                    else:
-                        print(f"⚠️ 清空图片下载失败: {message}")
-                    # 清除缓存管理器实例
-                    clear_group_cache_manager(group_id)
-                except Exception as cache_error:
-                    print(f"⚠️ 清空图片缓存时出错: {cache_error}")
-
-                return {"message": f"群组 {group_id} 的文件数据库和图片缓存已删除"}
-            except PermissionError as pe:
-                print(f"❌ 文件被占用，无法删除: {pe}")
-                raise HTTPException(status_code=500, detail=f"文件被占用，无法删除数据库文件。请稍后重试。")
-        else:
-            print(f"ℹ️ 文件数据库不存在: {db_path}")
-            return {"message": f"群组 {group_id} 的文件数据库不存在"}
+        db_path = get_db_path_manager().get_files_db_path(group_id)
+        removed = await asyncio.to_thread(remove_sqlite_file, db_path)
+        if removed:
+            await asyncio.to_thread(_clear_group_image_cache, group_id)
+        return {"message": f"群组 {group_id} 的文件数据库和图片缓存已删除" if removed else f"群组 {group_id} 的文件数据库不存在"}
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"❌ 删除文件数据库失败: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"删除文件数据库失败: {str(e)}")
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=f"文件被占用，无法删除数据库文件: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"删除文件数据库失败: {exc}")
+    finally:
+        with task_state_lock:
+            _group_mutations_in_progress.discard(group_id)
+
 
 @app.post("/api/topics/clear/{group_id}")
 async def clear_topic_database(group_id: str):
-    """删除指定群组的话题数据库文件"""
+    """删除指定群组的话题数据库及图片缓存，活跃任务期间拒绝执行。"""
+    _ensure_no_active_group_task(group_id)
     try:
-        path_manager = get_db_path_manager()
-        db_path = path_manager.get_topics_db_path(group_id)
-
-        print(f"🗑️ 尝试删除话题数据库: {db_path}")
-
-        if os.path.exists(db_path):
-            # 强制关闭所有可能的数据库连接
-            import gc
-            import time
-
-            # 尝试多种方式关闭连接
-            try:
-                # 方式1：通过爬虫实例关闭
-                crawler = get_crawler_for_group(group_id)
-                if hasattr(crawler, 'db') and crawler.db:
-                    crawler.db.close()
-                if hasattr(crawler, 'file_downloader') and crawler.file_downloader:
-                    if hasattr(crawler.file_downloader, 'file_db') and crawler.file_downloader.file_db:
-                        crawler.file_downloader.file_db.close()
-                print(f"✅ 已关闭爬虫实例的数据库连接")
-            except Exception as e:
-                print(f"⚠️ 关闭爬虫数据库连接时出错: {e}")
-
-            # 方式2：强制垃圾回收
-            gc.collect()
-
-            # 方式3：等待一小段时间让连接释放
-            time.sleep(0.5)
-
-            # 删除数据库文件
-            try:
-                os.remove(db_path)
-                print(f"✅ 话题数据库已删除: {db_path}")
-
-                # 同时删除该群组的图片缓存
-                try:
-                    from .image_cache_manager import get_image_cache_manager, clear_group_cache_manager
-                    cache_manager = get_image_cache_manager(group_id)
-                    success, message = cache_manager.clear_cache()
-                    if success:
-                        print(f"✅ 图片缓存已清空: {message}")
-                    else:
-                        print(f"⚠️ 清空图片下载失败: {message}")
-                    # 清除缓存管理器实例
-                    clear_group_cache_manager(group_id)
-                except Exception as cache_error:
-                    print(f"⚠️ 清空图片缓存时出错: {cache_error}")
-
-                return {"message": f"群组 {group_id} 的话题数据库和图片缓存已删除"}
-            except PermissionError as pe:
-                print(f"❌ 文件被占用，无法删除: {pe}")
-                raise HTTPException(status_code=500, detail=f"文件被占用，无法删除数据库文件。请稍后重试。")
-        else:
-            print(f"ℹ️ 话题数据库不存在: {db_path}")
-            return {"message": f"群组 {group_id} 的话题数据库不存在"}
+        db_path = get_db_path_manager().get_topics_db_path(group_id)
+        removed = await asyncio.to_thread(remove_sqlite_file, db_path)
+        if removed:
+            await asyncio.to_thread(_clear_group_image_cache, group_id)
+        return {"message": f"群组 {group_id} 的话题数据库和图片缓存已删除" if removed else f"群组 {group_id} 的话题数据库不存在"}
     except HTTPException:
         raise
-    except Exception as e:
-        print(f"❌ 删除话题数据库失败: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"删除话题数据库失败: {str(e)}")
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=f"文件被占用，无法删除数据库文件: {exc}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"删除话题数据库失败: {exc}")
+    finally:
+        with task_state_lock:
+            _group_mutations_in_progress.discard(group_id)
+
 
 # 数据查询API路由
 @app.get("/api/topics")
-async def get_topics(page: int = 1, per_page: int = 20, search: Optional[str] = None):
+async def get_topics(page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), search: Optional[str] = Query(None, max_length=200)):
     """获取话题列表"""
     try:
+        validate_pagination(page, per_page)
         crawler = get_crawler()
 
         offset = (page - 1) * per_page
@@ -4926,10 +5337,12 @@ async def get_topics(page: int = 1, per_page: int = 20, search: Optional[str] = 
         raise HTTPException(status_code=500, detail=f"获取话题列表失败: {str(e)}")
 
 @app.get("/api/files/{group_id}")
-async def get_files(group_id: str, page: int = 1, per_page: int = 20, status: Optional[str] = None):
+async def get_files(group_id: str, page: int = Query(1, ge=1, le=1_000_000), per_page: int = Query(20, ge=1, le=200), status: Optional[str] = Query(None, max_length=32)):
     """获取指定群组的文件列表"""
     file_db = None
     try:
+        validate_pagination(page, per_page)
+        validate_group_id(group_id)
         file_db = _open_local_files_db(group_id)
 
         offset = (page - 1) * per_page
@@ -5346,26 +5759,136 @@ def _download_topic_archive_response(detail: Dict[str, Any], filename_stem: str,
     )
 
 
-def _fetch_article_markdown(article_url: str, headers: Dict[str, str], fallback_title: str) -> str:
-    """Fetch article_url and convert the returned HTML to Markdown when possible."""
-    if not article_url:
-        return ""
-
-    parsed = urlparse(article_url)
-    if parsed.scheme not in {"http", "https"}:
-        return ""
-
+def _validate_public_https_url(url: str) -> str:
+    """校验任意公网 HTTPS 地址；文章外站抓取不能访问本机、内网或元数据服务。"""
+    if not isinstance(url, str) or not url.strip() or len(url) > 8192:
+        raise ValueError("外部文章 URL 无效")
+    if any(ord(character) < 32 or ord(character) == 127 for character in url):
+        raise ValueError("外部文章 URL 包含非法控制字符")
+    parsed = urlparse(url)
     try:
-        response = requests.get(article_url, headers=headers, timeout=30, allow_redirects=True)
-        response.raise_for_status()
-        content_type = response.headers.get("content-type", "")
-        if "json" in content_type:
-            return ""
-        response.encoding = response.encoding or "utf-8"
-        return article_html_to_markdown(response.text, fallback_title=fallback_title)
-    except Exception as e:
-        log_warning(f"Failed to export article_url as Markdown: url={article_url}, error={e}")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("外部文章 URL 格式无效") from exc
+    if parsed.scheme != "https" or not host or parsed.username is not None or parsed.password is not None:
+        raise ValueError("外部文章 URL 必须是不含凭据的 HTTPS 地址")
+    if port not in (None, 443):
+        raise ValueError("外部文章 URL 仅允许默认 HTTPS 端口")
+    try:
+        addresses = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("外部文章域名解析失败") from exc
+    if not addresses:
+        raise ValueError("外部文章域名解析失败")
+    for address in addresses:
+        try:
+            resolved_ip = ipaddress.ip_address(address[4][0].split("%", 1)[0])
+        except ValueError as exc:
+            raise ValueError("外部文章域名解析结果无效") from exc
+        if not resolved_ip.is_global:
+            raise ValueError("外部文章域名解析到非公网地址")
+    return url
+
+
+def _resolve_ffmpeg_path() -> str:
+    """只接受显式绝对路径或 PATH 中的绝对可执行文件，禁止当前目录程序劫持。"""
+    configured = os.environ.get("ZSXQ_FFMPEG_PATH", "").strip()
+    candidate = configured or shutil.which("ffmpeg")
+    if not candidate:
+        raise FileNotFoundError("ffmpeg not available")
+    if not os.path.isabs(candidate) or not os.path.isfile(candidate):
+        raise FileNotFoundError("ffmpeg 路径必须是已存在的绝对文件路径")
+    return candidate
+
+
+async def _async_get_public_https(url: str, headers: Optional[Dict[str, str]] = None, **kwargs):
+    """手动跟随公网 HTTPS 重定向；跨站时剥离凭据和敏感请求头。"""
+    kwargs["allow_redirects"] = False
+    current_url = _validate_public_https_url(url)
+    request_headers = dict(headers or {})
+    initial_parsed = urlparse(current_url)
+    previous_origin: Optional[Tuple[str, str, int]] = (
+        initial_parsed.scheme.lower(), (initial_parsed.hostname or "").lower(), initial_parsed.port or 443,
+    )
+    for _ in range(6):
+        response = await async_requests_get(current_url, headers=request_headers, **kwargs)
+        if response.status_code not in (301, 302, 303, 307, 308):
+            return response
+        location = response.headers.get("Location", "")
+        response.close()
+        if not location:
+            raise ValueError("文件下载重定向缺少 Location")
+        current_url = _validate_public_https_url(urljoin(current_url, location))
+        parsed = urlparse(current_url)
+        origin = (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port or 443)
+        if previous_origin is not None and origin != previous_origin:
+            request_headers = {
+                name: value for name, value in request_headers.items()
+                if name.lower() not in {
+                    "cookie", "authorization", "x-api-token", "x-signature",
+                    "origin", "referer", "host",
+                }
+            }
+        previous_origin = origin
+    raise ValueError("文件下载重定向次数过多")
+
+
+def _fetch_article_markdown(article_url: str, headers: Dict[str, str], fallback_title: str) -> str:
+    """抓取外部文章并转 Markdown；逐跳校验地址，绝不携带知识星球凭据。"""
+    max_bytes = 5 * 1024 * 1024
+    current_url = article_url
+    response = None
+    try:
+        current_url = _validate_public_https_url(current_url)
+        safe_headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; ZsxqCrawler/1.0)",
+            "Accept": "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+        }
+        for _ in range(6):
+            response = requests.get(
+                current_url, headers=safe_headers, timeout=(10, 30),
+                stream=True, allow_redirects=False,
+            )
+            if response.is_redirect:
+                location = response.headers.get("Location", "")
+                if not location:
+                    raise ValueError("外部文章重定向缺少 Location")
+                current_url = _validate_public_https_url(urljoin(current_url, location))
+                response.close()
+                response = None
+                continue
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").lower()
+            if "json" in content_type or (content_type and not any(kind in content_type for kind in ("text/html", "text/plain", "application/xhtml"))):
+                return ""
+            try:
+                content_length = int(response.headers.get("Content-Length", "0") or 0)
+            except ValueError as exc:
+                raise ValueError("外部文章 Content-Length 无效") from exc
+            if content_length < 0 or content_length > max_bytes:
+                raise ValueError("外部文章超过 5MB 大小限制")
+            raw = bytearray()
+            for chunk in response.iter_content(chunk_size=16384):
+                if not chunk:
+                    continue
+                if len(raw) + len(chunk) > max_bytes:
+                    raise ValueError("外部文章超过 5MB 大小限制")
+                raw.extend(chunk)
+            encoding = response.encoding or "utf-8"
+            try:
+                text = bytes(raw).decode(encoding, errors="replace")
+            except LookupError:
+                text = bytes(raw).decode("utf-8", errors="replace")
+            return article_html_to_markdown(text, fallback_title=fallback_title)
+        raise ValueError("外部文章重定向次数过多")
+    except Exception as exc:
+        log_warning(f"Failed to export article_url as Markdown: url={article_url}, error={exc}")
         return ""
+    finally:
+        if response is not None:
+            response.close()
 
 
 @app.get("/api/topics/{topic_id}/{group_id}/export-md")
@@ -5588,7 +6111,7 @@ async def create_topics_pdf_task(payload: TopicsPdfExportRequest):
         "all": "打印全部话题",
     }.get(payload.mode, "打印话题")
     task_id = create_task("pdf_export", description, str(payload.group_id))
-    asyncio.create_task(asyncio.to_thread(run_pdf_export_task, task_id, payload.model_dump()))
+    _spawn_task_worker(task_id, run_pdf_export_task, task_id, payload.model_dump())
     return {"task_id": task_id, "message": "PDF 导出任务已创建", "success": True}
 
 
@@ -5981,61 +6504,44 @@ def _backfill_blob_from_url(url: str, group_id: str, raw: bytes, content_type: s
         pass
 
 
+def _load_proxy_image_sync(url: str, group_id: Optional[str]) -> Tuple[bytes, str, str]:
+    image_cache_module.validate_image_url(url)  # 缓存命中前也必须校验，不能成为任意文件读取入口
+    cache_manager = get_image_cache_manager(group_id)
+    if cache_manager.is_cached(url):
+        cached_path = cache_manager.get_cached_path(url)
+        if cached_path and cached_path.exists():
+            content_type = mimetypes.guess_type(str(cached_path))[0] or "image/jpeg"
+            return cached_path.read_bytes(), content_type, "HIT"
+    success, cached_path, error = cache_manager.download_and_cache(url, group_id=group_id)
+    if success and cached_path and cached_path.exists():
+        content_type = mimetypes.guess_type(str(cached_path))[0] or "image/jpeg"
+        return cached_path.read_bytes(), content_type, "MISS"
+    raise HTTPException(status_code=404, detail=f"图片加载失败: {error}")
+
+
 @app.get("/api/proxy-image")
 async def proxy_image(url: str, group_id: str = None):
-    """代理图片请求，支持本地缓存；访问过的图片顺带回填数据库 BLOB"""
+    """代理图片请求；缓存键不可信地址在校验前不可命中。"""
     try:
-        cache_manager = get_image_cache_manager(group_id)
-
-        # 检查是否已缓存
-        if cache_manager.is_cached(url):
-            cached_path = cache_manager.get_cached_path(url)
-            if cached_path and cached_path.exists():
-                # 返回缓存的图片
-                content_type = mimetypes.guess_type(str(cached_path))[0] or 'image/jpeg'
-
-                with open(cached_path, 'rb') as f:
-                    content = f.read()
-
-                # 顺带回填数据库（不阻塞响应）
-                asyncio.create_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
-                return Response(
-                    content=content,
-                    media_type=content_type,
-                    headers={
-                        'Cache-Control': 'public, max-age=86400',  # 缓存24小时
-                        'Access-Control-Allow-Origin': '*',
-                        'X-Cache-Status': 'HIT'
-                    }
-                )
-
-        # 下载并缓存图片（按群组带 Cookie，避免防盗链占位图）
-        success, cached_path, error = cache_manager.download_and_cache(url, group_id=group_id)
-
-        if success and cached_path and cached_path.exists():
-            content_type = mimetypes.guess_type(str(cached_path))[0] or 'image/jpeg'
-
-            with open(cached_path, 'rb') as f:
-                content = f.read()
-
-            # 顺带回填数据库（不阻塞响应）
-            asyncio.create_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
-            return Response(
-                content=content,
-                media_type=content_type,
-                headers={
-                    'Cache-Control': 'public, max-age=86400',
-                    'Access-Control-Allow-Origin': '*',
-                    'X-Cache-Status': 'MISS'
-                }
-            )
-        else:
-            raise HTTPException(status_code=404, detail=f"图片加载失败: {error}")
-
+        if group_id is not None:
+            validate_group_id(group_id)
+        content, content_type, cache_status = await asyncio.to_thread(_load_proxy_image_sync, url, group_id)
+        _spawn_background_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
+        return Response(
+            content=content,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Cache-Status": cache_status,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"代理图片失败: {str(e)}")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"代理图片失败: {exc}")
 
 
 @app.get("/api/groups/{group_id}/images/blob/{image_id}")
@@ -6155,14 +6661,10 @@ def _image_url_expired(url: str) -> bool:
 
 
 def _collect_image_urls_from_node(node: Any, acc: Dict[str, str]) -> None:
-    """递归收集话题 JSON 里的 image_id -> 最新原图 URL 映射。"""
+    """递归收集话题 JSON 里的 image_id -> 最新可用 URL 映射。"""
     if isinstance(node, dict):
         if "image_id" in node:
-            url = ""
-            for key in ("original", "large", "thumbnail"):
-                url = (node.get(key) or {}).get("url") or url
-                if url:
-                    break
+            url = image_blob_module.preferred_image_url(node)
             if url:
                 acc[str(node["image_id"])] = url
         for value in node.values():
@@ -6172,31 +6674,69 @@ def _collect_image_urls_from_node(node: Any, acc: Dict[str, str]) -> None:
             _collect_image_urls_from_node(item, acc)
 
 
-def _fetch_topic_image_urls(topic_id: str, cookie: str) -> Tuple[Dict[str, str], str]:
-    """重新拉取话题详情，返回 ({image_id: 最新原图 URL}, 状态)。
+class TopicImageRefreshResult(NamedTuple):
+    """话题图片链接刷新结果，保留可诊断的 HTTP/业务错误信息。"""
 
-    状态 ``""`` 表示成功，``deleted`` 表示话题已删除（图片永久不可用），
-    ``blocked`` 表示被风控或网络异常（可稍后重试）。
-    """
+    urls: Dict[str, str]
+    status: str
+    http_status: Optional[int] = None
+    error_code: Optional[int] = None
+    error_type: str = ""
+
+
+def _topic_refresh_failure_detail(result: TopicImageRefreshResult) -> str:
+    """生成不含 Cookie、请求头和响应正文的失败摘要。"""
+    parts = []
+    if result.http_status is not None:
+        parts.append(f"HTTP {result.http_status}")
+    if result.error_code is not None:
+        parts.append(f"code {result.error_code}")
+    if result.error_type:
+        parts.append(result.error_type)
+    return " / ".join(parts) or result.status or "unknown"
+
+
+def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResult:
+    """重新拉取话题详情并区分真实 1059、删除、网络和业务失败。"""
     if not topic_id:
-        return {}, "deleted"
+        return TopicImageRefreshResult({}, "deleted")
     try:
         response = requests.get(
             f"https://api.zsxq.com/v2/topics/{topic_id}",
             headers=build_stealth_headers(cookie or ""),
             timeout=20,
         )
-        response.raise_for_status()
+    except requests.RequestException as exc:
+        error_response = getattr(exc, "response", None)
+        return TopicImageRefreshResult(
+            {}, "blocked", getattr(error_response, "status_code", None), None, type(exc).__name__
+        )
+    except Exception as exc:
+        return TopicImageRefreshResult({}, "blocked", None, None, type(exc).__name__)
+
+    http_status = response.status_code
+    if not 200 <= http_status < 300:
+        return TopicImageRefreshResult({}, "blocked", http_status, None, f"HTTP {http_status}")
+    try:
         payload = response.json()
-    except Exception:
-        return {}, "blocked"
+    except ValueError as exc:
+        return TopicImageRefreshResult({}, "blocked", http_status, None, type(exc).__name__)
+    if not isinstance(payload, dict):
+        return TopicImageRefreshResult({}, "blocked", http_status, None, "InvalidPayload")
     if not payload.get("succeeded"):
-        if payload.get("code") == 1007:  # 主题不存在或已被删除
-            return {}, "deleted"
-        return {}, "blocked"
+        error_code = normalize_error_code(payload.get("code"))
+        if error_code == 1007:
+            return TopicImageRefreshResult({}, "deleted", http_status, error_code, "APIError")
+        status = "rate_limited" if is_global_retry_code(error_code) else "blocked"
+        return TopicImageRefreshResult({}, status, http_status, error_code, "APIError")
+
+    resp_data = payload.get("resp_data")
+    topic = resp_data.get("topic") if isinstance(resp_data, dict) else None
+    if not isinstance(topic, dict) or not topic:
+        return TopicImageRefreshResult({}, "blocked", http_status, None, "InvalidPayload")
     urls: Dict[str, str] = {}
-    _collect_image_urls_from_node((payload.get("resp_data") or {}).get("topic") or {}, urls)
-    return urls, ""
+    _collect_image_urls_from_node(topic, urls)
+    return TopicImageRefreshResult(urls, "", http_status)
 
 
 def run_image_backfill_task(
@@ -6250,14 +6790,15 @@ def run_image_backfill_task(
                     return False
             return True
 
-        # 话题级刷新缓存：同一话题的多张图片只请求一次详情；失败的话题本次不再重试
-        topic_refresh: Dict[str, Tuple[Dict[str, str], str]] = {}
+        # 话题级刷新缓存：同一话题的多张图片只请求一次详情；失败的话题本次不再重试。
+        topic_refresh: Dict[str, TopicImageRefreshResult] = {}
         refreshed_topic_count = 0
         deleted_skipped = 0
         missing_skipped = 0
         marked_unrecoverable = 0
         marked_failed = 0
         blocked_streak = 0
+        blocked_topic_ids: set[str] = set()
         # 已标记不可恢复的图片永久跳过，不再重复检测；需要重试时用“重试跳过图片”入口清零标记
         skipped_at = datetime.now().isoformat(timespec="seconds")
 
@@ -6276,13 +6817,19 @@ def run_image_backfill_task(
                 if not wait_between_requests():
                     return "", "stopped"
                 cached = _fetch_topic_image_urls(topic_id, backfill_cookie or "")
-                if cached[1] == "":
+                if cached.status == "":
                     refreshed_topic_count += 1
+                elif cached.status != "deleted":
+                    label = "风控拦截" if cached.status == "rate_limited" else "刷新失败"
+                    add_task_log(
+                        task_id,
+                        f"⚠️ 话题 {topic_id} 图片链接{label}："
+                        f"{_topic_refresh_failure_detail(cached)}",
+                    )
                 topic_refresh[topic_id] = cached
-            urls, status = cached
-            if status:
-                return "", status
-            return urls.get(str(image_id), ""), ""
+            if cached.status:
+                return "", cached.status
+            return cached.urls.get(str(image_id), ""), ""
 
         BATCH = 50
         for db_name, db_path in db_paths:
@@ -6357,6 +6904,7 @@ def run_image_backfill_task(
                             batch.append((image_id, raw, content_type))
                             consecutive_failures = 0
                             blocked_streak = 0
+                            blocked_topic_ids.clear()
                         elif refresh_status == "deleted":
                             # 话题已删除：图片永久不可用，标记后跳过（不计失败、不触发熔断）
                             if topic_id:
@@ -6370,6 +6918,7 @@ def run_image_backfill_task(
                             deleted_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
+                            blocked_topic_ids.clear()
                         elif refresh_status == "" and not fresh_url:
                             # 话题还在但详情里已经没有这张图片：永久缺失，同样标记后跳过
                             marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
@@ -6378,16 +6927,21 @@ def run_image_backfill_task(
                             missing_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
+                            blocked_topic_ids.clear()
                         else:
                             failed += 1
-                            consecutive_failures += 1
-                            if refresh_status == "blocked":
-                                # 风控拦截与图片本身无关，不计入失败次数，下一轮继续尝试
-                                blocked_streak += 1
+                            if refresh_status == "rate_limited":
+                                # 只有真实业务码 1059 才计入风控连续话题数；同一话题多图不重复计数。
+                                blocked_topic_ids.add(topic_id)
+                                blocked_streak = len(blocked_topic_ids)
+                                consecutive_failures = 0
                             else:
+                                blocked_topic_ids.clear()
                                 blocked_streak = 0
-                                # 同一张图连续失败达到阈值才标记永久跳过，偶发失败留给下轮
-                                if image_blob_module.mark_image_failure(
+                                consecutive_failures += 1
+                                # 链接刷新失败可能只是 Cookie/网络问题，不永久标记图片；
+                                # 仅直接抓取持续失败达到阈值时才标记不可恢复。
+                                if not refresh_status and image_blob_module.mark_image_failure(
                                     conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at
                                 ):
                                     marked_failed += 1
@@ -6401,6 +6955,7 @@ def run_image_backfill_task(
                                 f"按系统设置长休眠后继续（第 {cooldowns}/{IMAGE_BACKFILL_MAX_COOLDOWNS} 次）",
                             )
                             blocked_streak = 0
+                            blocked_topic_ids.clear()
                             consecutive_failures = 0
                             if cooldowns >= IMAGE_BACKFILL_MAX_COOLDOWNS:
                                 stop_reason = "风控持续拦截，本次先到这里，剩余留待下次"
@@ -6413,7 +6968,7 @@ def run_image_backfill_task(
                             cooldowns += 1
                             add_task_log(
                                 task_id,
-                                f"⚠️ 连续 {consecutive_failures} 张图片抓取失败，"
+                                f"⚠️ 连续 {consecutive_failures} 张图片抓取或链接刷新失败，"
                                 f"按系统设置长休眠后继续（第 {cooldowns}/{IMAGE_BACKFILL_MAX_COOLDOWNS} 次）",
                             )
                             consecutive_failures = 0
@@ -6537,9 +7092,8 @@ def trigger_auto_image_backfill(
         elif source_task_id:
             add_task_log(source_task_id, message)
 
-    def runner() -> None:
+    def run_backfill_task() -> None:
         try:
-            task_id = create_task("image_backfill", f"图片入库 ({group_id}，{label})", group_id)
             emit(f"🖼️ {label}启动图片入库任务: {task_id}")
             run_image_backfill_task(task_id, group_id, True, limit)
         finally:
@@ -6547,13 +7101,23 @@ def trigger_auto_image_backfill(
                 _auto_backfill_active.discard(group_id)
 
     try:
-        threading.Thread(target=runner, daemon=True, name=f"image-backfill-{group_id}").start()
+        task_id = create_task(
+            "image_backfill", f"图片入库 ({group_id}，{label})", group_id,
+            reserve_groups=not bool(source_task_id),
+        )
+        _spawn_task_worker(task_id, run_backfill_task)
+    except HTTPException as exc:
+        if source_task_id:
+            with _auto_backfill_lock:
+                _auto_backfill_active.discard(group_id)
+            log_warning(f"自动图片入库未启动: group_id={group_id}, error={exc.detail}")
+            return None
+        raise
     except Exception:
-        # 线程创建失败时释放群锁，避免该群后续永远无法触发入库
         with _auto_backfill_lock:
             _auto_backfill_active.discard(group_id)
         raise
-    return "pending"
+    return task_id
 
 
 def _clean_placeholder_blobs(group_id: str) -> dict:
@@ -6713,12 +7277,12 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
 async def repair_placeholder_blobs(group_id: str, limit: int = 0):
     """后台修复：清理占位图、用现有链接入库，仅对仍失败的话题刷新链接后再补一轮。"""
     try:
-        def runner() -> None:
-            task_id = create_task("image_repair", f"修复占位图 ({group_id})", group_id)
-            run_placeholder_repair_task(task_id, group_id, limit)
-
-        threading.Thread(target=runner, daemon=True, name=f"image-repair-{group_id}").start()
-        return {"message": "占位图修复任务已创建"}
+        group_id = validate_group_id(group_id)
+        task_id = create_task("image_repair", f"修复占位图 ({group_id})", group_id)
+        _spawn_task_worker(task_id, run_placeholder_repair_task, task_id, group_id, limit)
+        return {"message": "占位图修复任务已创建", "task_id": task_id}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建修复任务失败: {str(e)}")
 
@@ -6730,7 +7294,7 @@ async def backfill_image_blobs(group_id: str):
         started = trigger_auto_image_backfill(group_id, label="手动", limit=0)
         if not started:
             raise HTTPException(status_code=409, detail="该群组已有图片入库任务在运行")
-        return {"message": "图片入库任务已创建"}
+        return {"message": "图片入库任务已创建", "task_id": started}
     except HTTPException:
         raise
     except Exception as e:
@@ -6748,6 +7312,7 @@ async def retry_skipped_images(group_id: str):
         return {
             "message": f"已重置 {cleared} 张图片的跳过标记，图片入库任务已创建",
             "cleared": cleared,
+            "task_id": started,
         }
     except HTTPException:
         raise
@@ -7426,7 +7991,7 @@ async def clear_task_log_history():
         removable = [
             task_id for task_id, logs in task_logs.items()
             if (current_tasks.get(task_id, {}).get("status") in
-                ("completed", "failed", "cancelled", "paused"))
+                ("completed", "failed", "cancelled"))
             or task_id not in current_tasks
         ]
         cleared_tasks = len(removable)
@@ -7461,60 +8026,67 @@ async def get_task_logs(task_id: str):
     }
 
 @app.get("/api/tasks/{task_id}/stream")
-async def stream_task_logs(task_id: str):
-    """SSE流式传输任务日志"""
+async def stream_task_logs(task_id: str, request: Request):
+    """SSE 增量日志；使用单调事件 ID 支持 Last-Event-ID 重连去重。"""
+    terminal_statuses = {"completed", "failed", "cancelled"}
+
     async def event_stream():
-        # 初始化连接
-        if task_id not in sse_connections:
-            sse_connections[task_id] = []
-
-        # 发送历史日志
-        if task_id in task_logs:
-            for log in task_logs[task_id]:
-                yield f"data: {json.dumps({'type': 'log', 'message': log})}\n\n"
-
-        # 发送任务状态
-        if task_id in current_tasks:
-            task = current_tasks[task_id]
-            yield f"data: {json.dumps({'type': 'status', 'status': task['status'], 'message': task['message']})}\n\n"
-
-        # 历史任务（无活动记录）或任务被清除后，日志已发完，直接结束流，避免无限心跳
-        if task_id not in current_tasks:
-            return
-
-        # 记录当前日志数量，用于检测新日志
-        last_log_count = len(task_logs.get(task_id, []))
-
-        # 保持连接活跃
+        connection = object()
+        sse_connections.setdefault(task_id, []).append(connection)
         try:
-            while True:
-                # 任务被清除（如重置本地数据）后不再有新日志，立即结束流
-                if task_id not in current_tasks:
+            try:
+                last_event_id = int(request.headers.get("Last-Event-ID", "0"))
+            except (TypeError, ValueError):
+                last_event_id = 0
+            last_event_id = max(0, last_event_id)
+
+            with task_state_lock:
+                logs = list(task_logs.get(task_id, []))
+                task = dict(current_tasks.get(task_id) or {})
+            for sequence in range(last_event_id + 1, len(logs) + 1):
+                payload = {"type": "log", "message": logs[sequence - 1], "id": sequence}
+                yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            last_event_id = max(last_event_id, len(logs))
+
+            if task:
+                payload = {"type": "status", "status": task.get("status"), "message": task.get("message", "")}
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            elif not logs:
+                yield "data: {\"type\":\"status\",\"status\":\"unknown\",\"message\":\"任务不存在\"}\n\n"
+
+            while task:
+                await asyncio.sleep(0.5)
+                with task_state_lock:
+                    logs = list(task_logs.get(task_id, []))
+                    task = dict(current_tasks.get(task_id) or {})
+                for sequence in range(last_event_id + 1, len(logs) + 1):
+                    payload = {"type": "log", "message": logs[sequence - 1], "id": sequence}
+                    yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                last_event_id = max(last_event_id, len(logs))
+
+                if not task:
                     break
-
-                # 检查是否有新日志
-                current_log_count = len(task_logs.get(task_id, []))
-                if current_log_count > last_log_count:
-                    # 发送新日志
-                    new_logs = task_logs[task_id][last_log_count:]
-                    for log in new_logs:
-                        yield f"data: {json.dumps({'type': 'log', 'message': log})}\n\n"
-                    last_log_count = current_log_count
-
-                # 检查任务状态变化
-                task = current_tasks[task_id]
-                yield f"data: {json.dumps({'type': 'status', 'status': task['status'], 'message': task['message']})}\n\n"
-
-                if task['status'] in ['completed', 'failed', 'cancelled']:
+                payload = {"type": "status", "status": task.get("status"), "message": task.get("message", "")}
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+                if task.get("status") in terminal_statuses:
+                    # 终态日志可能在线程收尾时追加，短暂排空后再关闭。
+                    await asyncio.sleep(0.1)
+                    with task_state_lock:
+                        final_logs = list(task_logs.get(task_id, []))
+                    for sequence in range(last_event_id + 1, len(final_logs) + 1):
+                        payload = {"type": "log", "message": final_logs[sequence - 1], "id": sequence}
+                        yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
                     break
-
-                # 发送心跳
-                yield f"data: {json.dumps({'type': 'heartbeat'})}\n\n"
-                await asyncio.sleep(0.5)  # 更频繁的检查
-
+                yield "data: {\"type\":\"heartbeat\"}\n\n"
         except asyncio.CancelledError:
-            # 客户端断开连接
             pass
+        finally:
+            connections = sse_connections.get(task_id)
+            if connections is not None:
+                if connection in connections:
+                    connections.remove(connection)
+                if not connections:
+                    sse_connections.pop(task_id, None)
 
     return StreamingResponse(
         event_stream(),
@@ -7522,38 +8094,14 @@ async def stream_task_logs(task_id: str):
         headers={
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Headers": "*",
-        }
+            "X-Accel-Buffering": "no",
+        },
     )
 
-# 图片代理API
+# 兼容旧前端地址；与 /api/proxy-image 共用域名白名单、DNS 校验和缓存实现。
 @app.get("/api/proxy/image")
-async def proxy_image(url: str):
-    """图片代理，解决盗链问题"""
-    import requests
-    from fastapi.responses import Response
-
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-            'Referer': 'https://wx.zsxq.com/',
-            'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
-        }
-
-        response = await async_requests_get(url, headers=headers, timeout=10)
-        response.raise_for_status()
-
-        return Response(
-            content=response.content,
-            media_type=response.headers.get('content-type', 'image/jpeg'),
-            headers={
-                'Cache-Control': 'public, max-age=3600',
-                'Access-Control-Allow-Origin': '*'
-            }
-        )
-    except Exception as e:
-        raise HTTPException(status_code=404, detail=f"图片加载失败: {str(e)}")
+async def proxy_image_legacy(url: str, group_id: str = None):
+    return await proxy_image(url, group_id)
 
 # 设置相关API路由
 @app.get("/api/settings/crawler")
@@ -8086,145 +8634,69 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
 
 
 @app.post("/api/crawl/range/{group_id}")
-async def crawl_by_time_range(group_id: str, request: CrawlTimeRangeRequest, background_tasks: BackgroundTasks):
+async def crawl_by_time_range(group_id: str, request: CrawlTimeRangeRequest):
     """按时间区间爬取话题（支持最近N天或自定义开始/结束时间）"""
     try:
         task_id = create_task("crawl_time_range", f"按时间区间爬取 (群组: {group_id})", group_id)
-        capture_topic_time_baseline(task_id, group_id)
-        background_tasks.add_task(run_crawl_time_range_task, task_id, group_id, request)
+        await asyncio.to_thread(capture_topic_time_baseline, task_id, group_id)
+        _spawn_task_worker(task_id, run_crawl_time_range_task, task_id, group_id, request)
         return {"task_id": task_id, "message": "任务已创建，正在后台执行"}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"创建时间区间爬取任务失败: {str(e)}")
+def _delete_group_local_sync(group_id: str) -> Dict[str, Any]:
+    """在线程中删除群组目录，避免文件 IO 阻塞事件循环。"""
+    details = {
+        "topics_db_removed": False, "files_db_removed": False, "columns_db_removed": False,
+        "downloads_dir_removed": False, "images_cache_removed": False, "group_dir_removed": False,
+    }
+    path_manager = get_db_path_manager()
+    group_dir = path_manager.get_group_dir(group_id)
+    for key, db_path in (
+        ("topics_db_removed", path_manager.get_topics_db_path(group_id)),
+        ("files_db_removed", path_manager.get_files_db_path(group_id)),
+        ("columns_db_removed", path_manager.get_columns_db_path(group_id)),
+    ):
+        try:
+            details[key] = remove_sqlite_file(db_path)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=f"数据库被占用，无法删除: {exc}")
+    _clear_group_image_cache(group_id)
+    details["images_cache_removed"] = True
+    if os.path.isdir(group_dir):
+        try:
+            shutil.rmtree(group_dir)
+            details["group_dir_removed"] = True
+            details["downloads_dir_removed"] = True
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=f"群组目录被占用，无法删除: {exc}")
+    return details
+
+
 @app.delete("/api/groups/{group_id}")
 async def delete_group_local(group_id: str):
-    """
-    删除指定社群的本地数据（数据库、下载文件、图片缓存），不影响账号对该社群的访问权限
-    """
+    """删除指定社群的本地数据；任务活跃或删除期间拒绝新任务。"""
+    _ensure_no_active_group_task(group_id)
     try:
-        details = {
-            "topics_db_removed": False,
-            "files_db_removed": False,
-            "columns_db_removed": False,
-            "downloads_dir_removed": False,
-            "images_cache_removed": False,
-            "group_dir_removed": False,
-        }
-
-        # 尝试关闭数据库连接，避免文件占用
-        try:
-            crawler = get_crawler_for_group(group_id)
-            try:
-                if hasattr(crawler, "file_downloader") and crawler.file_downloader:
-                    if hasattr(crawler.file_downloader, "file_db") and crawler.file_downloader.file_db:
-                        crawler.file_downloader.file_db.close()
-                        print(f"✅ 已关闭文件数据库连接（群 {group_id}）")
-            except Exception as e:
-                print(f"⚠️ 关闭文件数据库连接时出错: {e}")
-            try:
-                if hasattr(crawler, "db") and crawler.db:
-                    crawler.db.close()
-                    print(f"✅ 已关闭话题数据库连接（群 {group_id}）")
-            except Exception as e:
-                print(f"⚠️ 关闭话题数据库连接时出错: {e}")
-        except Exception as e:
-            print(f"⚠️ 获取爬虫实例以关闭连接失败: {e}")
-
-        # 垃圾回收 + 等待片刻，确保句柄释放
-        gc.collect()
-        time.sleep(0.3)
-
-        path_manager = get_db_path_manager()
-        group_dir = path_manager.get_group_dir(group_id)
-        topics_db = path_manager.get_topics_db_path(group_id)
-        files_db = path_manager.get_files_db_path(group_id)
-        columns_db = path_manager.get_columns_db_path(group_id)
-
-        # 删除话题数据库
-        try:
-            if remove_sqlite_file(topics_db):
-                details["topics_db_removed"] = True
-                print(f"🗑️ 已删除话题数据库: {topics_db}")
-        except PermissionError as pe:
-            raise HTTPException(status_code=500, detail=f"话题数据库被占用，无法删除: {pe}")
-        except Exception as e:
-            print(f"⚠️ 删除话题数据库失败: {e}")
-
-        # 删除文件数据库
-        try:
-            if remove_sqlite_file(files_db):
-                details["files_db_removed"] = True
-                print(f"🗑️ 已删除文件数据库: {files_db}")
-        except PermissionError as pe:
-            raise HTTPException(status_code=500, detail=f"文件数据库被占用，无法删除: {pe}")
-        except Exception as e:
-            print(f"⚠️ 删除文件数据库失败: {e}")
-
-        try:
-            if remove_sqlite_file(columns_db):
-                details["columns_db_removed"] = True
-                print(f"🗑️ 已删除专栏数据库: {columns_db}")
-        except PermissionError as pe:
-            raise HTTPException(status_code=500, detail=f"专栏数据库被占用，无法删除: {pe}")
-        except Exception as e:
-            print(f"⚠️ 删除专栏数据库失败: {e}")
-
-        # 删除下载目录
-        downloads_dir = os.path.join(group_dir, "downloads")
-        if os.path.exists(downloads_dir):
-            try:
-                shutil.rmtree(downloads_dir, ignore_errors=False)
-                details["downloads_dir_removed"] = True
-                print(f"🗑️ 已删除下载目录: {downloads_dir}")
-            except Exception as e:
-                print(f"⚠️ 删除下载目录失败: {e}")
-
-        # 清空并删除图片缓存目录，同时释放缓存管理器
-        try:
-            from .image_cache_manager import get_image_cache_manager, clear_group_cache_manager
-            cache_manager = get_image_cache_manager(group_id)
-            ok, msg = cache_manager.clear_cache()
-            if ok:
-                details["images_cache_removed"] = True
-                print(f"🗑️ 图片缓存清空: {msg}")
-            images_dir = os.path.join(group_dir, "images")
-            if os.path.exists(images_dir):
-                try:
-                    shutil.rmtree(images_dir, ignore_errors=True)
-                    print(f"🗑️ 已删除图片缓存目录: {images_dir}")
-                except Exception as e:
-                    print(f"⚠️ 删除图片缓存目录失败: {e}")
-            clear_group_cache_manager(group_id)
-        except Exception as e:
-            print(f"⚠️ 清理图片下载失败: {e}")
-
-        # 若群组目录已空，则删除该目录
-        try:
-            if os.path.exists(group_dir) and len(os.listdir(group_dir)) == 0:
-                os.rmdir(group_dir)
-                details["group_dir_removed"] = True
-                print(f"🗑️ 已删除空群组目录: {group_dir}")
-        except Exception as e:
-            print(f"⚠️ 删除群组目录失败: {e}")
-
-        # 更新本地群缓存（从缓存集合移除）
-        try:
-            gid_int = int(group_id)
-            if gid_int in _local_groups_cache.get("ids", set()):
-                _local_groups_cache["ids"].discard(gid_int)
-                _local_groups_cache["scanned_at"] = time.time()
-        except Exception as e:
-            print(f"⚠️ 更新本地群缓存失败: {e}")
-
-        any_removed = any(details.values())
+        details = await asyncio.to_thread(_delete_group_local_sync, group_id)
+        gid_int = int(group_id)
+        if gid_int in _local_groups_cache.get("ids", set()):
+            _local_groups_cache["ids"].discard(gid_int)
+            _local_groups_cache["scanned_at"] = time.time()
         return {
             "success": True,
-            "message": f"群组 {group_id} 本地数据" + ("已删除" if any_removed else "不存在"),
+            "message": f"群组 {group_id} 本地数据" + ("已删除" if any(details.values()) else "不存在"),
             "details": details,
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"删除群组本地数据失败: {str(e)}")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"删除群组本地数据失败: {exc}")
+    finally:
+        with task_state_lock:
+            _group_mutations_in_progress.discard(group_id)
+
 
 
 # =========================
@@ -8388,25 +8860,23 @@ async def export_column_topic_markdown(group_id: str, topic_id: str, format: str
 
 
 @app.post("/api/groups/{group_id}/columns/fetch")
-async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest, background_tasks: BackgroundTasks):
+async def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
     """采集群组的所有专栏内容（后台任务）"""
     try:
         # 复用统一任务创建逻辑，保证字段结构与 progress/stop/pause 初始化一致
         task_id = create_task("columns_fetch", "正在采集专栏内容...", group_id)
 
         # 添加到后台任务
-        background_tasks.add_task(
-            _fetch_columns_task,
-            task_id,
-            group_id,
-            request
-        )
+        if not _spawn_background_task(_fetch_columns_task(task_id, group_id, request), task_id=task_id):
+            raise HTTPException(status_code=503, detail="服务正在关闭，专栏采集任务未启动")
         
         return {
             "success": True,
             "task_id": task_id,
             "message": "专栏采集任务已启动"
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"启动专栏采集失败: {str(e)}")
 
@@ -8875,8 +9345,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         
         db.update_crawl_log(log_id, columns_count=columns_count, topics_count=topics_count,
                           details_count=details_count, files_count=files_count, status='completed')
-        db.close()
-        
+
         result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇文章（含刷新）, {files_count} 个文件, {videos_count} 个视频"
         trigger_auto_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", result_msg)
@@ -8890,9 +9359,44 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         try:
             if db and log_id:
                 db.update_crawl_log(log_id, status='failed', error_message=error_msg)
-                db.close()
-        except:
+        except Exception:
             pass
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception as exc:
+                log_warning(f"关闭专栏数据库失败: group_id={group_id}, error={exc}")
+
+
+def _write_column_file_part(response, part_path: str, expected_size: int, task_id: Optional[str]) -> int:
+    """流式写入临时文件并限制大小；调用方负责关闭响应和原子替换。"""
+    max_bytes = min(expected_size if expected_size > 0 else 2 * 1024 ** 3, 4 * 1024 ** 3)
+    total = 0
+    try:
+        with open(part_path, "wb") as output:
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                if task_id and is_task_stopped(task_id):
+                    raise RuntimeError("任务已停止")
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ValueError("专栏文件超过大小限制")
+                output.write(chunk)
+    except Exception:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise
+    if expected_size > 0 and total != expected_size:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise IOError(f"文件下载不完整: 预期 {expected_size} 字节，实际 {total} 字节")
+    if total <= 0:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        raise IOError("文件下载内容为空")
+    return total
 
 
 async def _download_column_file(group_id: str, file_id: int, file_name: str, file_size: int,
@@ -8976,8 +9480,8 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     
     if not real_url:
         raise Exception("下载链接为空")
-    
-    # 创建下载目录（downloads_dir 和 local_path 在函数开头已定义）
+    _validate_public_https_url(real_url)
+
     os.makedirs(downloads_dir, exist_ok=True)
     
     # 下载文件（带重试机制，处理 SSL 错误等网络问题）
@@ -8987,17 +9491,19 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     for download_attempt in range(download_retries):
         file_resp = None
         try:
-            file_resp = await async_requests_get(real_url, headers=mobile_stream_headers, stream=True, timeout=300)
+            file_resp = await _async_get_public_https(real_url, headers=mobile_stream_headers, stream=True, timeout=300)
             if file_resp.status_code in [401, 403] and cookie:
                 file_resp.close()
                 cookie_stream_headers = build_zsxq_file_stream_headers(cookie, group_id, include_cookie=True)
-                file_resp = await async_requests_get(real_url, headers=cookie_stream_headers, stream=True, timeout=300)
+                file_resp = await _async_get_public_https(real_url, headers=cookie_stream_headers, stream=True, timeout=300)
             if file_resp.status_code == 200:
-                with open(local_path, 'wb') as f:
-                    for chunk in file_resp.iter_content(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                
+                part_path = f"{local_path}.{os.getpid()}.{download_attempt}.part"
+                try:
+                    await asyncio.to_thread(_write_column_file_part, file_resp, part_path, file_size, task_id)
+                    os.replace(part_path, local_path)
+                finally:
+                    if os.path.exists(part_path):
+                        os.remove(part_path)
                 db.update_file_download_status(file_id, 'completed', local_path)
                 return "downloaded"
             else:
@@ -9107,173 +9613,118 @@ async def _download_column_video(group_id: str, video_id: int, video_size: int, 
     
     if not m3u8_url:
         raise Exception("视频链接为空")
-    
-    # 创建视频下载目录（videos_dir 和 local_path 在函数开头已定义）
+    _validate_public_https_url(m3u8_url)
+
     os.makedirs(videos_dir, exist_ok=True)
     
     # 更新状态为下载中
     db.update_video_download_status(video_id, 'downloading', m3u8_url)
     
-    # 使用ffmpeg下载m3u8视频
+    # 使用 ffmpeg 下载到 .part，只有退出码为 0 且文件非空才原子替换。
+    part_path = f"{local_path}.{os.getpid()}.part.mp4"
+    process = None
+    stderr_file = tempfile.TemporaryFile(mode="w+b")
+    max_output_bytes = 4 * 1024 ** 3
     try:
-        # 检查ffmpeg是否可用
-        ffmpeg_check = subprocess.run(['ffmpeg', '-version'], capture_output=True, text=True)
+        ffmpeg_path = _resolve_ffmpeg_path()
+        ffmpeg_check = subprocess.run(
+            [ffmpeg_path, "-version"], capture_output=True, text=True, timeout=10, check=False,
+        )
         if ffmpeg_check.returncode != 0:
-            raise Exception("ffmpeg not available")
-        
-        # 构建 HTTP headers 字符串给 ffmpeg
-        # ffmpeg 需要的格式是 "Header1: Value1\r\nHeader2: Value2\r\n"
+            raise RuntimeError("ffmpeg not available")
+
         ffmpeg_headers = ""
         ffmpeg_header_map = build_zsxq_mobile_headers(cookie, group_id, include_host=False) if cookie else headers
-        for header_name in ["Cookie", "Referer", "User-Agent", "Origin", "Accept-Language"]:
+        # Cookie/Origin 会随 ffmpeg 应用到所有 HLS 子资源，不能带上去；签名 URL 自行承载授权。
+        for header_name in ["Referer", "User-Agent", "Accept-Language"]:
             header_value = ffmpeg_header_map.get(header_name) or ffmpeg_header_map.get(header_name.lower())
             if header_value:
                 ffmpeg_headers += f"{header_name}: {header_value}\r\n"
-        
-        # 使用ffmpeg下载（带请求头和进度显示）
+
         cmd = [
-            'ffmpeg', '-y',
-            '-headers', ffmpeg_headers,
-            '-i', m3u8_url,
-            '-c', 'copy',
-            '-bsf:a', 'aac_adtstoasc',
-            '-progress', 'pipe:1',  # 输出进度信息到 stdout
-            local_path
+            ffmpeg_path, "-nostdin", "-y", "-loglevel", "error",
+            "-headers", ffmpeg_headers,
+            "-protocol_whitelist", "https,tcp,tls,crypto", "-i", m3u8_url,
+            "-c", "copy", "-bsf:a", "aac_adtstoasc", part_path,
         ]
-        
-        log_info(f"开始下载视频: video_id={video_id}, url={m3u8_url[:100]}...")
+        log_info(f"开始下载视频: video_id={video_id}")
         if task_id:
             add_task_log(task_id, f"         🎬 开始下载视频 (预计时长: {video_duration}秒, 大小: {video_size/(1024*1024):.1f}MB)")
-        
-        # 使用 Popen 实时读取进度
-        # 在 Windows 上需要特殊处理管道缓冲
-        import threading
-        import queue
-        
+
         process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=stderr_file, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        
-        stderr_output = []
-        stdout_queue = queue.Queue()
-        
-        # 使用线程读取 stdout，避免阻塞
-        def read_stdout():
-            try:
-                for line in iter(process.stdout.readline, ''):
-                    if line:
-                        stdout_queue.put(line)
-                    if process.poll() is not None:
-                        break
-            except:
-                pass
-        
-        # 使用线程读取 stderr
-        def read_stderr():
-            try:
-                for line in iter(process.stderr.readline, ''):
-                    if line:
-                        stderr_output.append(line)
-            except:
-                pass
-        
-        stdout_thread = threading.Thread(target=read_stdout, daemon=True)
-        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-        stdout_thread.start()
-        stderr_thread.start()
-        
-        last_log_time = time.time()
-        start_time = time.time()
-        
-        # 读取进度信息
-        try:
-            while process.poll() is None:
-                # 非阻塞方式获取进度
+        deadline = time.monotonic() + 3600
+        last_log_time = time.monotonic()
+        while process.poll() is None:
+            if task_id and is_task_stopped(task_id):
+                process.terminate()
                 try:
-                    line = stdout_queue.get(timeout=1)
-                    
-                    # 解析 ffmpeg 进度信息
-                    # 格式: out_time_ms=123456789
-                    if line.startswith('out_time_ms='):
-                        try:
-                            time_ms = int(line.split('=')[1].strip())
-                            current_seconds = time_ms / 1000000
-                            
-                            # 每 3 秒更新一次日志，避免刷屏
-                            now = time.time()
-                            if task_id and (now - last_log_time) >= 3:
-                                if video_duration > 0:
-                                    progress_pct = min(100, (current_seconds / video_duration) * 100)
-                                    # 生成进度条
-                                    bar_length = 20
-                                    filled = int(bar_length * progress_pct / 100)
-                                    bar = '█' * filled + '░' * (bar_length - filled)
-                                    add_task_log(task_id, f"         📊 下载进度: [{bar}] {progress_pct:.1f}% ({current_seconds:.0f}s/{video_duration}s)")
-                                else:
-                                    add_task_log(task_id, f"         📊 下载进度: {current_seconds:.0f}秒")
-                                last_log_time = now
-                        except:
-                            pass
-                except queue.Empty:
-                    # 队列为空，检查是否需要显示等待中的进度
-                    now = time.time()
-                    elapsed = now - start_time
-                    if task_id and (now - last_log_time) >= 5:
-                        add_task_log(task_id, f"         ⏳ 下载中... (已用时 {elapsed:.0f}秒)")
-                        last_log_time = now
-                    continue
-            
-            # 等待线程结束
-            stdout_thread.join(timeout=5)
-            stderr_thread.join(timeout=5)
-                
-        except Exception as e:
-            process.kill()
-            raise Exception(f"视频下载异常: {e}")
-        
-        returncode = process.returncode
-        stderr_text = ''.join(stderr_output)
-        
-        # 检查文件是否成功下载（ffmpeg 可能返回非 0 但文件已成功下载）
-        if os.path.exists(local_path) and os.path.getsize(local_path) > 0:
-            db.update_video_download_status(video_id, 'completed', m3u8_url, local_path)
-            final_size = os.path.getsize(local_path)
-            log_info(f"视频下载成功: video_id={video_id}, path={local_path}, size={final_size}")
-            if task_id:
-                add_task_log(task_id, f"         ✅ 视频下载完成 ({final_size/(1024*1024):.1f}MB)")
-            return "downloaded"
-        else:
-            db.update_video_download_status(video_id, 'failed', m3u8_url)
-            # 从 stderr 中提取真正的错误信息（跳过版本信息等）
-            stderr_lines = stderr_text.strip().split('\n')
-            # 查找包含 "error" 或 "failed" 的行
-            error_lines = [line for line in stderr_lines if 'error' in line.lower() or 'failed' in line.lower() or 'invalid' in line.lower()]
-            if error_lines:
-                error_msg = '; '.join(error_lines[-3:])  # 取最后 3 条错误
-            else:
-                # 如果没找到明确错误，取最后几行
-                error_msg = '; '.join(stderr_lines[-3:]) if stderr_lines else 'unknown error'
-            log_error(f"ffmpeg下载失败: video_id={video_id}, returncode={returncode}, error={error_msg}")
-            raise Exception(f"ffmpeg下载失败: {error_msg[:300]}")
-            
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                raise RuntimeError("任务已停止")
+            if time.monotonic() >= deadline:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+                raise TimeoutError("视频下载超过 1 小时限制")
+            if os.path.exists(part_path) and os.path.getsize(part_path) > max_output_bytes:
+                process.kill()
+                process.wait(timeout=5)
+                raise ValueError("视频超过 4GB 大小限制")
+            now = time.monotonic()
+            if task_id and now - last_log_time >= 5:
+                add_task_log(task_id, f"         ⏳ 视频下载中... (已用时 {int(now - (deadline - 3600))}秒)")
+                last_log_time = now
+            await asyncio.sleep(0.5)
+
+        returncode = process.wait(timeout=5)
+        if returncode != 0:
+            stderr_file.seek(0)
+            stderr_text = stderr_file.read().decode("utf-8", errors="replace")[-2000:]
+            raise RuntimeError(f"ffmpeg 退出码 {returncode}: {stderr_text.strip()[-300:]}")
+        if not os.path.exists(part_path) or os.path.getsize(part_path) <= 0:
+            raise RuntimeError("ffmpeg 未生成有效视频文件")
+        if os.path.getsize(part_path) > max_output_bytes:
+            raise ValueError("视频超过 4GB 大小限制")
+        os.replace(part_path, local_path)
+        db.update_video_download_status(video_id, 'completed', m3u8_url, local_path)
+        final_size = os.path.getsize(local_path)
+        log_info(f"视频下载成功: video_id={video_id}, size={final_size}")
+        if task_id:
+            add_task_log(task_id, f"         ✅ 视频下载完成 ({final_size/(1024*1024):.1f}MB)")
+        return "downloaded"
     except FileNotFoundError:
-        # ffmpeg不可用，保存m3u8链接供手动下载
         db.update_video_download_status(video_id, 'pending_manual', m3u8_url)
-        # 保存m3u8链接到文件
         m3u8_link_file = os.path.join(videos_dir, f"video_{video_id}.m3u8.txt")
         with open(m3u8_link_file, 'w', encoding='utf-8') as f:
-            f.write(f"Video ID: {video_id}\n")
-            f.write(f"Duration: {video_duration} seconds\n")
-            f.write(f"Size: {video_size} bytes\n")
-            f.write(f"M3U8 URL: {m3u8_url}\n")
+            f.write(f"Video ID: {video_id}\nDuration: {video_duration} seconds\nSize: {video_size} bytes\nM3U8 URL: {m3u8_url}\n")
         raise Exception("ffmpeg未安装，已保存m3u8链接到文件，请手动下载")
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
         db.update_video_download_status(video_id, 'failed', m3u8_url)
-        raise Exception("视频下载超时")
+        raise Exception("视频下载超时") from exc
+    except Exception:
+        db.update_video_download_status(video_id, 'failed', m3u8_url)
+        raise
+    finally:
+        if process is not None and process.poll() is None:
+            try:
+                process.kill()
+                process.wait(timeout=5)
+            except Exception:
+                pass
+        stderr_file.close()
+        if os.path.exists(part_path):
+            try:
+                os.remove(part_path)
+            except OSError:
+                pass
 
 
 @app.get("/api/groups/{group_id}/columns/stats")
@@ -9406,5 +9857,8 @@ if __name__ == "__main__":
             port = int(sys.argv[2])
         except ValueError:
             port = 8208
-    log_info(f"启动后端服务: host=0.0.0.0, port={port}")
-    uvicorn.run(app, host="0.0.0.0", port=port, log_config=None, access_log=True)
+    log_info(f"启动后端服务: host=127.0.0.1, port={port}")
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False)
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()

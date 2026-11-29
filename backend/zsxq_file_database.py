@@ -1,7 +1,7 @@
 import sqlite3
 from typing import Dict, List, Any, Optional
 
-from .image_blob_store import migrate_images_columns, tune_sqlite_conn
+from .image_blob_store import migrate_images_columns, preferred_image_url, tune_sqlite_conn
 from .db_unique_index import apply_unique_index_migrations
 
 
@@ -474,7 +474,7 @@ class ZSXQFileDatabase:
                 large.get('url'),
                 large.get('width'),
                 large.get('height'),
-                original.get('url'),
+                preferred_image_url(image),
                 original.get('width'),
                 original.get('height'),
                 original.get('size')

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { CheckCircle2, Copy, KeyRound, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
@@ -36,20 +36,29 @@ export default function LicensePage() {
   const [licenseKey, setLicenseKey] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const mountedRef = useRef(true);
+  const requestGenerationRef = useRef(0);
 
   const loadStatus = useCallback(async () => {
+    const generation = ++requestGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === requestGenerationRef.current;
     setLoading(true);
     try {
-      setStatus(await apiClient.getLicenseStatus());
+      const result = await apiClient.getLicenseStatus();
+      if (isCurrent()) setStatus(result);
     } catch (error) {
-      toast.error(`加载授权状态失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      if (isCurrent()) toast.error(`加载授权状态失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     void loadStatus();
+    return () => {
+      mountedRef.current = false;
+    };
   }, [loadStatus]);
 
   const copyMachineCode = async () => {
@@ -67,27 +76,35 @@ export default function LicensePage() {
       toast.error('请输入有效的激活码');
       return;
     }
+    const generation = ++requestGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === requestGenerationRef.current;
     setSaving(true);
     try {
-      setStatus(await apiClient.activateLicense(licenseKey.trim()));
+      const result = await apiClient.activateLicense(licenseKey.trim());
+      if (!isCurrent()) return;
+      setStatus(result);
       setLicenseKey('');
       toast.success('授权已激活');
     } catch (error) {
-      toast.error(`激活失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      if (isCurrent()) toast.error(`激活失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   };
 
   const deactivate = async () => {
+    const generation = ++requestGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === requestGenerationRef.current;
     setSaving(true);
     try {
-      setStatus(await apiClient.deactivateLicense());
+      const result = await apiClient.deactivateLicense();
+      if (!isCurrent()) return;
+      setStatus(result);
       toast.success('本机授权已注销');
     } catch (error) {
-      toast.error(`注销失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      if (isCurrent()) toast.error(`注销失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   };
 
@@ -153,7 +170,7 @@ export default function LicensePage() {
               <Button variant="outline" onClick={() => void copyMachineCode()} disabled={!status?.machine_code}>
                 <Copy className="mr-2 h-4 w-4" />复制机器码
               </Button>
-              <Button variant="ghost" onClick={() => void loadStatus()}>
+              <Button variant="ghost" onClick={() => void loadStatus()} disabled={saving}>
                 <RefreshCw className="mr-2 h-4 w-4" />刷新状态
               </Button>
             </CardContent>

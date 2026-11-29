@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { apiClient, Account, AccountSelf } from '@/lib/api';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -25,15 +25,22 @@ export default function AccountPanel() {
   const [createOpen, setCreateOpen] = useState<boolean>(false);
   const [name, setName] = useState<string>('');
   const [cookie, setCookie] = useState<string>('');
+  const mountedRef = useRef(true);
+  const accountsGenerationRef = useRef(0);
+  const mutationGenerationRef = useRef(0);
+  const selfRequestGenerationRef = useRef(new Map<string, number>());
 
   const loadAccounts = async () => {
+    const generation = ++accountsGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === accountsGenerationRef.current;
     setLoading(true);
     try {
       const res = await apiClient.listAccounts();
+      if (!isCurrent()) return;
       const list: AccountWithInfo[] = (res.accounts || []).map(acc => ({ ...acc, loadingSelf: true }));
       setAccounts(list);
 
-      // 并发加载所有账号的自我信息
+      // 并发加载所有账号的自我信息；旧列表的响应不能回填新列表。
       const promises = list.map(async (acc) => {
         try {
           const selfRes = await apiClient.getAccountSelf(acc.id);
@@ -44,21 +51,25 @@ export default function AccountPanel() {
       });
 
       const results = await Promise.all(promises);
+      if (!isCurrent()) return;
 
-      // 更新账号列表，填入自我信息
       setAccounts(prev => prev.map(acc => {
         const result = results.find(r => r.id === acc.id);
         return { ...acc, selfInfo: result?.selfInfo || null, loadingSelf: false };
       }));
-    } catch (e) {
-      toast.error('加载账号列表失败');
+    } catch {
+      if (isCurrent()) toast.error('加载账号列表失败');
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadAccounts();
+    mountedRef.current = true;
+    void loadAccounts();
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const handleCreate = async () => {
@@ -66,33 +77,50 @@ export default function AccountPanel() {
       toast.error('请填写Cookie');
       return;
     }
+    const generation = ++mutationGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === mutationGenerationRef.current;
     setCreating(true);
     try {
       await apiClient.createAccount({ cookie: cookie.trim(), name: name.trim() || undefined });
-      toast.success('账号已添加');
-      setCookie('');
-      setName('');
-      setCreateOpen(false);
+      if (!mountedRef.current) return;
+      if (isCurrent()) {
+        toast.success('账号已添加');
+        setCookie('');
+        setName('');
+        setCreateOpen(false);
+      }
       await loadAccounts();
-    } catch (e: any) {
-      toast.error(`添加失败: ${e?.message || '未知错误'}`);
+    } catch (e: unknown) {
+      if (isCurrent()) toast.error(`添加失败: ${e instanceof Error ? e.message : '未知错误'}`);
     } finally {
-      setCreating(false);
+      if (isCurrent()) setCreating(false);
     }
   };
 
   const handleDelete = async (id: string) => {
     if (!confirm('确认删除该账号？')) return;
+    const generation = ++mutationGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === mutationGenerationRef.current;
     try {
       await apiClient.deleteAccount(id);
-      toast.success('账号已删除');
+      if (!mountedRef.current) return;
+      if (isCurrent()) toast.success('账号已删除');
       await loadAccounts();
-    } catch (e: any) {
-      toast.error(`删除失败: ${e?.message || '未知错误'}`);
+    } catch (e: unknown) {
+      if (isCurrent()) toast.error(`删除失败: ${e instanceof Error ? e.message : '未知错误'}`);
     }
   };
 
   const handleRefresh = async (id: string) => {
+    const requestGeneration = (selfRequestGenerationRef.current.get(id) || 0) + 1;
+    const accountsGeneration = accountsGenerationRef.current;
+    const mutationGeneration = mutationGenerationRef.current;
+    selfRequestGenerationRef.current.set(id, requestGeneration);
+    const isCurrent = () => mountedRef.current
+      && selfRequestGenerationRef.current.get(id) === requestGeneration
+      && accountsGenerationRef.current === accountsGeneration
+      && mutationGenerationRef.current === mutationGeneration;
+
     // 标记该账号为刷新中
     setAccounts(prev => prev.map(acc =>
       acc.id === id ? { ...acc, loadingSelf: true } : acc
@@ -100,12 +128,14 @@ export default function AccountPanel() {
 
     try {
       const res = await apiClient.refreshAccountSelf(id);
+      if (!isCurrent()) return;
       setAccounts(prev => prev.map(acc =>
         acc.id === id ? { ...acc, selfInfo: res?.self || null, loadingSelf: false } : acc
       ));
       toast.success('信息已刷新');
-    } catch (e: any) {
-      toast.error(`刷新失败: ${e?.message || '未知错误'}`);
+    } catch (e: unknown) {
+      if (!isCurrent()) return;
+      toast.error(`刷新失败: ${e instanceof Error ? e.message : '未知错误'}`);
       setAccounts(prev => prev.map(acc =>
         acc.id === id ? { ...acc, loadingSelf: false } : acc
       ));

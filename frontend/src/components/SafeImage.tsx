@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 
 interface SafeImageProps {
   src?: string;
@@ -21,6 +21,11 @@ export default function SafeImage({
 }: SafeImageProps) {
   const [imageError, setImageError] = useState(false);
   const [imageLoading, setImageLoading] = useState(true);
+
+  useEffect(() => {
+    setImageError(false);
+    setImageLoading(Boolean(src));
+  }, [src]);
 
   // 如果没有图片URL或图片加载失败，显示渐变背景
   if (!src || imageError) {

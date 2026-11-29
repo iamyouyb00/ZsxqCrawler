@@ -6,7 +6,7 @@ authors = [
     {name = "46", email = ""},
 ]
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.9"
 dependencies = [
     "requests>=2.28.0",
     "tomli>=2.0.0",

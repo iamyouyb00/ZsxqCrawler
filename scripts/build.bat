@@ -16,38 +16,31 @@ echo [1/4] 打包后端...
 call scripts\build-backend.bat
 if errorlevel 1 goto :error
 
-REM 2. 构建前端
+REM 2. 构建前端（含 typecheck/test/lint 门禁）
 echo.
 echo [2/4] 构建前端...
-cd frontend
-if not exist node_modules (
-    echo 安装前端依赖...
-    call npm install
-    if errorlevel 1 goto :error
-)
-echo 执行 Next.js 静态导出...
-set NEXT_PUBLIC_PACKAGED=true
-call npm run build
+call scripts\build-frontend.bat
 if errorlevel 1 goto :error
-cd ..
 
 REM 3. 安装 Electron 依赖
 echo.
 echo [3/4] 安装 Electron 依赖...
-if not exist node_modules\electron-builder (
-    echo 安装 Electron 打包依赖...
-    call npm install electron electron-builder --save-dev
-    if errorlevel 1 goto :error
-)
+call npm.cmd ci
+if errorlevel 1 goto :error
 
-REM 4. 打包 Electron 应用（安装版 + 绿色版）
+REM 4. Verify and package Electron app (NSIS + portable)
 echo.
 echo [4/4] 打包 Electron 应用...
-REM Patch NSIS template to disable unreliable built-in running-process check
-if exist node_modules\electron-builder (
-    node scripts\patch-nsis.js
-    if errorlevel 1 goto :error
-)
+call npm.cmd run verify
+if errorlevel 1 goto :error
+call npm.cmd run release:check -- --platform win --arch x64
+if errorlevel 1 goto :error
+node scripts\prepare-ffmpeg.js
+if errorlevel 1 goto :error
+node scripts\patch-nsis.js
+if errorlevel 1 goto :error
+node scripts\patch-nsis.js --check
+if errorlevel 1 goto :error
 call npx --no-install electron-builder --win --x64
 if errorlevel 1 goto :error
 

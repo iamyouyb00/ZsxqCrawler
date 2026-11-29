@@ -5,6 +5,9 @@
 
 import os
 import hashlib
+import ipaddress
+import socket
+from urllib.parse import urljoin, urlsplit
 import requests
 import mimetypes
 from pathlib import Path
@@ -12,7 +15,174 @@ from typing import Optional, Tuple
 from urllib.parse import urlparse
 import time
 
-from .image_blob_store import is_placeholder_image
+from .image_blob_store import _guess_content_type, is_placeholder_image
+
+
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
+TRUSTED_IMAGE_HOSTS = {"images.zsxq.com", "file.zsxq.com"}
+DEFAULT_IMAGE_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
+    "Referer": "https://wx.zsxq.com/",
+    "Accept": "image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+}
+
+
+def _url_host(url: str) -> str:
+    return (urlsplit(url).hostname or "").lower().rstrip(".")
+
+
+def validate_image_url(url: str) -> str:
+    """校验图片地址及 DNS 结果，阻止图片下载访问内网或非可信目标。"""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("图片 URL 不能为空")
+    if any(ord(character) < 32 or ord(character) == 127 for character in url):
+        raise ValueError("图片 URL 包含非法控制字符")
+
+    try:
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("图片 URL 格式无效") from exc
+
+    if parsed.scheme.lower() != "https" or parsed.username is not None or parsed.password is not None:
+        raise ValueError("图片 URL 必须是不含凭据的 HTTPS 地址")
+    if port not in (None, 443):
+        raise ValueError("图片 URL 仅允许 HTTPS 默认端口")
+    if host not in TRUSTED_IMAGE_HOSTS:
+        raise ValueError("图片域名不在知识星球白名单内")
+
+    try:
+        addresses = socket.getaddrinfo(host, port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError("图片域名解析失败") from exc
+    if not addresses:
+        raise ValueError("图片域名解析失败")
+
+    for address in addresses:
+        try:
+            resolved_ip = ipaddress.ip_address(address[4][0].split("%", 1)[0])
+        except ValueError as exc:
+            raise ValueError("图片域名解析结果无效") from exc
+        if not resolved_ip.is_global:
+            raise ValueError("图片域名解析到非公网地址")
+    return url
+
+
+def _build_request_headers(
+    url: str,
+    cookie: Optional[str],
+    base_headers: Optional[dict] = None,
+    cookie_host: Optional[str] = None,
+) -> dict:
+    """构造请求头；Cookie 只允许发送给最初校验通过的目标主机。"""
+    headers = dict(DEFAULT_IMAGE_HEADERS)
+    if base_headers:
+        headers.update(base_headers)
+    for name in list(headers):
+        if name.lower() == "cookie":
+            headers.pop(name, None)
+
+    host = _url_host(url)
+    if (
+        cookie
+        and cookie != "your_cookie_here"
+        and host in TRUSTED_IMAGE_HOSTS
+        and host == (cookie_host or host)
+    ):
+        headers["Cookie"] = cookie
+    return headers
+
+
+def download_image_bytes(
+    url: str,
+    timeout: int = 30,
+    cookie: Optional[str] = None,
+    headers: Optional[dict] = None,
+    cookie_provider=None,
+) -> Tuple[bytes, str]:
+    """安全下载图片字节，统一执行 URL、DNS、重定向与 20MB 限制。"""
+    current_url = validate_image_url(url)
+    initial_host = _url_host(current_url)
+    resolved_cookie = cookie
+    if cookie_provider is not None:
+        try:
+            resolved_cookie = cookie_provider()
+        except Exception:
+            resolved_cookie = None
+
+    response = None
+    try:
+        for _ in range(6):
+            response = requests.get(
+                current_url,
+                headers=_build_request_headers(
+                    current_url,
+                    resolved_cookie,
+                    base_headers=headers,
+                    cookie_host=initial_host,
+                ),
+                timeout=(min(timeout, 10), timeout),
+                stream=True,
+                allow_redirects=False,
+            )
+            if response.is_redirect:
+                location = response.headers.get("Location", "")
+                if not location:
+                    raise ValueError("图片重定向缺少 Location")
+                next_url = validate_image_url(urljoin(current_url, location))
+                response.close()
+                response = None
+                current_url = next_url
+                continue
+
+            response.raise_for_status()
+            content_type = response.headers.get("content-type", "").split(";", 1)[0].lower().strip()
+            if content_type and not (
+                content_type.startswith("image/") or content_type == "application/octet-stream"
+            ):
+                raise ValueError("响应不是图片内容")
+
+            content_length_header = response.headers.get("Content-Length")
+            try:
+                content_length = int(content_length_header or 0)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("图片 Content-Length 无效") from exc
+            if content_length < 0:
+                raise ValueError("图片 Content-Length 无效")
+            if content_length > MAX_IMAGE_BYTES:
+                raise ValueError("图片超过 20MB 大小限制")
+
+            raw = bytearray()
+            for chunk in response.iter_content(chunk_size=8192):
+                if not chunk:
+                    continue
+                if len(raw) + len(chunk) > MAX_IMAGE_BYTES:
+                    raise ValueError("图片超过 20MB 大小限制")
+                raw.extend(chunk)
+            if not raw:
+                raise ValueError("下载内容为空")
+            if content_length and len(raw) != content_length:
+                raise ValueError("图片下载不完整")
+            raw_bytes = bytes(raw)
+            if is_placeholder_image(raw_bytes):
+                raise ValueError("知识星球防盗链占位图（Cookie 无效或图片链接已过期，需重新采集话题）")
+
+            guessed = _guess_content_type(raw_bytes)
+            if guessed == "application/octet-stream" and not content_type.startswith("image/"):
+                raise ValueError("下载内容不是有效图片")
+            if not content_type.startswith("image/"):
+                content_type = guessed
+            return raw_bytes, content_type
+
+        raise ValueError("图片重定向次数过多")
+    finally:
+        if response is not None:
+            response.close()
 
 
 def _is_placeholder_file(path: Path) -> bool:
@@ -52,14 +222,7 @@ class ImageCacheManager:
         }
         
         # 默认请求头
-        self.headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-            'Referer': 'https://wx.zsxq.com/',
-            'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
-            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-            'Cache-Control': 'no-cache',
-            'Pragma': 'no-cache'
-        }
+        self.headers = dict(DEFAULT_IMAGE_HEADERS)
     
     def _get_cache_key(self, url: str) -> str:
         """
@@ -173,17 +336,16 @@ class ImageCacheManager:
 
         return None
     
-    def _request_headers(self, group_id: Optional[str] = None) -> dict:
-        """按群组注入账号 Cookie，避免 CDN 返回防盗链占位图。"""
-        headers = dict(self.headers)
-        if group_id and self.cookie_provider:
+    def _request_headers(self, group_id: Optional[str] = None, url: str = "") -> dict:
+        """仅向可信图片域名注入账号 Cookie，避免跨域泄露凭据。"""
+        host = _url_host(url)
+        cookie = None
+        if group_id and self.cookie_provider and host in TRUSTED_IMAGE_HOSTS:
             try:
                 cookie = self.cookie_provider(str(group_id))
-                if cookie and cookie != "your_cookie_here":
-                    headers["Cookie"] = cookie
             except Exception:
-                pass
-        return headers
+                cookie = None
+        return _build_request_headers(url, cookie, base_headers=self.headers, cookie_host=host)
 
     def download_and_cache(
         self,
@@ -206,29 +368,32 @@ class ImageCacheManager:
                 cached_path = self.get_cached_path(url)
                 return True, cached_path, None
 
-            response = requests.get(
-                url, headers=self._request_headers(group_id), timeout=timeout, stream=True
+            cookie_provider = None
+            if group_id and self.cookie_provider:
+                cookie_provider = lambda: self.cookie_provider(str(group_id))
+            raw, content_type = download_image_bytes(
+                url,
+                timeout=timeout,
+                headers=self.headers,
+                cookie_provider=cookie_provider,
             )
-            response.raise_for_status()
-
-            content_type = response.headers.get('content-type', '').lower()
-            if not any(fmt in content_type for fmt in self.supported_formats.keys()):
+            if content_type not in self.supported_formats:
                 return False, None, f"不支持的图片格式: {content_type}"
 
-            raw = b""
-            for chunk in response.iter_content(chunk_size=8192):
-                if chunk:
-                    raw += chunk
-            if not raw:
-                return False, None, "下载内容为空"
-            if is_placeholder_image(raw):
-                return False, None, "知识星球防盗链占位图（Cookie 无效或图片链接已过期，需重新采集话题）"
-
             cache_path = self._get_cache_path(url, content_type)
-            with open(cache_path, 'wb') as f:
-                f.write(raw)
-
-            return True, cache_path, None
+            part_path = cache_path.with_name(cache_path.name + f".{os.getpid()}.part")
+            try:
+                with open(part_path, 'wb') as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(part_path, cache_path)
+                return True, cache_path, None
+            finally:
+                try:
+                    part_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         except requests.exceptions.RequestException as e:
             return False, None, f"下载失败: {str(e)}"

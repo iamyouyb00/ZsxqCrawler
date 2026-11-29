@@ -84,7 +84,10 @@ def main() -> None:
             print(f"端口 {old_port} 已占用，自动切换到端口 {port}")
 
     log_info(f"启动后端服务: host={host}, port={port}")
-    uvicorn.run(app, host=host, port=port, log_config=None, access_log=True)
+    config = uvicorn.Config(app, host=host, port=port, log_config=None, access_log=True)
+    server = uvicorn.Server(config)
+    app.state.uvicorn_server = server
+    server.run()
 
 
 if __name__ == "__main__":

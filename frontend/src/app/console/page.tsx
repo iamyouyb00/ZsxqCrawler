@@ -9,6 +9,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import ProductShell from '@/components/ProductShell';
 import { apiClient, DatabaseStats, Group, GroupStats, Task } from '@/lib/api';
 import { getTaskStatusLabel } from '@/lib/task-utils';
+import { createSerialPoller } from '@/lib/serial-poller';
 
 function formatDate(value?: string) {
   if (!value) return '暂无数据';
@@ -39,67 +40,81 @@ function StatCard({ icon: Icon, label, value, hint }: {
 
 export default function ConsolePage() {
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [retrySignal, setRetrySignal] = useState(0);
   const [stats, setStats] = useState<DatabaseStats | null>(null);
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupStats, setGroupStats] = useState<Record<string, GroupStats>>({});
   const [tasks, setTasks] = useState<Task[]>([]);
 
   useEffect(() => {
-    let cancelled = false;
-    const load = async (showLoading: boolean) => {
+    let hasLoaded = false;
+    let firstLoad = true;
+    setLoading(true);
+    setLoadError(null);
+    const load = async (signal: AbortSignal, showLoading: boolean) => {
       if (showLoading) setLoading(true);
       try {
         const [dbStats, groupResult] = await Promise.all([
-          apiClient.getDatabaseStats(),
-          apiClient.getGroups(),
+          apiClient.getDatabaseStats({ signal, timeoutMs: 12_000 }),
+          apiClient.getGroups({ signal, timeoutMs: 12_000 }),
         ]);
-        if (cancelled) return;
+        if (signal.aborted) return;
+        setLoadError(null);
         setStats(dbStats);
         setGroups(groupResult.groups || []);
+        hasLoaded = true;
 
         const topGroups = (groupResult.groups || []).slice(0, 8);
         const entries = await Promise.all(topGroups.map(async (group) => {
           try {
-            const groupStat = await apiClient.getGroupStats(group.group_id);
+            const groupStat = await apiClient.getGroupStats(group.group_id, { signal, timeoutMs: 12_000 });
             return [String(group.group_id), groupStat] as const;
           } catch {
             return null;
           }
         }));
-        if (!cancelled) {
-          setGroupStats(Object.fromEntries(entries.filter(Boolean) as Array<readonly [string, GroupStats]>));
+        if (!signal.aborted) {
+          const nextGroupStats = Object.fromEntries(
+            entries.filter(Boolean) as Array<readonly [string, GroupStats]>
+          );
+          setGroupStats((previous) => ({ ...previous, ...nextGroupStats }));
         }
+      } catch (error) {
+        if (signal.aborted) return;
+        if (!hasLoaded) {
+          setLoadError(error instanceof Error ? error.message : '加载概览数据失败');
+        }
+        // 已有成功数据时，短暂轮询失败保留最近一次结果。
       } finally {
-        if (!cancelled && showLoading) setLoading(false);
+        if (!signal.aborted && showLoading) setLoading(false);
       }
     };
-    void load(true);
-    // 采集完成后统计数据会变化，定时刷新避免概览长期停留在旧时间
-    const timer = window.setInterval(() => { void load(false); }, 10000);
+    const dataPoller = createSerialPoller({
+      intervalMs: 10_000,
+      task: (signal) => {
+        const showLoading = firstLoad;
+        firstLoad = false;
+        return load(signal, showLoading);
+      },
+    });
+    // 任务列表单独轮询，避免新建任务后概览页长期停留在旧数据。
+    const tasksPoller = createSerialPoller({
+      intervalMs: 5_000,
+      task: async (signal) => {
+        const list = await apiClient.getTasks({ signal, timeoutMs: 12_000 });
+        if (signal.aborted) return;
+        setTasks([...list].sort((a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+      },
+    });
+    dataPoller.start();
+    tasksPoller.start();
     return () => {
-      cancelled = true;
-      window.clearInterval(timer);
+      dataPoller.stop();
+      tasksPoller.stop();
     };
-  }, []);
-
-  // 任务列表与告警单独轮询，避免采集中心新建任务后概览页长期停留在旧数据
-  useEffect(() => {
-    let cancelled = false;
-    const loadTasks = async () => {
-      try {
-        const list = await apiClient.getTasks();
-        if (!cancelled) {
-          setTasks([...list].sort((a, b) =>
-            new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
-        }
-      } catch {
-        // 轮询期间短暂网络异常保留上次数据
-      }
-    };
-    void loadTasks();
-    const timer = window.setInterval(() => { void loadTasks(); }, 5000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, []);
+  }, [retrySignal]);
 
   const topicCount = stats?.topic_database?.timestamp_info?.total_topics ?? 0;
   const newestTopicTime = stats?.topic_database?.timestamp_info?.newest_timestamp;
@@ -116,6 +131,14 @@ export default function ConsolePage() {
     >
       {loading ? (
         <div className="rounded-lg border bg-card p-8 text-center text-sm text-muted-foreground">正在加载概览数据...</div>
+      ) : loadError ? (
+        <div className="rounded-lg border border-destructive/40 bg-destructive/5 p-8 text-center">
+          <p className="font-medium text-destructive">概览数据加载失败</p>
+          <p className="mt-2 break-words text-sm text-muted-foreground">{loadError}</p>
+          <Button className="mt-4" variant="outline" onClick={() => setRetrySignal((value) => value + 1)}>
+            重试
+          </Button>
+        </div>
       ) : (
         <div className="space-y-6">
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">

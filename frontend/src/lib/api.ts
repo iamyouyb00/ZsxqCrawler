@@ -12,7 +12,9 @@ const DEV_API_URL = (process.env.NEXT_PUBLIC_API_BASE_URL?.trim() || 'http://loc
  */
 function resolveApiBaseUrl(): string {
   if (typeof window !== "undefined") {
-    const win = window as any;
+    const win = window as Window & {
+      electron?: { backendPort?: number; apiToken?: string };
+    };
     const port = win.electron?.backendPort;
     if (typeof port === "number" && port > 0) {
       return `http://127.0.0.1:${port}`;
@@ -22,6 +24,45 @@ function resolveApiBaseUrl(): string {
 }
 
 let API_BASE_URL = resolveApiBaseUrl();
+
+/** Electron 优先使用 preload 注入的启动凭据，普通浏览器使用公开环境变量。 */
+function resolveApiToken(): string {
+  if (typeof window !== "undefined") {
+    const win = window as Window & { electron?: { apiToken?: string } };
+    const token = win.electron?.apiToken?.trim();
+    if (token) return token;
+  }
+  return process.env.NEXT_PUBLIC_API_TOKEN?.trim() || "";
+}
+
+function withApiTokenHeaders(headers?: HeadersInit): Headers {
+  const result = new Headers(headers);
+  const token = resolveApiToken();
+  if (token) result.set("X-API-Token", token);
+  return result;
+}
+
+/**
+ * 为 SSE、图片和下载等无法自定义请求头的本机 API URL 添加 access_token。
+ * 不带 Token 时原样返回；非 HTTP(S) 或非当前后端 origin 的 URL 不拼接，避免凭据外泄。
+ */
+export function withApiToken(url: string): string {
+  const token = resolveApiToken();
+  if (!url || !token) return url;
+
+  try {
+    const baseUrl = typeof window !== "undefined" ? window.location.href : undefined;
+    const parsed = new URL(url, baseUrl);
+    const apiUrl = new URL(getApiBaseUrl());
+    if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.origin !== apiUrl.origin) {
+      return url;
+    }
+    parsed.searchParams.set("access_token", token);
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}
 
 /** 供 SSE、下载链接等非 ApiClient 场景获取当前后端地址 */
 export function getApiBaseUrl(): string {
@@ -33,6 +74,11 @@ export function getApiBaseUrl(): string {
 }
 
 // 类型定义
+export interface RequestOptions extends RequestInit {
+  /** 请求超时毫秒数；与调用方 signal 同时生效。 */
+  timeoutMs?: number;
+}
+
 export interface ApiResponse<T = any> {
   data?: T;
   message?: string;
@@ -51,7 +97,7 @@ export interface TaskProgress {
 export interface Task {
   task_id: string;
   type: string;
-  status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'unknown';
   message: string;
   group_id?: string | null;
   /** 多群任务（如定时采集）包含的社群 ID 列表 */
@@ -537,6 +583,32 @@ function formatApiErrorMessage(payload: any, fallback: string): string {
   return String(detail);
 }
 
+const mergedSignalCleanups = new WeakMap<AbortSignal, () => void>();
+
+/** 合并多个取消信号；全部为空时不创建额外信号。 */
+export function mergeAbortSignals(...signals: Array<AbortSignal | null | undefined>): AbortSignal | undefined {
+  const available = signals.filter((signal): signal is AbortSignal => Boolean(signal));
+  if (available.length === 0) return undefined;
+  if (available.length === 1) return available[0];
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any(available);
+
+  const controller = new AbortController();
+  const abort = () => controller.abort(available.find((signal) => signal.aborted)?.reason);
+  const requestSignalCleanup = () => {
+    for (const signal of available) signal.removeEventListener('abort', abort);
+  };
+  available.forEach((signal) => {
+    if (signal.aborted) {
+      abort();
+      return;
+    }
+    signal.addEventListener('abort', abort, { once: true });
+  });
+  if (controller.signal.aborted) requestSignalCleanup();
+  mergedSignalCleanups.set(controller.signal, requestSignalCleanup);
+  return controller.signal;
+}
+
 // API客户端类
 class ApiClient {
   private baseUrl: string;
@@ -547,24 +619,24 @@ class ApiClient {
 
   private async request<T>(
     endpoint: string,
-    options: RequestInit & { timeoutMs?: number } = {}
+    options: RequestOptions = {}
   ): Promise<T> {
     // 每次请求都重新解析端口，避免 Electron 注入时机导致缓存到旧的 8208 后端
     const effectiveBaseUrl = getApiBaseUrl() || this.baseUrl;
     const url = `${effectiveBaseUrl}${endpoint}`;
 
-    const { timeoutMs, ...fetchOptions } = options;
-    // 可选超时：后端被长任务占住时给出明确错误，而不是让界面无限转圈
+    const { timeoutMs, signal, ...fetchOptions } = options;
+    // 超时与调用方取消必须同时生效，不能用超时 signal 覆盖调用方 signal。
     const controller = timeoutMs && timeoutMs > 0 ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    const requestSignal = mergeAbortSignals(controller?.signal, signal);
+    const headers = withApiTokenHeaders(options.headers);
+    if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     try {
       const response = await fetch(url, {
-        headers: {
-          'Content-Type': 'application/json',
-          ...options.headers,
-        },
         ...fetchOptions,
-        signal: controller?.signal ?? options.signal,
+        headers,
+        signal: requestSignal,
       });
 
       if (!response.ok) {
@@ -574,12 +646,13 @@ class ApiClient {
 
       return response.json();
     } catch (error) {
-      if (controller?.signal.aborted) {
+      if (controller?.signal.aborted && !signal?.aborted) {
         throw new Error(`请求超时（${Math.round(timeoutMs! / 1000)} 秒），后端可能正忙，请稍后重试`);
       }
       throw error;
     } finally {
       if (timer) clearTimeout(timer);
+      if (requestSignal) mergedSignalCleanups.get(requestSignal)?.();
     }
   }
 
@@ -625,8 +698,8 @@ class ApiClient {
   }
 
   // 数据库统计
-  async getDatabaseStats(): Promise<DatabaseStats> {
-    return this.request('/api/database/stats');
+  async getDatabaseStats(options: RequestOptions = {}): Promise<DatabaseStats> {
+    return this.request('/api/database/stats', options);
   }
 
   // MCP 接入提示词
@@ -635,12 +708,12 @@ class ApiClient {
   }
 
   // 任务相关
-  async getTasks(): Promise<Task[]> {
-    return this.request('/api/tasks');
+  async getTasks(options: RequestOptions = {}): Promise<Task[]> {
+    return this.request('/api/tasks', options);
   }
 
-  async getTask(taskId: string): Promise<Task> {
-    return this.request(`/api/tasks/${taskId}`);
+  async getTask(taskId: string, options: RequestOptions = {}): Promise<Task> {
+    return this.request(`/api/tasks/${taskId}`, options);
   }
 
   async stopTask(taskId: string) {
@@ -674,8 +747,11 @@ class ApiClient {
     return this.request('/api/task-logs/history');
   }
 
-  async getTaskLogs(taskId: string): Promise<{ task_id: string; logs: string[] }> {
-    return this.request(`/api/tasks/${taskId}/logs`);
+  async getTaskLogs(
+    taskId: string,
+    options: RequestOptions = {}
+  ): Promise<{ task_id: string; logs: string[] }> {
+    return this.request(`/api/tasks/${taskId}/logs`, options);
   }
 
   async clearHistoricalTaskLogs(): Promise<{ cleared_tasks: number; cleared_logs: number }> {
@@ -743,10 +819,10 @@ class ApiClient {
     });
   }
 
-  async getTopicDetail(topicId: number | string, groupId: number | string) {
+  async getTopicDetail(topicId: number | string, groupId: number | string, signal?: AbortSignal) {
     // 统一转为字符串，避免大整数在前端被 Number 处理后精度丢失
     const id = String(topicId);
-    return this.request(`/api/topics/${id}/${groupId}`);
+    return this.request(`/api/topics/${id}/${groupId}`, { signal });
   }
 
   async refreshTopic(topicId: number | string, groupId: number | string): Promise<RefreshTopicResponse> {
@@ -769,24 +845,26 @@ class ApiClient {
       fetch_article: fetchArticle ? 'true' : 'false',
       format,
     });
-    return `${getApiBaseUrl() || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/topics/${id}/${groupId}/export-md?${params.toString()}`);
   }
 
-  async createTopicsPdfTask(payload: TopicsPdfExportRequest): Promise<TaskCreateResponse> {
+  async createTopicsPdfTask(payload: TopicsPdfExportRequest, signal?: AbortSignal): Promise<TaskCreateResponse> {
     return this.request('/api/topics/export-pdf-task', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     });
   }
 
   getTopicsPdfDownloadUrl(taskId: string): string {
-    return `${getApiBaseUrl() || this.baseUrl}/api/pdf-exports/${encodeURIComponent(taskId)}/download`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/pdf-exports/${encodeURIComponent(taskId)}/download`);
   }
 
-  async exportTopicsPdf(payload: TopicsPdfExportRequest): Promise<Blob> {
+  async exportTopicsPdf(payload: TopicsPdfExportRequest, signal?: AbortSignal): Promise<Blob> {
     const response = await fetch(`${getApiBaseUrl() || this.baseUrl}/api/topics/export-pdf`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      signal,
+      headers: withApiTokenHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(payload),
     });
     if (!response.ok) {
@@ -818,6 +896,10 @@ class ApiClient {
     return this.request(url, { method: 'POST' });
   }
 
+  async fetchTopicComments(groupId: number | string, topicId: number | string): Promise<{ message: string; comments_fetched: number }> {
+    return this.request(`/api/topics/${topicId}/${groupId}/fetch-comments`, { method: 'POST' });
+  }
+
   // 获取代理图片URL，解决防盗链问题
   getProxyImageUrl(originalUrl: string, groupId?: string): string {
     if (!originalUrl) return '';
@@ -825,18 +907,18 @@ class ApiClient {
     if (groupId) {
       params.append('group_id', groupId);
     }
-    return `${getApiBaseUrl() || this.baseUrl}/api/proxy-image?${params.toString()}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/proxy-image?${params.toString()}`);
   }
 
   // 获取本地缓存图片URL
   getLocalImageUrl(groupId: string, localPath: string): string {
     if (!localPath) return '';
-    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/${encodeURIComponent(localPath)}`);
   }
 
   // 获取数据库中入库的图片 BLOB URL（image_id 为雪花主键，用字符串避免精度丢失）
   getDbImageUrl(groupId: string, imageId: string | number): string {
-    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/blob/${imageId}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/blob/${imageId}`);
   }
 
   // 图片入库统计
@@ -867,7 +949,7 @@ class ApiClient {
   // 获取本地缓存视频URL
   getLocalVideoUrl(groupId: string, videoFilename: string): string {
     if (!videoFilename) return '';
-    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/videos/${encodeURIComponent(videoFilename)}`);
   }
 
   // 图片缓存管理
@@ -887,8 +969,8 @@ class ApiClient {
   }
 
   // 文件相关
-  async collectFiles(groupId: number | string): Promise<TaskCreateResponse> {
-    return this.request(`/api/files/collect/${groupId}`, {
+  async collectFiles(groupId: number | string, mode: 'latest' | 'incremental' = 'incremental'): Promise<TaskCreateResponse> {
+    return this.request(`/api/files/collect/${groupId}?mode=${encodeURIComponent(mode)}`, {
       method: 'POST',
     });
   }
@@ -898,10 +980,12 @@ class ApiClient {
                      filesPerBatch: number = 10, downloadIntervalMin?: number,
                      downloadIntervalMax?: number, longSleepIntervalMin?: number,
                      longSleepIntervalMax?: number, timeRange?: {
-                       collectMode?: 'latest' | 'range';
+                       collectMode?: 'latest' | 'range' | 'none';
                        startTime?: string;
                        endTime?: string;
                        lastDays?: number;
+                       statusFilter?: string;
+                       fileIds?: string[];
                      }): Promise<TaskCreateResponse> {
     const requestBody: any = {
       max_files: maxFiles,
@@ -924,6 +1008,8 @@ class ApiClient {
       if (timeRange.startTime) requestBody.start_time = timeRange.startTime;
       if (timeRange.endTime) requestBody.end_time = timeRange.endTime;
       if (timeRange.lastDays) requestBody.last_days = timeRange.lastDays;
+      if (timeRange.statusFilter !== undefined) requestBody.status_filter = timeRange.statusFilter;
+      if (timeRange.fileIds !== undefined) requestBody.file_ids = timeRange.fileIds;
     }
 
     return this.request(`/api/files/download/${groupId}`, {
@@ -948,7 +1034,7 @@ class ApiClient {
     return this.request(`/api/files/stats/${groupId}`);
   }
 
-  async downloadSingleFile(groupId: number | string, fileId: number, fileName?: string, fileSize?: number): Promise<TaskCreateResponse> {
+  async downloadSingleFile(groupId: number | string, fileId: number, fileName?: string, fileSize?: number, options: RequestOptions = {}): Promise<TaskCreateResponse> {
     const params = new URLSearchParams();
     if (fileName) params.append('file_name', fileName);
     if (fileSize !== undefined) params.append('file_size', fileSize.toString());
@@ -956,19 +1042,20 @@ class ApiClient {
     const url = `/api/files/download-single/${groupId}/${fileId}${params.toString() ? '?' + params.toString() : ''}`;
     return this.request(url, {
       method: 'POST',
+      ...options,
     });
   }
 
-  async getFileStatus(groupId: number | string, fileId: number): Promise<FileStatus> {
-    return this.request(`/api/files/status/${groupId}/${fileId}`);
+  async getFileStatus(groupId: number | string, fileId: number, options: RequestOptions = {}): Promise<FileStatus> {
+    return this.request(`/api/files/status/${groupId}/${fileId}`, options);
   }
 
-  async checkLocalFileStatus(groupId: number | string, fileName: string, fileSize: number): Promise<Record<string, unknown>> {
+  async checkLocalFileStatus(groupId: number | string, fileName: string, fileSize: number, options: RequestOptions = {}): Promise<Record<string, unknown>> {
     const params = new URLSearchParams({
       file_name: fileName,
       file_size: fileSize.toString(),
     });
-    return this.request(`/api/files/check-local/${groupId}?${params}`);
+    return this.request(`/api/files/check-local/${groupId}?${params}`, options);
   }
 
   // 数据查询
@@ -1013,8 +1100,8 @@ class ApiClient {
     });
   }
 
-  async getGroups(): Promise<{groups: Group[], total: number}> {
-    return this.request('/api/groups');
+  async getGroups(options: RequestOptions = {}): Promise<{groups: Group[], total: number}> {
+    return this.request('/api/groups', options);
   }
 
   async getGroupTopics(groupId: number | string, page: number = 1, perPage: number = 20, search?: string): Promise<PaginatedResponse<Topic>> {
@@ -1069,55 +1156,57 @@ class ApiClient {
     return result;
   }
 
-  async getGroupStats(groupId: number | string): Promise<GroupStats> {
-    return this.request(`/api/groups/${groupId}/stats`);
+  async getGroupStats(groupId: number | string, options: RequestOptions = {}): Promise<GroupStats> {
+    return this.request(`/api/groups/${groupId}/stats`, options);
   }
 
   getGroupExportUrl(groupId: number | string): string {
-    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/export`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/export`);
   }
 
   getAllExportUrl(): string {
-    return `${getApiBaseUrl() || this.baseUrl}/api/export/all`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/export/all`);
   }
 
-  async startAllExport(): Promise<{ started: boolean; status: string; filename?: string }> {
-    return this.request('/api/export/all/start', { method: 'POST' });
+  async startAllExport(signal?: AbortSignal): Promise<{ started: boolean; status: string; filename?: string }> {
+    return this.request('/api/export/all/start', { method: 'POST', signal });
   }
 
-  async startGroupsExport(groupIds: Array<number | string>): Promise<{ started: boolean; status: string; groups_count?: number }> {
+  async startGroupsExport(groupIds: Array<number | string>, signal?: AbortSignal): Promise<{ started: boolean; status: string; groups_count?: number }> {
     return this.request('/api/export/groups/start', {
       method: 'POST',
       body: JSON.stringify({ group_ids: groupIds.map(String) }),
+      signal,
     });
   }
 
-  async getExportProgress(): Promise<ExportProgress> {
-    return this.request('/api/export/progress');
+  async getExportProgress(options: RequestOptions = {}): Promise<ExportProgress> {
+    return this.request('/api/export/progress', options);
   }
 
-  async getAllExportProgress(): Promise<ExportProgress> {
-    return this.getExportProgress();
+  async getAllExportProgress(options: RequestOptions = {}): Promise<ExportProgress> {
+    return this.getExportProgress(options);
   }
 
   getExportDownloadUrl(): string {
-    return `${getApiBaseUrl() || this.baseUrl}/api/export/download`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/export/download`);
   }
 
   getAllExportDownloadUrl(): string {
     return this.getExportDownloadUrl();
   }
 
-  async previewImportArchive(file: File): Promise<ImportPreview> {
-    return this.uploadZip<ImportPreview>('/api/import/preview', file);
+  async previewImportArchive(file: File, signal?: AbortSignal): Promise<ImportPreview> {
+    return this.uploadZip<ImportPreview>('/api/import/preview', file, {}, signal);
   }
 
   /** 桌面端：按本地路径预览，避免大文件经 HTTP 上传 */
-  async previewImportByPath(filePath: string): Promise<ImportPreview> {
+  async previewImportByPath(filePath: string, signal?: AbortSignal): Promise<ImportPreview> {
     return this.request<ImportPreview>('/api/import/preview-path', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: filePath }),
+      signal,
     });
   }
 
@@ -1148,14 +1237,15 @@ class ApiClient {
     return this.request(`/api/import/reports/${encodeURIComponent(reportId)}`);
   }
 
-  private async uploadZip<T>(endpoint: string, file: File, extraHeaders: Record<string, string> = {}): Promise<T> {
+  private async uploadZip<T>(endpoint: string, file: File, extraHeaders: Record<string, string> = {}, signal?: AbortSignal): Promise<T> {
     const response = await fetch(`${getApiBaseUrl() || this.baseUrl}${endpoint}`, {
       method: 'POST',
-      headers: {
+      signal,
+      headers: withApiTokenHeaders({
         'Content-Type': 'application/zip',
         'X-Filename': encodeURIComponent(file.name),
         ...extraHeaders,
-      },
+      }),
       body: file,
     });
 
@@ -1249,11 +1339,11 @@ class ApiClient {
   }
 
   // 定时采集+下载
-  async getScheduleSettings(): Promise<{
+  async getScheduleSettings(options: RequestOptions = {}): Promise<{
     settings: ScheduleSettings;
     status: ScheduleStatus;
   }> {
-    return this.request('/api/settings/schedule');
+    return this.request('/api/settings/schedule', options);
   }
 
   async updateScheduleSettings(settings: ScheduleSettings): Promise<{
@@ -1393,26 +1483,26 @@ class ApiClient {
   // =========================
 
   // 获取群组专栏目录列表
-  async getGroupColumns(groupId: number | string): Promise<{
+  async getGroupColumns(groupId: number | string, options: RequestOptions = {}): Promise<{
     columns: ColumnInfo[];
     stats: ColumnsStats;
   }> {
-    return this.request(`/api/groups/${groupId}/columns`);
+    return this.request(`/api/groups/${groupId}/columns`, options);
   }
 
   // 获取专栏下的文章列表
-  async getColumnTopics(groupId: number | string, columnId: number | string): Promise<{
+  async getColumnTopics(groupId: number | string, columnId: number | string, options: RequestOptions = {}): Promise<{
     column: ColumnInfo;
     topics: ColumnTopic[];
   }> {
     const id = String(columnId);
-    return this.request(`/api/groups/${groupId}/columns/${id}/topics`);
+    return this.request(`/api/groups/${groupId}/columns/${id}/topics`, options);
   }
 
   // 获取专栏文章详情
-  async getColumnTopicDetail(groupId: number | string, topicId: number | string): Promise<ColumnTopicDetail> {
+  async getColumnTopicDetail(groupId: number | string, topicId: number | string, options: RequestOptions = {}): Promise<ColumnTopicDetail> {
     const id = String(topicId);
-    return this.request(`/api/groups/${groupId}/columns/topics/${id}`);
+    return this.request(`/api/groups/${groupId}/columns/topics/${id}`, options);
   }
 
   // 导出专栏文章为 Markdown：默认 zip（含 assets/ 头像与图片，离线可读）。
@@ -1423,7 +1513,7 @@ class ApiClient {
   ): string {
     const id = String(topicId);
     const params = new URLSearchParams({ format });
-    return `${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`;
+    return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/columns/topics/${id}/export-md?${params.toString()}`);
   }
 
   async getColumnTopicFullComments(groupId: number | string, topicId: number | string): Promise<{

@@ -1,6 +1,5 @@
 'use client';
 
-import Link from 'next/link';
 import React from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { useState, useEffect, useRef, memo, useCallback, useMemo } from 'react';
@@ -10,33 +9,39 @@ import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, X, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, Edit, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer, Star } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Printer, Star, Database, FolderOpen, ChevronDown, ListFilter, Play } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { apiClient, Group, GroupStats, Topic, FileStatus, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
+import { apiClient, Group, GroupStats, Topic, FileStatus, FileStats, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
 import { getTaskStatusLabel, getTaskTypeLabel } from '@/lib/task-utils';
 import { toast } from 'sonner';
 import SafeImage from '@/components/SafeImage';
 import TaskLogViewer from '@/components/TaskLogViewer';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { createSafeHtml, createSafeHtmlWithHighlight, extractPlainText } from '@/lib/zsxq-content-renderer';
+import { createSafeHtmlWithHighlight, extractPlainText } from '@/lib/zsxq-content-renderer';
+import { getSafeHttpUrl } from '@/lib/safe-url';
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
 import SchedulePanel from '@/components/SchedulePanel';
 import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
-import SystemSettingsDialog from '@/components/SystemSettingsDialog';
 import ImageGallery from '@/components/ImageGallery';
-import ModeTip from '@/components/ModeTip';
+import ProductShell from '@/components/ProductShell';
 import GroupOverviewTab from '@/components/group-detail/GroupOverviewTab';
 import GroupFilesTab from '@/components/group-detail/GroupFilesTab';
 import GroupSettingsTab from '@/components/group-detail/GroupSettingsTab';
 import GroupStatsTab from '@/components/group-detail/GroupStatsTab';
-
-// 话题详情缓存，避免重复请求
-const topicDetailCache: Map<string, any> = new Map();
+import { createSerialPoller } from '@/lib/serial-poller';
 
 interface TopicTag {
   tag_id: number;
   tag_name: string;
   topic_count: number;
+}
+
+interface FileDownloadOperation {
+  groupId: number;
+  fileId: number;
+  taskId?: string;
+  controller: AbortController;
+  stopPolling?: () => void;
 }
 
 const TAG_ROW_HEIGHT = 28;
@@ -235,18 +240,18 @@ function GroupDetailPageContent() {
   // 当前群组的全部任务（含采集中心创建的任务），用于任务日志页选择与自动关联
   const [groupTasks, setGroupTasks] = useState<Task[]>([]);
   const [currentTaskId, setCurrentTaskId] = useState<string | null>(null);
-  const [activeMode, setActiveMode] = useState<'crawl' | 'download'>('crawl');
+  const [activeMode, setActiveMode] = useState<'crawl' | 'download' | 'resources'>('crawl');
   const [activeTab, setActiveTab] = useState('topics');
   const [scheduleDialogOpen, setScheduleDialogOpen] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [isRetrying, setIsRetrying] = useState(false);
-  const [selectedCrawlOption, setSelectedCrawlOption] = useState<'latest' | 'all' | 'range' | 'gap' | null>('all');
-  const [selectedDownloadOption, setSelectedDownloadOption] = useState<'time' | 'count' | null>('time');
   // 注意：topic_id 可能超过 JS 安全整数范围，这里统一按字符串处理 ID
   const [expandedComments, setExpandedComments] = useState<Set<string>>(new Set());
   const [expandedContent, setExpandedContent] = useState<Set<string>>(new Set());
-  const [groupInfo, setGroupInfo] = useState<any>(null);
+
   const [localFileCount, setLocalFileCount] = useState<number>(0);
+  const [fileStats, setFileStats] = useState<FileStats | null>(null);
+  const [singleFileIds, setSingleFileIds] = useState<string>('');
   const [tags, setTags] = useState<any[]>([]);
   const [selectedTag, setSelectedTag] = useState<number | null>(null);
   // 本地收藏（仅保存在本地数据库，与知识星球平台的“收藏”无关）
@@ -275,8 +280,6 @@ function GroupDetailPageContent() {
   // 账号相关
   const [groupAccount, setGroupAccount] = useState<Account | null>(null);
   const [accountSelf, setAccountSelf] = useState<AccountSelf | null>(null);
-  const [loadingAccountSelf, setLoadingAccountSelf] = useState<boolean>(false);
-  const [refreshingAccountSelf, setRefreshingAccountSelf] = useState<boolean>(false);
 
   // 专栏相关
   const [hasColumns, setHasColumns] = useState<boolean>(false);
@@ -292,8 +295,42 @@ function GroupDetailPageContent() {
 
   // 话题详情缓存：key 使用字符串形式的 topic_id，避免大整数精度问题
   const [topicDetails, setTopicDetails] = useState<Map<string, any>>(new Map());
+  const topicDetailsRef = useRef<Map<string, any>>(new Map());
+  const topicsGroupIdRef = useRef<number | null>(null);
   const inFlightRef = useRef<Map<string, Promise<any>>>(new Map());
+  const groupRequestGenerationRef = useRef(0);
+  const topicsRequestGenerationRef = useRef(0);
+  const recentTasksGenerationRef = useRef(0);
+  const groupIdRef = useRef(groupId);
+  groupIdRef.current = groupId;
+  const mountedRef = useRef(true);
+  const pdfOperationRef = useRef<{
+    controller: AbortController;
+    timer: number | null;
+    loadingToast?: string | number;
+  } | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
+  const fileDownloadOperationsRef = useRef(new Map<string, FileDownloadOperation>());
+  const recentTasksInFlightRef = useRef<Promise<void> | null>(null);
+  const recentTasksControllerRef = useRef<AbortController | null>(null);
+  const recentTasksSignalRef = useRef<AbortSignal | null>(null);
+
+  const clearFileDownloadOperations = useCallback(() => {
+    for (const operation of fileDownloadOperationsRef.current.values()) {
+      operation.stopPolling?.();
+      operation.controller.abort();
+    }
+    fileDownloadOperationsRef.current.clear();
+  }, []);
+
+  const cancelPdfOperation = () => {
+    const operation = pdfOperationRef.current;
+    if (!operation) return;
+    operation.controller.abort();
+    if (operation.timer !== null) window.clearTimeout(operation.timer);
+    if (operation.loadingToast !== undefined) toast.dismiss(operation.loadingToast);
+    pdfOperationRef.current = null;
+  };
 
   const handleSelectTag = useCallback((tagId: number) => {
     // 标签筛选与“只看本地收藏”互斥，避免筛选条件互相覆盖
@@ -375,8 +412,16 @@ const [pagedPages, setPagedPages] = useState<number>(10);
 const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   const hasLocalTopics = (groupStats?.topics_count || 0) > 0;
-  const allCrawlLabel = hasLocalTopics ? '继续爬取' : '全量爬取';
-  const allCrawlDialogTitle = hasLocalTopics ? '确认继续爬取' : '确认全量爬取';
+  const hasActiveGroupTask = groupTasks.some((task) =>
+    task.status === 'running' || task.status === 'pending' || task.status === 'paused',
+  );
+  const taskActionDisabled = !!crawlLoading || !!fileLoading || hasActiveGroupTask;
+  const resourceActionDisabled = backfillingBlobs || retryingSkippedBlobs
+    || repairingPlaceholders || clearingCache;
+  const imageBlobTotal = blobStats
+    ? Object.values(blobStats).reduce((total, stats) => total + (stats.total || 0), 0)
+    : 0;
+  const imageCacheFiles = Number(cacheInfo?.file_count ?? cacheInfo?.total_files ?? 0);
   const allCrawlDialogDescription = hasLocalTopics
     ? '当前群组已有本地话题数据，将从数据库中最老话题时间继续向更早历史爬取，直到没有更多数据。'
     : '当前群组暂无本地话题数据，将从最新话题开始持续向历史爬取，直到没有更多数据。首次采集推荐使用此模式。';
@@ -386,13 +431,25 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   const [fetchingSingle, setFetchingSingle] = useState<boolean>(false);
 
   useEffect(() => {
+    const generation = ++groupRequestGenerationRef.current;
+    const topicsGeneration = ++topicsRequestGenerationRef.current;
+    clearFileDownloadOperations();
+    recentTasksControllerRef.current?.abort();
+    recentTasksInFlightRef.current = null;
+    recentTasksSignalRef.current = null;
+    setDownloadingFiles(new Set());
+    cancelPdfOperation();
+    setPdfExporting(false);
     setSelectedTopics(new Set());
     setCurrentTaskId(null);
+    setTopicDetails(new Map());
+    topicDetailsRef.current = new Map();
+    topicsGroupIdRef.current = null;
     loadGroupDetail();
     loadGroupStats();
     loadTopics();
     loadRecentTasks();
-    loadGroupInfo();
+
     loadLocalFileCount();
     loadTags();
     loadLocalFavoriteCount();
@@ -400,40 +457,93 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     loadGroupAccount();
     loadGroupAccountSelf();
     loadColumnsSummary();
-  }, [groupId]);
+    return () => {
+      clearFileDownloadOperations();
+      recentTasksControllerRef.current?.abort();
+      recentTasksControllerRef.current = null;
+      recentTasksInFlightRef.current = null;
+      if (groupRequestGenerationRef.current === generation) groupRequestGenerationRef.current += 1;
+      if (topicsRequestGenerationRef.current === topicsGeneration) {
+        topicsRequestGenerationRef.current = topicsGeneration + 1;
+      }
+    };
+  }, [groupId, clearFileDownloadOperations]);
 
   useEffect(() => {
     loadTopics();
   }, [currentPage, searchTerm, selectedTag, localFavoriteFilter]);
 
-  // 批量预取当前页话题详情，带去重
   useEffect(() => {
-    if (!topics || topics.length === 0) return;
-    topics.forEach((t: any) => {
-      // 直接使用后端返回的 topic_id 字符串，避免 Number 精度丢失
-      const tid = String((t as any)?.topic_id || '');
-      if (!tid) return;
-      if (topicDetails.has(tid)) return;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearFileDownloadOperations();
+      recentTasksControllerRef.current?.abort();
+      recentTasksControllerRef.current = null;
+      cancelPdfOperation();
+    };
+  }, [clearFileDownloadOperations]);
+
+  // 批量预取当前页话题详情：全局最多 4 个请求，切页/卸载时取消队列并忽略过期结果。
+  useEffect(() => {
+    if (!topics || topics.length === 0 || topicsGroupIdRef.current !== groupId) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const queue: Array<{ tid: string; key: string }> = [];
+    const queuedKeys = new Set<string>();
+
+    topics.forEach((topic) => {
+      // 直接使用后端返回的 topic_id 字符串，避免 Number 精度丢失。
+      const tid = String(topic.topic_id || '');
+      if (!tid || topicDetailsRef.current.has(tid)) return;
       const key = `${groupId}-${tid}`;
-      if (inFlightRef.current.get(key)) return;
-
-      const p = apiClient.getTopicDetail(tid, groupId)
-        .then((detail) => {
-          setTopicDetails(prev => {
-            const next = new Map(prev);
-            next.set(tid, detail);
-            return next;
-          });
-        })
-        .catch((err) => {
-          console.error('预取话题详情失败:', err);
-        })
-        .finally(() => {
-          inFlightRef.current.delete(key);
-        });
-
-      inFlightRef.current.set(key, p);
+      if (queuedKeys.has(key)) return;
+      queuedKeys.add(key);
+      queue.push({ tid, key });
     });
+
+    const pump = () => {
+      if (cancelled) return;
+
+      while (queue.length > 0 && inFlightRef.current.size < 4) {
+        const item = queue.shift()!;
+        if (topicDetailsRef.current.has(item.tid)) continue;
+
+        let request = inFlightRef.current.get(item.key);
+        if (!request) {
+          request = apiClient.getTopicDetail(item.tid, groupId, controller.signal)
+            .finally(() => {
+              inFlightRef.current.delete(item.key);
+            });
+          inFlightRef.current.set(item.key, request);
+        }
+
+        void request
+          .then((detail) => {
+            if (cancelled) return;
+            const next = new Map(topicDetailsRef.current);
+            next.set(item.tid, detail);
+            topicDetailsRef.current = next;
+            setTopicDetails(next);
+          })
+          .catch((err) => {
+            if (!cancelled) {
+              console.error('预取话题详情失败:', err);
+            }
+          })
+          .finally(() => {
+            if (!cancelled) pump();
+          });
+      }
+    };
+
+    pump();
+    return () => {
+      cancelled = true;
+      controller.abort();
+      queue.length = 0;
+    };
   }, [topics, groupId]);
 
 
@@ -441,6 +551,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
   const loadGroupDetail = async (currentRetryCount = 0) => {
+    const generation = groupRequestGenerationRef.current;
     try {
       if (currentRetryCount === 0) {
         setLoading(true);
@@ -454,6 +565,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
       // 获取群组列表，然后找到对应的群组
       const data = await apiClient.getGroups();
+      if (!mountedRef.current || generation !== groupRequestGenerationRef.current) return;
 
       // 检查是否获取到有效数据
       if (!data || !data.groups || data.groups.length === 0) {
@@ -474,6 +586,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         setLoading(false);
       }
     } catch (err) {
+      if (!mountedRef.current || generation !== groupRequestGenerationRef.current) return;
       const errorMessage = err instanceof Error ? err.message : '加载群组详情失败';
 
       // 如果是API保护机制导致的错误，持续重试
@@ -484,7 +597,9 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
         setTimeout(() => {
-          loadGroupDetail(nextRetryCount);
+          if (mountedRef.current && generation === groupRequestGenerationRef.current) {
+            void loadGroupDetail(nextRetryCount);
+          }
         }, delay);
         return;
       }
@@ -498,14 +613,16 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   const loadGroupStats = async () => {
     try {
+      const generation = groupRequestGenerationRef.current;
       const stats = await apiClient.getGroupStats(groupId);
-      setGroupStats(stats);
+      if (mountedRef.current && generation === groupRequestGenerationRef.current) setGroupStats(stats);
     } catch (err) {
       console.error('加载群组统计失败:', err);
     }
   };
 
   const loadTopics = async (currentRetryCount = 0) => {
+    const generation = ++topicsRequestGenerationRef.current;
     try {
       if (currentRetryCount === 0) {
         setTopicsLoading(true);
@@ -528,6 +645,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         throw new Error('API返回空数据，可能是反爬虫机制');
       }
 
+      if (!mountedRef.current || generation !== topicsRequestGenerationRef.current) return;
+
       // 🧪 调试输出：loadTopics 收到的数据
       try {
         const offerTopic = (data.data || []).find((t: any) =>
@@ -545,11 +664,13 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         console.warn('[GroupDetailPage.loadTopics] debug Offer topic failed:', e);
       }
 
+      topicsGroupIdRef.current = groupId;
       setTopics(data.data);
       setTotalPages(data.pagination.pages);
       setTopicsLoading(false);
 
     } catch (err) {
+      if (!mountedRef.current || generation !== topicsRequestGenerationRef.current) return;
       const errorMessage = err instanceof Error ? err.message : '加载话题列表失败';
 
       // 如果是API保护机制导致的错误，自动重试
@@ -560,7 +681,9 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
         setTimeout(() => {
-          loadTopics(nextRetryCount);
+          if (mountedRef.current && generation === topicsRequestGenerationRef.current) {
+            void loadTopics(nextRetryCount);
+          }
         }, delay);
         return;
       }
@@ -572,11 +695,15 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   // 本地收藏数量（仅本地数据库，与知识星球平台收藏无关）
   const loadLocalFavoriteCount = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
       const count = await apiClient.getLocalFavoriteCount(groupId);
-      setLocalFavoriteCount(count);
+      if (isCurrent()) setLocalFavoriteCount(count);
     } catch (err) {
-      console.error('加载本地收藏数量失败:', err);
+      if (isCurrent()) console.error('加载本地收藏数量失败:', err);
     }
   };
 
@@ -632,25 +759,48 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
-  const loadRecentTasks = async () => {
-    try {
-      const tasks = await apiClient.getTasks();
-      const groupKey = String(groupId);
-      // 采集中心与社群详情共用同一任务队列；多群定时任务用 group_ids 记录全部归属
-      const mine = tasks
-        .filter((task) => {
-          const ids = String(task.group_id || '').split(/[\s,，、]+/).filter(Boolean);
-          if (ids.includes(groupKey)) return true;
-          return Array.isArray(task.group_ids)
-            && task.group_ids.map(String).includes(groupKey);
-        })
-        .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
-      // 统计页“最近任务”只展示当前群组最近 5 条
-      setRecentTasks(mine.slice(0, 5));
-      setGroupTasks(mine);
-    } catch (err) {
-      console.error('加载任务列表失败:', err);
+  const loadRecentTasks = (signal?: AbortSignal): Promise<void> => {
+    if (recentTasksInFlightRef.current && !recentTasksSignalRef.current?.aborted) {
+      return recentTasksInFlightRef.current;
     }
+    const controller = signal ? null : new AbortController();
+    const requestSignal = signal || controller!.signal;
+    recentTasksSignalRef.current = requestSignal;
+    if (controller) recentTasksControllerRef.current = controller;
+    const generation = ++recentTasksGenerationRef.current;
+    const groupGeneration = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && !requestSignal.aborted
+      && groupIdRef.current === groupId
+      && generation === recentTasksGenerationRef.current
+      && groupGeneration === groupRequestGenerationRef.current;
+    const request = (async () => {
+      try {
+        const tasks = await apiClient.getTasks({ signal: requestSignal, timeoutMs: 12_000 });
+        if (!isCurrent()) return;
+        const groupKey = String(groupId);
+        // 采集中心与社群详情共用同一任务队列；多群定时任务用 group_ids 记录全部归属
+        const mine = tasks
+          .filter((task) => {
+            const ids = String(task.group_id || '').split(/[\s,，、]+/).filter(Boolean);
+            if (ids.includes(groupKey)) return true;
+            return Array.isArray(task.group_ids)
+              && task.group_ids.map(String).includes(groupKey);
+          })
+          .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        // 统计页“最近任务”只展示当前群组最近 5 条
+        setRecentTasks(mine.slice(0, 5));
+        setGroupTasks(mine);
+      } catch (err) {
+        if (isCurrent()) console.error('加载任务列表失败:', err);
+      }
+    })().finally(() => {
+      if (recentTasksInFlightRef.current === request) recentTasksInFlightRef.current = null;
+      if (recentTasksSignalRef.current === requestSignal) recentTasksSignalRef.current = null;
+      if (controller && recentTasksControllerRef.current === controller) recentTasksControllerRef.current = null;
+    });
+    recentTasksInFlightRef.current = request;
+    return request;
   };
 
   // 进入任务日志页时自动关联当前群组最新的活跃任务（包括采集中心创建的任务）
@@ -665,81 +815,89 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   // 停留在任务日志页时轮询，及时同步其他页面（如采集中心）新建的任务
   useEffect(() => {
     if (activeTab !== 'logs') return;
-    void loadRecentTasks();
-    const timer = setInterval(() => { void loadRecentTasks(); }, 5000);
-    return () => clearInterval(timer);
+    const poller = createSerialPoller({
+      intervalMs: 5_000,
+      task: (signal) => loadRecentTasks(signal),
+    });
+    poller.start();
+    return () => poller.stop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, groupId]);
 
-  const loadGroupInfo = async () => {
-    try {
-      const info = await apiClient.getGroupInfo(groupId);
-      setGroupInfo(info);
-    } catch (error) {
-      console.error('加载群组信息失败:', error);
-    }
-  };
+  // 任务运行时持续同步状态，避免其他页面启动的任务让按钮长期保持禁用或提前解锁。
+  useEffect(() => {
+    if (!hasActiveGroupTask) return;
+    const poller = createSerialPoller({
+      intervalMs: 5_000,
+      task: (signal) => loadRecentTasks(signal),
+    });
+    poller.start();
+    return () => poller.stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasActiveGroupTask, groupId]);
 
   const loadLocalFileCount = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
       const stats = await apiClient.getFileStats(groupId);
       // 使用特定群组的文件统计数据
-      setLocalFileCount(stats.download_stats.total_files || 0);
+      if (isCurrent()) {
+        setFileStats(stats);
+        setLocalFileCount(stats.download_stats.total_files || 0);
+      }
     } catch (error) {
-      console.error('加载本地文件数量失败:', error);
+      if (isCurrent()) console.error('加载本地文件数量失败:', error);
       // 如果API调用失败，设置为0
-      setLocalFileCount(0);
+      if (isCurrent()) setLocalFileCount(0);
     }
   };
 
   const loadTags = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     setTagsLoading(true);
     try {
       const data = await apiClient.getGroupTags(groupId);
-      setTags(data.tags || []);
+      if (isCurrent()) setTags(data.tags || []);
     } catch (error) {
-      console.error('Failed to load tags:', error);
+      if (isCurrent()) console.error('Failed to load tags:', error);
     } finally {
-      setTagsLoading(false);
+      if (isCurrent()) setTagsLoading(false);
     }
   };
 
   // 加载群组当前自动匹配到的账号
   const loadGroupAccount = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
       const res = await apiClient.getGroupAccount(groupId);
+      if (!isCurrent()) return;
       const acc = (res as any)?.account || null;
       setGroupAccount(acc);
     } catch (err) {
-      console.error('加载群组账号失败:', err);
+      if (isCurrent()) console.error('加载群组账号失败:', err);
     }
   };
 
   // 加载群组所属账号的自我信息（持久化）
   const loadGroupAccountSelf = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
-      setLoadingAccountSelf(true);
       const res = await apiClient.getGroupAccountSelf(groupId);
-      setAccountSelf((res as any)?.self || null);
+      if (isCurrent()) setAccountSelf((res as any)?.self || null);
     } catch (err) {
-      console.error('加载账号用户信息失败:', err);
-    } finally {
-      setLoadingAccountSelf(false);
-    }
-  };
-
-  // 刷新群组所属账号的自我信息（强制抓取）
-  const refreshGroupAccountSelf = async () => {
-    try {
-      setRefreshingAccountSelf(true);
-      const res = await apiClient.refreshGroupAccountSelf(groupId);
-      setAccountSelf((res as any)?.self || null);
-      toast.success('已刷新账号用户信息');
-    } catch (err) {
-      toast.error('刷新账号信息失败');
-      console.error('刷新账号用户信息失败:', err);
-    } finally {
-      setRefreshingAccountSelf(false);
+      if (isCurrent()) console.error('加载账号用户信息失败:', err);
     }
   };
 
@@ -856,47 +1014,67 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       || (pdfMode === 'first' && pdfFirstCount > 100)
       || (pdfMode === 'selected' && topicIds.length > 100);
 
+    if (pdfOperationRef.current) return;
+    const generation = groupRequestGenerationRef.current;
+    const operation = { controller: new AbortController(), timer: null as number | null, loadingToast: undefined as string | number | undefined };
+    pdfOperationRef.current = operation;
+    const isActive = () => mountedRef.current
+      && generation === groupRequestGenerationRef.current
+      && pdfOperationRef.current === operation
+      && !operation.controller.signal.aborted;
+    const finish = () => {
+      if (operation.timer !== null) window.clearTimeout(operation.timer);
+      if (operation.loadingToast !== undefined) toast.dismiss(operation.loadingToast);
+      if (pdfOperationRef.current === operation) pdfOperationRef.current = null;
+      if (mountedRef.current && generation === groupRequestGenerationRef.current) setPdfExporting(false);
+    };
+
     setPdfExporting(true);
     try {
       if (useBackgroundTask) {
-        const created = await apiClient.createTopicsPdfTask(payload);
+        const created = await apiClient.createTopicsPdfTask(payload, operation.controller.signal);
+        if (!isActive()) return;
         setPrintDialogOpen(false);
         toast.success(`PDF 导出任务已创建：${rangeLabel}，完成后会自动下载`);
 
-        const loadingToast = toast.loading(`正在后台生成 PDF（任务 ${created.task_id}）`);
+        operation.loadingToast = toast.loading(`正在后台生成 PDF（任务 ${created.task_id}）`);
         let attempts = 0;
         const pollTask = async () => {
+          if (!isActive()) return;
           attempts += 1;
           try {
-            const task = await apiClient.getTask(created.task_id);
+            const task = await apiClient.getTask(created.task_id, { signal: operation.controller.signal, timeoutMs: 15_000 });
+            if (!isActive()) return;
             if (task.status === 'completed') {
-              toast.dismiss(loadingToast);
               const link = document.createElement('a');
               link.href = apiClient.getTopicsPdfDownloadUrl(created.task_id);
               document.body.appendChild(link);
               link.click();
               link.remove();
               toast.success(`PDF 已生成：${rangeLabel}`);
+              finish();
               return;
             }
             if (task.status === 'failed' || task.status === 'cancelled') {
-              toast.dismiss(loadingToast);
               toast.error(`生成 PDF 失败: ${task.message || '任务失败或已取消'}`);
+              finish();
               return;
             }
           } catch {
-            // 轮询期间网络短暂异常不中断任务。
+            // 轮询期间网络短暂异常不中断任务；卸载/切换群组会 abort 并清理。
           }
+          if (!isActive()) return;
           if (attempts >= 3600) {
-            toast.dismiss(loadingToast);
             toast.error('PDF 生成时间过长，请稍后在任务日志中查看结果');
+            finish();
             return;
           }
-          setTimeout(() => void pollTask(), 1000);
+          operation.timer = window.setTimeout(() => void pollTask(), 1000);
         };
-        setTimeout(() => void pollTask(), 1000);
+        operation.timer = window.setTimeout(() => void pollTask(), 1000);
       } else {
-        const blob = await apiClient.exportTopicsPdf(payload);
+        const blob = await apiClient.exportTopicsPdf(payload, operation.controller.signal);
+        if (!isActive()) return;
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
@@ -907,11 +1085,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         URL.revokeObjectURL(url);
         toast.success(`已生成 PDF：${rangeLabel}`);
         setPrintDialogOpen(false);
+        finish();
       }
     } catch (error) {
-      toast.error(`生成 PDF 失败: ${error instanceof Error ? error.message : '未知错误'}`);
-    } finally {
-      setPdfExporting(false);
+      if (isActive()) toast.error(`生成 PDF 失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      finish();
     }
   };
 
@@ -1010,7 +1188,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   const handleOpenGapDialog = async () => {
-    setSelectedCrawlOption('gap');
     setGapDialogOpen(true);
     await loadGapCandidates();
   };
@@ -1054,14 +1231,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   // 单个话题采集
   const handleFetchSingleTopic = async () => {
-    if (!singleTopicId || isNaN(parseInt(singleTopicId))) {
-      toast.error('请输入有效的话题ID');
+    const tid = singleTopicId.trim();
+    if (!/^\d+$/.test(tid)) {
+      toast.error('请输入有效的话题 ID');
       return;
     }
     setFetchingSingle(true);
     try {
-      const tid = parseInt(singleTopicId);
-      const res = await apiClient.fetchSingleTopic(groupId, tid);
+      const res = await apiClient.fetchSingleTopic(groupId, tid, false);
       toast.success(`已采集话题 ${tid}（${(res as any)?.imported || 'ok'}）`);
       // 采集完成后刷新话题列表/统计
       setTimeout(() => {
@@ -1076,22 +1253,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   // 文件操作函数
-  const handleCollectFiles = async () => {
-    try {
-      setFileLoading('collect');
-      const response = await apiClient.collectFiles(groupId);
-      toast.success(`文件收集任务已创建: ${(response as any).task_id}`);
-      // 设置当前任务ID以显示日志
-      setCurrentTaskId((response as any).task_id);
-      // 自动切换到日志标签页
-      setActiveTab('logs');
-    } catch (error) {
-      toast.error(`文件收集失败: ${error instanceof Error ? error.message : '未知错误'}`);
-    } finally {
-      setFileLoading(null);
-    }
-  };
-
   const handleDownloadByTime = async (mode: 'latest' | 'range' = 'range') => {
     try {
       setDownloadTimeDialogOpen(false);
@@ -1133,37 +1294,85 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
-  const handleDownloadByCount = async () => {
+  const startFileTask = async (
+    loadingKey: string,
+    options: { sortBy?: string; collectMode?: 'latest' | 'range' | 'none'; statusFilter?: string; fileIds?: string[]; timeRange?: { startTime?: string; endTime?: string; lastDays?: number } } = {},
+  ) => {
+    setFileLoading(loadingKey);
     try {
-      setFileLoading('download-count');
       const response = await apiClient.downloadFiles(
         groupId,
         undefined,
-        'download_count',
+        options.sortBy || 'create_time',
         downloadInterval,
         longSleepInterval,
         filesPerBatch,
         useRandomInterval ? downloadIntervalMin : undefined,
         useRandomInterval ? downloadIntervalMax : undefined,
         useRandomInterval ? longSleepIntervalMin : undefined,
-        useRandomInterval ? longSleepIntervalMax : undefined
+        useRandomInterval ? longSleepIntervalMax : undefined,
+        {
+          collectMode: options.collectMode,
+          statusFilter: options.statusFilter,
+          fileIds: options.fileIds,
+          startTime: options.timeRange?.startTime,
+          endTime: options.timeRange?.endTime,
+          lastDays: options.timeRange?.lastDays,
+        },
       );
-      toast.success(`文件下载任务已创建: ${(response as any).task_id}`);
-      // 设置当前任务ID以显示日志
-      setCurrentTaskId((response as any).task_id);
-      // 自动切换到日志标签页
+      toast.success(`文件任务已创建：${response.task_id}`);
+      setCurrentTaskId(response.task_id);
       setActiveTab('logs');
+      setTimeout(() => { void loadLocalFileCount(); void loadRecentTasks(); }, 1500);
     } catch (error) {
-      toast.error(`文件下载失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      toast.error(`文件任务创建失败：${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
       setFileLoading(null);
+    }
+  };
+
+  const handleCollectFiles = async (mode: 'latest' | 'incremental') => {
+    setFileLoading('collect');
+    try {
+      const response = await apiClient.collectFiles(groupId, mode);
+      toast.success(`文件列表更新任务已创建：${response.task_id}`);
+      setCurrentTaskId(response.task_id);
+      setActiveTab('logs');
+      setTimeout(() => { void loadLocalFileCount(); void loadRecentTasks(); }, 1500);
+    } catch (error) {
+      toast.error(`更新文件列表失败：${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      setFileLoading(null);
+    }
+  };
+
+  const handleDownloadSpecificFiles = async () => {
+    const fileIds = singleFileIds.split(/[\s,，;；]+/).filter(Boolean);
+    if (fileIds.length === 0 || fileIds.some((id) => !/^\d+$/.test(id))) {
+      toast.error('请输入有效的文件 ID，多个 ID 可用逗号或换行分隔');
+      return;
+    }
+    await startFileTask('download-specific', { collectMode: 'none', statusFilter: 'pending', fileIds });
+  };
+
+  const handleOpenDownloadFolder = async () => {
+    const electronApi = (window as any).electron;
+    if (typeof electronApi?.openGroupDownloadFolder !== 'function') {
+      toast.error('当前为 Web 模式，请在桌面端打开下载目录');
+      return;
+    }
+    try {
+      const opened = await electronApi.openGroupDownloadFolder(String(groupId));
+      if (!opened) toast.error('下载目录打开失败');
+    } catch (error) {
+      toast.error(`下载目录打开失败：${error instanceof Error ? error.message : '未知错误'}`);
     }
   };
 
   const handleClearFileDatabase = async () => {
     try {
       setFileLoading('clear');
-      const response = await apiClient.clearFileDatabase(groupId);
+      await apiClient.clearFileDatabase(groupId);
       toast.success(`文件数据库已删除`);
       // 重新加载本地文件数量
       loadLocalFileCount();
@@ -1215,7 +1424,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       loadTags(); // 重新加载标签
 
       // 重置选择状态
-      setSelectedCrawlOption('all');
       setSelectedTag(null); // 重置标签选择
     } catch (error) {
       toast.error(`删除失败: ${error instanceof Error ? error.message : '未知错误'}`);
@@ -1283,11 +1491,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
-  // 删除单个话题（改用自定义弹窗，保留方法以兼容可能的调用）
-  const handleDeleteSingleTopic = async (topicId: number | string) => {
-    await deleteSingleTopicConfirmed(topicId);
-  };
-
   // 删除单个话题（自定义弹窗调用，无浏览器确认）
   const deleteSingleTopicConfirmed = async (topicId: number | string) => {
     const id = String(topicId);
@@ -1321,17 +1524,22 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   // 加载缓存信息
   const loadCacheInfo = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
       const info = await apiClient.getImageCacheInfo(groupId.toString());
-      setCacheInfo(info);
+      if (isCurrent()) setCacheInfo(info);
     } catch (error) {
-      console.error('加载缓存信息失败:', error);
+      if (isCurrent()) console.error('加载缓存信息失败:', error);
     }
+    if (!isCurrent()) return;
     try {
       const stats = await apiClient.getImageBlobStats(groupId.toString());
-      setBlobStats(stats);
+      if (isCurrent()) setBlobStats(stats);
     } catch (error) {
-      console.error('加载图片入库统计失败:', error);
+      if (isCurrent()) console.error('加载图片入库统计失败:', error);
     }
   };
 
@@ -1363,16 +1571,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   };
 
-  const handleCleanPlaceholders = async () => {
-    try {
-      const result = await apiClient.cleanPlaceholderBlobs(groupId.toString());
-      toast.success(`已清理 ${result.total} 张占位图，等待重新采集真图`);
-      setTimeout(() => void loadCacheInfo(), 1000);
-    } catch (error: any) {
-      toast.error(error?.message || '清理占位图失败');
-    }
-  };
-
   const handleRepairPlaceholders = async () => {
     setRepairingPlaceholders(true);
     try {
@@ -1388,11 +1586,17 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
   // 加载专栏摘要信息
   const loadColumnsSummary = async () => {
+    const generation = groupRequestGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && generation === groupRequestGenerationRef.current;
     try {
       const summary = await apiClient.getGroupColumnsSummary(groupId);
+      if (!isCurrent()) return;
       setHasColumns(summary.has_columns);
       setColumnsTitle(summary.title);
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('加载专栏信息失败:', error);
       setHasColumns(false);
       setColumnsTitle(null);
@@ -1482,21 +1686,12 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     setFetchingComments(prev => new Set(prev).add(id));
 
     try {
-      const response = await fetch(`/api/topics/${id}/${groupId}/fetch-comments`, {
-        method: 'POST',
-      });
+      const result = await apiClient.fetchTopicComments(groupId, id);
+      toast.success(result.message);
 
-      if (response.ok) {
-        const result = await response.json();
-        toast.success(result.message);
-
-        // 重新加载话题数据以显示新评论
-        if (result.comments_fetched > 0) {
-          await loadTopics();
-        }
-      } else {
-        const error = await response.json();
-        toast.error(error.detail || '获取评论失败');
+      // 重新加载话题数据以显示新评论
+      if (result.comments_fetched > 0) {
+        await loadTopics();
       }
     } catch (error) {
       toast.error('获取评论失败');
@@ -1511,13 +1706,19 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   // 获取文件状态
-  const getFileStatus = useCallback(async (fileId: number, fileName?: string, fileSize?: number) => {
+  const getFileStatus = useCallback(async (fileId: number, fileName?: string, fileSize?: number, signal?: AbortSignal) => {
+    const throwIfAborted = () => {
+      if (signal?.aborted) throw signal.reason ?? new DOMException('Aborted', 'AbortError');
+    };
     const getLocalStatus = async (): Promise<FileStatus | null> => {
       if (!fileName || fileSize === undefined) {
         return null;
       }
 
-      const localStatus = await apiClient.checkLocalFileStatus(groupId, fileName, fileSize) as any;
+      const localStatus = await apiClient.checkLocalFileStatus(groupId, fileName, fileSize, {
+        signal,
+        timeoutMs: 10_000,
+      }) as any;
       return {
         file_id: fileId,
         name: fileName,
@@ -1532,7 +1733,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
     try {
       // 首先尝试从数据库获取文件状态
-      const status = await apiClient.getFileStatus(groupId, fileId) as FileStatus;
+      const status = await apiClient.getFileStatus(groupId, fileId, { signal, timeoutMs: 10_000 }) as FileStatus;
 
       if (status.download_status === 'not_collected') {
         try {
@@ -1542,6 +1743,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
             return localStatus;
           }
         } catch (localError) {
+          if (signal?.aborted) throw localError;
           console.error('检查本地文件失败:', localError);
         }
       }
@@ -1549,6 +1751,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       setFileStatuses(prev => new Map(prev).set(fileId, status));
       return status;
     } catch (error) {
+      throwIfAborted();
       console.error('从数据库获取文件状态失败:', error);
 
       // 如果数据库中没有文件，但有文件名和大小，检查本地文件
@@ -1561,6 +1764,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           setFileStatuses(prev => new Map(prev).set(fileId, status));
           return status;
         } catch (localError) {
+          if (signal?.aborted) throw localError;
           console.error('检查本地文件失败:', localError);
         }
       }
@@ -1580,51 +1784,89 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     }
   }, [groupId]);
 
-  // 下载单个文件
+  // 下载单个文件：创建请求与状态轮询都按群组 + 文件隔离，切群/卸载时统一取消。
   const downloadSingleFile = async (fileId: number, fileName: string, fileSize?: number) => {
-    if (downloadingFiles.has(fileId)) {
+    const key = `${groupId}:${fileId}`;
+    if (fileDownloadOperationsRef.current.has(key)) {
       return; // 防止重复下载
     }
 
+    const operation: FileDownloadOperation = {
+      groupId,
+      fileId,
+      controller: new AbortController(),
+    };
+    fileDownloadOperationsRef.current.set(key, operation);
     setDownloadingFiles(prev => new Set(prev).add(fileId));
 
+    const isCurrent = () => mountedRef.current
+      && groupIdRef.current === groupId
+      && fileDownloadOperationsRef.current.get(key) === operation;
+    const finish = () => {
+      operation.stopPolling?.();
+      operation.controller.abort();
+      if (fileDownloadOperationsRef.current.get(key) === operation) {
+        fileDownloadOperationsRef.current.delete(key);
+        setDownloadingFiles(prev => {
+          const next = new Set(prev);
+          next.delete(fileId);
+          return next;
+        });
+      }
+    };
+
     try {
-      const response = await apiClient.downloadSingleFile(groupId, fileId, fileName, fileSize) as any;
+      const response = await apiClient.downloadSingleFile(groupId, fileId, fileName, fileSize, {
+        signal: operation.controller.signal,
+        timeoutMs: 20_000,
+      });
+      if (!isCurrent()) return;
+      if (!response.task_id) throw new Error('下载任务创建响应缺少 task_id');
+      operation.taskId = response.task_id;
       toast.success(`文件下载任务已创建: ${response.task_id}`);
 
       // 记录任务ID用于日志标签页查看，保持当前话题列表不跳转。
       setCurrentTaskId(response.task_id);
 
-      // 定期检查文件状态
-      const checkStatus = async () => {
-        const status = await getFileStatus(fileId, fileName, fileSize);
-        if (status && status.is_complete) {
-          toast.success(`文件下载完成: ${fileName}`);
-          // 强制刷新文件状态以显示路径
-          setFileStatuses(prev => new Map(prev).set(fileId, status));
-          return true;
-        }
-        return false;
-      };
-
-      // 每5秒检查一次状态，最多检查12次（1分钟）
       let attempts = 0;
-      const statusInterval = setInterval(async () => {
-        attempts++;
-        const completed = await checkStatus();
-        if (completed || attempts >= 12) {
-          clearInterval(statusInterval);
-        }
-      }, 5000);
+      const poller = createSerialPoller({
+        intervalMs: 5_000,
+        task: async (signal) => {
+          attempts += 1;
+          let taskStatus: string | undefined;
+          try {
+            const task = await apiClient.getTask(response.task_id, { signal, timeoutMs: 10_000 });
+            if (!isCurrent() || signal.aborted) return;
+            taskStatus = task.status;
+            if (['failed', 'cancelled', 'unknown'].includes(task.status)) {
+              finish();
+              return;
+            }
 
-    } catch (error) {
-      toast.error(`文件下载失败: ${error instanceof Error ? error.message : '未知错误'}`);
-    } finally {
-      setDownloadingFiles(prev => {
-        const newSet = new Set(prev);
-        newSet.delete(fileId);
-        return newSet;
+            const status = await getFileStatus(fileId, fileName, fileSize, signal);
+            if (!isCurrent() || signal.aborted) return;
+            if (status.is_complete) {
+              toast.success(`文件下载完成: ${fileName}`);
+              finish();
+            } else if (task.status === 'completed' || attempts >= 12) {
+              finish();
+            }
+          } catch (error) {
+            if (!isCurrent() || signal.aborted) return;
+            if (attempts >= 12 || ['failed', 'cancelled', 'unknown'].includes(taskStatus || '')) {
+              console.warn('停止单文件状态轮询:', error);
+              finish();
+            }
+          }
+        },
       });
+      operation.stopPolling = () => poller.stop();
+      poller.start();
+    } catch (error) {
+      if (isCurrent() && !operation.controller.signal.aborted) {
+        toast.error(`文件下载失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      }
+      finish();
     }
   };
 
@@ -1651,7 +1893,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       case 'public':
         return <Badge variant="secondary" className="text-xs px-1.5 py-0.5">公开</Badge>;
       case 'pay':
-        return <Badge className="bg-orange-100 text-orange-800 text-xs px-1.5 py-0.5">付费</Badge>;
+        return <Badge variant="outline" className="border-blue-200 bg-blue-50 text-blue-700 text-xs px-1.5 py-0.5">付费</Badge>;
       default:
         return <Badge variant="secondary" className="text-xs px-1.5 py-0.5">未知</Badge>;
     }
@@ -1715,7 +1957,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         minute: '2-digit',
         second: '2-digit'
       });
-    } catch (error) {
+    } catch {
       return importedAt;
     }
   };
@@ -1734,9 +1976,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     const contentRef = useRef<HTMLDivElement>(null);
 
     // 详情由父组件预取并通过 props 提供
+    const article = topicDetail?.talk?.article;
+    const articleUrl = getSafeHttpUrl(article?.article_url || article?.inline_article_url);
 
     return (
-      <div ref={cardRef} className="border border-gray-200 shadow-none w-full max-w-full bg-white rounded-lg" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
+      <div ref={cardRef} className="w-full max-w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition-colors hover:border-slate-300" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
         <div className="p-4 w-full max-w-full" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
           <div className="space-y-3 w-full">
             {/* 作者信息和徽章 */}
@@ -2029,7 +2273,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                     </div>
                   ) : topic.title ? (
                     <div className="w-full">
-                      <div className="bg-gray-50 rounded-lg p-3 w-full max-w-full overflow-hidden">
+                      <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 w-full max-w-full overflow-hidden">
                         <div
                           className={`text-sm text-gray-800 break-words prose prose-sm max-w-none prose-p:my-1 prose-strong:text-gray-900 prose-a:text-blue-600 ${
                             !expandedContent.has(topic.topic_id) ? 'line-clamp-8' : ''
@@ -2054,18 +2298,22 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
             </div>
 
             {/* 文章链接（适配 talk.article） */}
-            {topicDetail?.talk?.article && (
+            {article && (
               <div className="bg-blue-50 border border-blue-200 rounded-md p-2 mt-2">
-                <a
-                  href={(topicDetail.talk.article.article_url || topicDetail.talk.article.inline_article_url) as string}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-sm text-blue-600 hover:text-blue-800 inline-flex items-center gap-1"
-                  title={topicDetail.talk.article.title || '查看文章'}
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  {topicDetail.talk.article.title || '查看文章'}
-                </a>
+                {articleUrl ? (
+                  <a
+                    href={articleUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-sm text-blue-600 hover:text-blue-800 inline-flex items-center gap-1"
+                    title={article.title || '查看文章'}
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    {article.title || '查看文章'}
+                  </a>
+                ) : (
+                  <span className="text-sm text-blue-800">{article.title || '查看文章'}</span>
+                )}
               </div>
             )}
 
@@ -2407,19 +2655,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
 
-  const getGradientByType = (type: string) => {
-    switch (type) {
-      case 'private':
-        return 'from-purple-400 to-pink-500';
-      case 'public':
-        return 'from-blue-400 to-cyan-500';
-      case 'pay':
-        return 'from-orange-400 to-red-500';
-      default:
-        return 'from-gray-400 to-gray-600';
-    }
-  };
-
   if (loading || isRetrying) {
     return (
       <div className="min-h-screen bg-gray-50 flex items-center justify-center p-4">
@@ -2492,352 +2727,141 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   }
 
   return (
-    <div className="h-screen bg-gray-50 overflow-hidden flex flex-col">
-      <div className="flex-shrink-0 p-4">
-        <div className="flex items-center gap-4">
-          <Button
-            variant="ghost"
-            onClick={() => router.push('/groups')}
-            className="flex items-center gap-2"
-          >
+    <ProductShell
+      title={group.name}
+      description="社群数据工作台 · 采集、下载与本地资源管理"
+      actions={
+        <>
+          <Button variant="ghost" size="sm" onClick={() => router.push('/groups')} className="gap-1.5">
             <ArrowLeft className="h-4 w-4" />
-            返回社群管理
+            <span className="hidden sm:inline">返回社群管理</span>
           </Button>
-
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => setScheduleDialogOpen(true)}
-            className="flex items-center gap-2"
-          >
+          <Button variant="outline" size="sm" onClick={() => setScheduleDialogOpen(true)}>
             <Clock className="h-4 w-4" />
-            定时采集
+            <span className="hidden sm:inline">定时任务</span>
           </Button>
-
-          <SystemSettingsDialog onSaved={() => { loadGroupStats(); loadTopics(); }} />
-
-          <div className="flex items-center gap-4 flex-1 justify-center max-w-2xl mx-auto">
-            {/* 专栏入口按钮 - 仅在有专栏时显示 */}
-            {hasColumns && (
-              <Button
-                variant="outline"
-                size="sm"
-                className="flex items-center gap-2 whitespace-nowrap bg-gradient-to-r from-amber-50 to-orange-50 border-amber-200 hover:border-amber-300 hover:from-amber-100 hover:to-orange-100 text-amber-700"
-                onClick={handleOpenColumns}
-                disabled={navigatingToColumns}
-              >
-                {navigatingToColumns ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : (
-                  <BookOpen className="h-4 w-4" />
-                )}
-                {columnsTitle || '专栏'}
-              </Button>
-            )}
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 h-4 w-4" />
-              <Input
-                placeholder="搜索话题..."
-                value={searchTerm}
-                onChange={(e) => {
-                  setSearchTerm(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="pl-10"
+          <div className="relative hidden md:block">
+            <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              aria-label="搜索话题"
+              placeholder="搜索话题..."
+              value={searchTerm}
+              onChange={(event) => { setSearchTerm(event.target.value); setCurrentPage(1); }}
+              className="h-8 w-44 pl-8 text-xs lg:w-56"
+            />
+          </div>
+          <Button variant="outline" size="sm" onClick={() => void loadTopics()} disabled={topicsLoading}>
+            <RefreshCw className={`h-4 w-4 ${topicsLoading ? 'animate-spin' : ''}`} />
+            {topicsLoading ? '加载中' : '刷新列表'}
+          </Button>
+        </>
+      }
+    >
+      <div className="space-y-4">
+        <Card className="overflow-hidden rounded-xl border-slate-200 shadow-sm">
+          <div className="flex flex-col gap-5 p-5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex min-w-0 items-start gap-4">
+              <SafeImage
+                src={apiClient.getProxyImageUrl(group.background_url || '', groupId.toString())}
+                alt={group.name}
+                className="h-14 w-14 shrink-0 rounded-xl object-cover ring-1 ring-slate-200"
+                fallbackClassName="h-14 w-14 rounded-xl"
+                fallbackText={group.name.slice(0, 2)}
+                fallbackGradient="from-blue-500 to-slate-700"
               />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="truncate text-xl font-semibold tracking-tight text-slate-900">{group.name}</h2>
+                  {getTypeBadge(group.type)}
+                  {getStatusBadge(group.status)}
+                </div>
+                <p className="mt-1 line-clamp-2 max-w-2xl text-sm text-slate-500">
+                  {group.description || '管理当前社群的本地话题、文件与采集任务。'}
+                </p>
+                <div className="mt-2 flex flex-wrap items-center gap-3 text-xs text-slate-500">
+                  {hasColumns && (
+                    <button type="button" onClick={handleOpenColumns} disabled={navigatingToColumns} className="inline-flex items-center gap-1 font-medium text-blue-600 hover:text-blue-700">
+                      <BookOpen className="h-3.5 w-3.5" />{columnsTitle || '专栏'}
+                    </button>
+                  )}
+                  {group.expiry_time && <span>到期时间：{formatDate(group.expiry_time)}</span>}
+                  <span className="inline-flex items-center gap-1"><Database className="h-3.5 w-3.5" />本地数据工作区</span>
+                </div>
+              </div>
             </div>
-            <Button onClick={() => loadTopics()} disabled={topicsLoading}>
-              {topicsLoading ? '加载中...' : '刷新'}
-            </Button>
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:min-w-[430px]">
+              {[
+                { label: '本地话题', value: groupStats?.topics_count ?? 0 },
+                { label: '文件记录', value: localFileCount },
+                { label: '已下载', value: fileStats?.download_stats.downloaded ?? 0 },
+                { label: '待下载', value: fileStats?.download_stats.pending ?? 0 },
+              ].map((metric) => (
+                <div key={metric.label} className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2.5">
+                  <div className="text-xs text-slate-500">{metric.label}</div>
+                  <div className="mt-1 text-lg font-semibold tabular-nums text-slate-900">{metric.value}</div>
+                </div>
+              ))}
+            </div>
           </div>
+        </Card>
 
-          {/* 图片缓存管理 */}
-          <div className="flex items-center gap-2">
-            <Dialog>
-              <DialogTrigger asChild>
-                <Button variant="destructive" size="sm" className="flex items-center gap-2">
-                  <Archive className="h-4 w-4" />
-                  清空缓存 {cacheInfo ? `(${cacheInfo.total_files}个文件 ${cacheInfo.total_size_mb}MB)` : '(加载中...)'}
+        <div className="grid items-start gap-4 xl:grid-cols-[210px_minmax(0,1fr)_300px] 2xl:grid-cols-[240px_minmax(0,1fr)_340px]">
+          <Card className="rounded-xl border-slate-200 shadow-sm xl:sticky xl:top-24">
+            <CardContent className="space-y-5 p-4">
+              <section>
+                <div className="mb-3 flex items-center justify-between">
+                  <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900"><ListFilter className="h-4 w-4" />浏览筛选</h3>
+                  {(selectedTag || localFavoriteFilter) && (
+                    <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => { setSelectedTag(null); setLocalFavoriteFilter(false); setCurrentPage(1); }}>重置</button>
+                  )}
+                </div>
+                <div className="relative mb-3 md:hidden">
+                  <Search className="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input aria-label="搜索话题" placeholder="搜索话题..." value={searchTerm} onChange={(event) => { setSearchTerm(event.target.value); setCurrentPage(1); }} className="h-9 pl-8 text-sm" />
+                </div>
+                <Button variant={localFavoriteFilter ? 'default' : 'outline'} size="sm" className="w-full justify-start" onClick={toggleLocalFavoriteFilter}>
+                  <Star className={`h-4 w-4 ${localFavoriteFilter ? 'fill-current' : ''}`} />
+                  {localFavoriteFilter ? '查看全部话题' : '只看本地收藏'}
+                  <span className="ml-auto text-xs opacity-70">{localFavoriteCount}</span>
                 </Button>
-              </DialogTrigger>
-              <DialogContent className="sm:max-w-[425px]">
-                <DialogHeader>
-                  <DialogTitle>确认清空图片缓存</DialogTitle>
-                  <DialogDescription>
-                    这将删除当前群组的所有本地缓存图片文件。清空后图片将重新下载，确定要继续吗？
-                  </DialogDescription>
-                </DialogHeader>
-                <div className="space-y-4 py-4">
-                  <div className="flex items-center justify-center p-4 border rounded-lg bg-red-50">
-                    <div className="text-center">
-                      <div className="font-medium text-red-800">当前缓存信息</div>
-                      <div className="text-sm text-red-600">
-                        {cacheInfo ? `${cacheInfo.total_files}个文件 (${cacheInfo.total_size_mb}MB)` : '加载中...'}
-                      </div>
-                    </div>
-                  </div>
-                </div>
-                <DialogFooter>
-                  <DialogTrigger asChild>
-                    <Button variant="outline">
-                      取消
-                    </Button>
-                  </DialogTrigger>
-                  <Button
-                    variant="destructive"
-                    onClick={clearImageCache}
-                    disabled={clearingCache}
-                    className="flex items-center gap-2"
-                  >
-                    <Archive className="h-4 w-4" />
-                    {clearingCache ? '清空中...' : '确认清空'}
-                  </Button>
-                </DialogFooter>
-              </DialogContent>
-            </Dialog>
+                <p className="mt-2 text-xs leading-5 text-slate-500">本地收藏仅保存在此设备，与平台收藏无关。</p>
+              </section>
 
-            <Dialog>
-              <DialogTrigger asChild>
-                <Button variant="outline" size="sm" className="flex items-center gap-2" onClick={() => void loadCacheInfo()}>
-                  <FileImage className="h-4 w-4" />
-                  图片入库
-                </Button>
-              </DialogTrigger>
-              <DialogContent className="sm:max-w-[480px]">
-                <DialogHeader>
-                  <DialogTitle>图片入库到数据库</DialogTitle>
-                  <DialogDescription>
-                    将图片二进制保存进数据库（大于 3MB 的图会先做视觉无损压缩）。采集完成后会自动入库，也可在此手动补入库。
-                  </DialogDescription>
-                </DialogHeader>
-                <div className="space-y-3 py-4 text-sm">
-                  {blobStats ? (
-                    <div className="rounded-lg border bg-muted/30 p-3 space-y-2">
-                      {(['topics', 'files', 'columns'] as const).map((key) => {
-                        const stat = blobStats[key] || {};
-                        return (
-                          <div key={key} className="flex items-center justify-between">
-                            <span className="font-medium">
-                              {key === 'topics' ? '话题库' : key === 'files' ? '文件库' : '专栏库'}
-                            </span>
-                            <span className="text-muted-foreground">
-                              已入库 {stat.stored ?? 0} / {stat.total ?? 0}
-                              {stat.stored_mb ? ` (${stat.stored_mb}MB)` : ''}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="text-muted-foreground">加载中...</div>
-                  )}
-                  <p className="text-xs text-muted-foreground">
-                    大图压缩为 WebP q90，压缩后仍超过 3MB 或动图会原样保存；图片列表不会读取二进制，不影响查询性能。
-                  </p>
-                  <div className="space-y-2 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
-                    <div className="font-medium text-foreground">已跳过图片</div>
-                    <p>
-                      话题已删除、图片已不存在或连续抓取失败 3 次的图片会被标记为不可恢复，后续采集与自动入库都不再重复检测。如确认链接已恢复，可在此清零标记并重试一轮。
-                    </p>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => void handleRetrySkippedBlobs()}
-                      disabled={retryingSkippedBlobs}
-                    >
-                      {retryingSkippedBlobs ? '启动中...' : '重试跳过图片'}
-                    </Button>
+              <section className="border-t border-slate-200 pt-4">
+                <h3 className="mb-3 text-sm font-semibold text-slate-900">话题标签</h3>
+                {tagsLoading ? (
+                  <div className="flex items-center gap-2 text-xs text-slate-500"><Loader2 className="h-3.5 w-3.5 animate-spin" />加载标签中...</div>
+                ) : tags.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-200 px-3 py-5 text-center text-xs text-slate-500">暂无标签</div>
+                ) : (
+                  <div className="max-h-72 overflow-y-auto pr-1">
+                    <VirtualizedTagList tags={tags} selectedTag={selectedTag} onSelectTag={handleSelectTag} />
                   </div>
-                  <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50/60 p-3 text-xs text-amber-900">
-                    <div className="font-medium">防盗链占位图修复</div>
-                    <p>
-                      若话题图片显示“此图片来自知识星球未经允许不可引用”，说明历史采集把占位图当真图入库了。修复会先清理占位图并用现有链接重新下载，仅对仍失败的再刷新话题链接；需先确保账号 Cookie 有效。
-                    </p>
-                    <div className="flex flex-wrap gap-2">
-                      <Button size="sm" variant="outline" onClick={() => void handleCleanPlaceholders()}>
-                        清理占位图
-                      </Button>
-                      <Button size="sm" variant="outline" onClick={() => void handleRepairPlaceholders()} disabled={repairingPlaceholders}>
-                        {repairingPlaceholders ? '启动中...' : '一键修复占位图'}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-                <DialogFooter>
-                  <DialogTrigger asChild>
-                    <Button variant="outline">关闭</Button>
-                  </DialogTrigger>
-                  <Button onClick={() => void handleBackfillBlobs()} disabled={backfillingBlobs} className="flex items-center gap-2">
-                    <FileImage className="h-4 w-4" />
-                    {backfillingBlobs ? '启动中...' : '立即补入库'}
-                  </Button>
-                </DialogFooter>
-              </DialogContent>
-            </Dialog>
-          </div>
-        </div>
-      </div>
+                )}
+              </section>
 
-      {/* 三列布局 - 使用flex布局，左右固定，中间滚动 */}
-      <div className="flex-1 flex gap-4 px-4 pb-4 min-h-0">
-        {/* 左侧：社群信息 - 固定宽度，使用sticky定位 */}
-        <div className="w-80 flex-shrink-0 h-full min-h-0">
-          <Card className="border border-gray-200 shadow-none h-full min-h-0">
-            <ScrollArea className="h-full">
-              <CardContent className="p-4 flex h-full min-h-0 flex-col">
-                <div className="flex items-center gap-3 mb-4">
-                  <SafeImage
-                    src={group.background_url}
-                    alt={group.name}
-                    className="w-12 h-12 rounded-lg object-cover"
-                    fallbackClassName="w-12 h-12 rounded-lg"
-                    fallbackText={group.name.slice(0, 2)}
-                    fallbackGradient={getGradientByType(group.type)}
-                  />
-                  <div className="flex-1">
-                    <h2 className="text-lg font-bold text-gray-900 mb-1">{group.name}</h2>
-                    <div className="flex items-center gap-2">
-                      {getTypeBadge(group.type)}
-                      {getStatusBadge(group.status)}
-                    </div>
-                  </div>
+              <section className="border-t border-slate-200 pt-4 text-xs text-slate-500">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="font-medium text-slate-700">所属账号</span>
+                  <Badge variant="outline" className="text-[10px]">自动匹配</Badge>
                 </div>
-
-                {/* 左侧栏固定 320px，仅能容纳 2 列；过多列会把标签与数值挤到重叠 */}
-                <div className="grid grid-cols-2 gap-x-3 gap-y-3 text-sm">
-                  {group.join_time && (
-                    <div className="min-w-0">
-                      <span className="block text-xs text-gray-500">加入时间</span>
-                      <span className="mt-0.5 block truncate font-medium text-gray-900" title={formatDate(group.join_time)}>
-                        {formatDate(group.join_time)}
-                      </span>
-                    </div>
-                  )}
-                  {group.expiry_time && (
-                    <div className="min-w-0">
-                      <span className="block text-xs text-gray-500">到期时间</span>
-                      <span
-                        className={
-                          group.status === 'expiring_soon' ? 'mt-0.5 block truncate font-medium text-yellow-600' :
-                          group.status === 'expired' ? 'mt-0.5 block truncate font-medium text-red-600' :
-                          'mt-0.5 block truncate font-medium text-gray-900'
-                        }
-                        title={formatDate(group.expiry_time)}
-                      >
-                        {formatDate(group.expiry_time)}
-                      </span>
-                    </div>
-                  )}
-                  {groupStats && (
-                    <div className="min-w-0">
-                      <span className="block text-xs text-gray-500">本地话题数</span>
-                      <span className="mt-0.5 block font-semibold text-blue-600">{groupStats.topics_count}</span>
-                    </div>
-                  )}
-                  {groupStats && (
-                    <div className="min-w-0">
-                      <span className="block text-xs text-gray-500">本地最新话题时间</span>
-                      <span
-                        className="mt-0.5 block truncate font-medium text-gray-900"
-                        title={groupStats.latest_topic_time ? formatDate(groupStats.latest_topic_time) : '暂无数据'}
-                      >
-                        {groupStats.latest_topic_time ? formatDate(groupStats.latest_topic_time) : '暂无数据'}
-                      </span>
-                    </div>
-                  )}
+                <div className="flex items-center gap-2">
+                  {accountSelf?.avatar_url ? (
+                    <img src={apiClient.getProxyImageUrl(accountSelf.avatar_url, groupId.toString())} alt="" className="h-5 w-5 rounded-full" />
+                  ) : <span className="h-5 w-5 rounded-full bg-slate-200" />}
+                  <span className="truncate text-slate-700">{accountSelf?.name || groupAccount?.name || '默认账号'}</span>
                 </div>
-
-                {/* 所属账号 */}
-                {/* 所属账号（自动匹配） */}
-                <div className="mt-6 border-t border-gray-200 pt-4">
-                  <div className="flex items-center justify-between mb-2">
-                    <h3 className="text-sm font-medium text-gray-900">所属账号</h3>
-                    <Badge variant="outline" className="text-xs">自动匹配</Badge>
-                  </div>
-                  <div className="text-sm text-gray-700 mb-3">
-                    <div className="flex items-center gap-2">
-                      {accountSelf?.avatar_url ? (
-                        <img
-                          src={apiClient.getProxyImageUrl(accountSelf.avatar_url, groupId.toString())}
-                          alt={accountSelf?.name || ''}
-                          className="w-5 h-5 rounded-full"
-                          onError={(e) => { (e.currentTarget as HTMLImageElement).style.display = 'none'; }}
-                        />
-                      ) : (
-                        <div className="w-5 h-5 rounded-full bg-gray-200" />
-                      )}
-                      <span>{accountSelf?.name || groupAccount?.name || groupAccount?.id || '默认账号'}</span>
-                      {(groupAccount?.is_default || groupAccount?.id === 'default') && (
-                        <Badge variant="secondary" className="text-xs">默认</Badge>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                {/* 本地收藏筛选：仅本地数据库，与知识星球平台的“收藏”无关 */}
-                <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50/60 p-3">
-                  <div className="flex items-center justify-between">
-                    <h3 className="flex items-center gap-1 text-sm font-medium text-gray-900">
-                      <Star className="h-3.5 w-3.5 text-amber-500" />
-                      本地收藏
-                    </h3>
-                    <span className="text-xs text-amber-700">{localFavoriteCount} 个</span>
-                  </div>
-                  <p className="mt-1 text-xs text-gray-500">
-                    只保存在本地数据库，与知识星球平台的“收藏”无关。
-                  </p>
-                  <Button
-                    variant={localFavoriteFilter ? 'default' : 'outline'}
-                    size="sm"
-                    className="mt-2 h-7 w-full text-xs"
-                    onClick={toggleLocalFavoriteFilter}
-                  >
-                    {localFavoriteFilter ? '查看全部话题' : '只看本地收藏'}
-                  </Button>
-                </div>
-
-                {/* 标签区域 */}
-                <div className="mt-6 flex min-h-0 flex-1 flex-col border-t border-gray-200 pt-4">
-                  <div className="flex items-center justify-between mb-3">
-                    <h3 className="text-sm font-medium text-gray-900">话题标签</h3>
-                    {selectedTag && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => {
-                          setSelectedTag(null);
-                          setCurrentPage(1);
-                        }}
-                        className="text-xs h-6 px-2"
-                      >
-                        清除筛选
-                      </Button>
-                    )}
-                  </div>
-                  
-                  {tagsLoading ? (
-                    <div className="text-xs text-gray-500">加载标签中...</div>
-                  ) : tags.length === 0 ? (
-                    <div className="text-xs text-gray-500">暂无标签</div>
-                  ) : (
-                    <VirtualizedTagList
-                      tags={tags}
-                      selectedTag={selectedTag}
-                      onSelectTag={handleSelectTag}
-                    />
-                  )}
-                </div>
-              </CardContent>
-            </ScrollArea>
+                <div className="mt-3 flex justify-between"><span>加入时间</span><span className="text-slate-700">{formatDate(group.join_time) || '—'}</span></div>
+              </section>
+            </CardContent>
           </Card>
-        </div>
 
         {/* 中间：话题和日志 - 可滚动区域 */}
         <div className="flex-1 flex flex-col min-w-0 min-h-0">
           <Tabs value={activeTab} onValueChange={setActiveTab} className="flex flex-col h-full">
             {/* 固定的标签页头部 */}
-            <div className="flex-shrink-0 mb-4">
-              <TabsList className="grid w-full grid-cols-6">
+            <div className="mb-4 flex-shrink-0 overflow-x-auto">
+              <TabsList className="grid h-auto w-full min-w-0 grid-cols-3 gap-1 2xl:grid-cols-6">
                 <TabsTrigger value="overview" className="flex items-center gap-2 text-xs">
                   <BarChart3 className="h-4 w-4" />
                   概览
@@ -3066,10 +3090,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                             max={totalPages}
                             defaultValue={currentPage}
                             key={currentPage} // 强制重新渲染以更新defaultValue
-                            onChange={(e) => {
-                              // 允许用户自由输入，不进行页面跳转
-                              // 页面跳转只在Enter键或失焦时触发
-                            }}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter') {
                                 const value = e.currentTarget.value;
@@ -3180,797 +3200,413 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
 
-        {/* 右侧：爬取和下载菜单 - 固定宽度，使用sticky定位 */}
-        <div className="w-80 flex-shrink-0 sticky top-0 h-fit max-h-screen">
-          <Card className="border border-gray-200 shadow-none h-full">
-            <ScrollArea className="h-full">
-              <CardContent className="p-4">
+        {/* 右侧：采集、下载与资源管理 */}
+        <div className="min-w-0 xl:sticky xl:top-24">
+          <Card className="min-w-0 rounded-xl border-slate-200 shadow-sm">
+            <CardContent className="min-w-0 p-3">
                 {/* 模式切换 */}
                 <Tabs
                   value={activeMode}
-                  onValueChange={(value) => setActiveMode(value as 'crawl' | 'download')}
-                  className="space-y-4"
+                  onValueChange={(value) => setActiveMode(value as 'crawl' | 'download' | 'resources')}
+                  className="min-w-0 space-y-4"
                 >
-                  <TabsList className="grid w-full grid-cols-2">
-                    <TabsTrigger value="crawl" className="text-xs">
-                      <MessageSquare className="h-3 w-3 mr-1" />
-                      采集
+                  <TabsList className="grid h-auto w-full grid-cols-3 gap-1 p-1">
+                    <TabsTrigger value="crawl" className="gap-1 px-1 text-xs">
+                      <MessageSquare className="h-3.5 w-3.5" />采集
                     </TabsTrigger>
-                    <TabsTrigger value="download" className="text-xs">
-                      <Download className="h-3 w-3 mr-1" />
-                      下载
+                    <TabsTrigger value="download" className="gap-1 px-1 text-xs">
+                      <Download className="h-3.5 w-3.5" />下载
+                    </TabsTrigger>
+                    <TabsTrigger value="resources" className="gap-1 px-1 text-xs">
+                      <FolderOpen className="h-3.5 w-3.5" />资源管理
                     </TabsTrigger>
                   </TabsList>
 
                   {/* 话题采集选项 */}
-                  <TabsContent value="crawl" className="space-y-3 mt-4">
-                    <div className="space-y-2">
-                      {/* 单个话题采集（测试） */}
-                      <div className="relative border rounded-lg p-3 pr-8 cursor-pointer transition-all border-blue-200 hover:bg-blue-50">
-                        <ModeTip>
-                          <div className="space-y-1">
-                            <p className="font-medium text-gray-900">采集单个话题</p>
-                            <p>只根据输入的话题 ID 拉取该话题详情并写入本地数据库。</p>
-                            <p>适合补漏、测试 Cookie 或单独刷新某个话题。</p>
-                          </div>
-                        </ModeTip>
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <FileText className="h-3 w-3 text-blue-600" />
-                            <span className="text-xs font-medium text-blue-700">
-                              采集单个话题
-                            </span>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <Input
-                            placeholder="输入话题ID"
-                            value={singleTopicId}
-                            onChange={(e) => setSingleTopicId(e.target.value)}
-                            className="h-7 text-xs"
-                          />
-                          <Button
-                            size="sm"
-                            className="h-7 text-xs"
-                            onClick={handleFetchSingleTopic}
-                            disabled={fetchingSingle}
-                          >
-                            {fetchingSingle ? '执行中...' : '采集'}
-                          </Button>
-                        </div>
+                  <TabsContent value="crawl" className="mt-4 space-y-4">
+                    <div>
+                      <div className="mb-3 flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-slate-900">话题采集</h3>
+                        <Badge variant="outline" className="text-[10px]">{hasLocalTopics ? '增量工作区' : '尚未归档'}</Badge>
                       </div>
+                      <p className="mb-4 text-xs leading-5 text-slate-500">
+                        {hasLocalTopics ? '从最新话题向后更新，遇到本地已有数据后停止。' : '首次使用将从最新话题持续采集，直到没有更早数据。'}
+                      </p>
 
-                      {/* 全量/继续爬取 */}
-                      <div
-                        className={`relative border rounded-lg p-3 pr-8 cursor-pointer transition-all ${
-                          selectedCrawlOption === 'all'
-                            ? 'bg-orange-50 border-orange-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedCrawlOption('all')}
-                      >
-                        <ModeTip>
-                          <div className="space-y-1">
-                            <p className="font-medium text-gray-900">{allCrawlLabel}</p>
-                            <p>无本地数据时：从最新话题开始做首次完整归档。</p>
-                            <p>已有本地数据时：从数据库最老话题时间继续向历史爬取。</p>
-                            <p>该模式会一直运行到没有更多历史数据。</p>
-                          </div>
-                        </ModeTip>
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <BarChart3 className={`h-3 w-3 ${selectedCrawlOption === 'all' ? 'text-orange-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedCrawlOption === 'all' ? 'text-orange-700' : 'text-gray-600'}`}>
-                              {allCrawlLabel}
-                            </span>
-                          </div>
-                          {!hasLocalTopics && (
-                            <Badge variant="secondary" className="text-xs px-1 py-0">推荐</Badge>
-                          )}
-                        </div>
-                        {selectedCrawlOption === 'all' && (
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button
-                                size="sm"
-                                className="w-full h-7 text-xs bg-orange-600 hover:bg-orange-700"
-                                disabled={!!crawlLoading}
-                              >
-                                {crawlLoading === 'all' ? '执行中...' : allCrawlLabel}
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>{allCrawlDialogTitle}</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  ⚠️ {allCrawlDialogDescription}
-                                  <br />
-                                  <br />
-                                  确认开始吗？
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel>取消</AlertDialogCancel>
-                                <AlertDialogAction
-                                  onClick={handleCrawlAll}
-                                  className="bg-orange-600 hover:bg-orange-700 focus:ring-orange-600"
-                                >
-                                  确认开始
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        )}
-                      </div>
-
-                      {/* 指定页数采集 */}
-                      <div className="relative border rounded-lg p-3 pr-8 transition-all border-gray-200 hover:bg-gray-50">
-                        <ModeTip>
-                          <div className="space-y-1">
-                            <p className="font-medium text-gray-900">指定页数采集</p>
-                            <p>历史采集：按指定页数向更早的历史话题抓取。</p>
-                            <p>增量采集：按指定页数从当前衔接点向后补齐新话题。</p>
-                          </div>
-                        </ModeTip>
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <BookOpen className="h-3 w-3 text-violet-600" />
-                            <span className="text-xs font-medium text-violet-700">指定页数采集</span>
-                          </div>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-7 text-xs"
-                            disabled={!!crawlLoading}
-                            onClick={() => setPagedCrawlMode('historical')}
-                          >
-                            历史采集
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-7 text-xs"
-                            disabled={!!crawlLoading}
-                            onClick={() => setPagedCrawlMode('incremental')}
-                          >
-                            增量采集
-                          </Button>
-                        </div>
-                      </div>
-
-                      {/* 获取最新记录 */}
-                      <div
-                        className={`relative border rounded-lg p-3 pr-8 cursor-pointer transition-all ${
-                          selectedCrawlOption === 'latest'
-                            ? 'bg-blue-50 border-blue-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedCrawlOption('latest')}
-                      >
-                        <ModeTip>
-                          <div className="space-y-1">
-                            <p className="font-medium text-gray-900">获取最新</p>
-                            <p>默认从最新话题开始抓取。</p>
-                            <p>如果本地已有数据，会向后抓取到与本地数据衔接为止。</p>
-                            <p>弹窗内也可以选择最近 N 天或自定义时间范围。</p>
-                          </div>
-                        </ModeTip>
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <RefreshCw className={`h-3 w-3 ${selectedCrawlOption === 'latest' ? 'text-blue-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedCrawlOption === 'latest' ? 'text-blue-700' : 'text-gray-600'}`}>
-                              获取最新
-                            </span>
-                          </div>
-                          {hasLocalTopics && (
-                            <Badge variant="secondary" className="text-xs px-1 py-0">推荐</Badge>
-                          )}
-                        </div>
-                        {selectedCrawlOption === 'latest' && (
-                          <AlertDialog open={latestDialogOpen} onOpenChange={setLatestDialogOpen}>
-                            <Button
-                              size="sm"
-                              className="w-full h-7 text-xs bg-blue-600 hover:bg-blue-700"
-                              disabled={!!crawlLoading}
-                              onClick={() => setLatestDialogOpen(true)}
-                            >
-                              {crawlLoading === 'latest' ? '执行中...' : '开始'}
-                            </Button>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>获取最新或按时间区间</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  默认从最新开始抓取；也可选择最近N天或自定义时间范围。
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <div className="space-y-3">
-                                <div className="text-xs text-gray-600">快速选择：最近N天</div>
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="number"
-                                    min={1}
-                                    value={quickLastDays}
-                                    onChange={(e) => setQuickLastDays(parseInt(e.target.value || '1'))}
-                                    className="h-7 text-xs w-24"
-                                  />
-                                  <span className="text-xs text-gray-500">天</span>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(3)}
-                                  >
-                                    3天
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(7)}
-                                  >
-                                    7天
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(30)}
-                                  >
-                                    30天
-                                  </Button>
-                                </div>
-                                <div className="text-[10px] text-gray-400">或 自定义日期范围</div>
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="date"
-                                    value={rangeStartDate}
-                                    onChange={(e) => setRangeStartDate(e.target.value)}
-                                    className="h-7 text-xs"
-                                  />
-                                  <span className="text-xs text-gray-500">~</span>
-                                  <Input
-                                    type="date"
-                                    value={rangeEndDate}
-                                    onChange={(e) => setRangeEndDate(e.target.value)}
-                                    className="h-7 text-xs"
-                                  />
-                                </div>
-                              </div>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel onClick={(e) => { e.stopPropagation(); setLatestDialogOpen(false); }}>取消</AlertDialogCancel>
-                                <AlertDialogAction onClick={handleCrawlLatest}
-                                  className="bg-blue-600 hover:bg-blue-700 focus:ring-blue-600"
-                                >
-                                  从最新开始
-                                </AlertDialogAction>
-                                <AlertDialogAction
-                                  onClick={handleCrawlRange}
-                                  className="bg-teal-600 hover:bg-teal-700 focus:ring-teal-600"
-                                >
-                                  按时间区间开始
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        )}
-                      </div>
-
-                      {/* 补全断层区间 */}
-                      <div
-                        className={`relative border rounded-lg p-3 pr-8 cursor-pointer transition-all ${
-                          selectedCrawlOption === 'gap'
-                            ? 'bg-violet-50 border-violet-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedCrawlOption('gap')}
-                      >
-                        <ModeTip>
-                          <div className="space-y-1">
-                            <p className="font-medium text-gray-900">补全断层区间</p>
-                            <p>自动分析本地时间轴中跨度异常大的空白段。</p>
-                            <p>适合“老数据和新数据之间留了一段没抓到”的场景。</p>
-                            <p>底层仍然复用按时间区间采集，但会先帮你找候选区间。</p>
-                          </div>
-                        </ModeTip>
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <RotateCcw className={`h-3 w-3 ${selectedCrawlOption === 'gap' ? 'text-violet-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedCrawlOption === 'gap' ? 'text-violet-700' : 'text-gray-600'}`}>
-                              补全断层区间
-                            </span>
-                          </div>
-                          {hasLocalTopics ? (
-                            <Badge variant="secondary" className="text-xs px-1 py-0">新策略</Badge>
-                          ) : (
-                            <Badge variant="outline" className="text-xs px-1 py-0">需本地数据</Badge>
-                          )}
-                        </div>
-                        {selectedCrawlOption === 'gap' && (
-                          <div
-                            onClick={(event) => event.stopPropagation()}
-                            onPointerDown={(event) => event.stopPropagation()}
-                          >
-                            <Dialog open={gapDialogOpen} onOpenChange={setGapDialogOpen}>
-                            <Button
-                              size="sm"
-                              className="w-full h-7 text-xs bg-violet-600 hover:bg-violet-700"
-                              disabled={!!crawlLoading}
-                              onClick={() => { void handleOpenGapDialog(); }}
-                            >
-                              {crawlLoading === 'gap' ? '执行中...' : '检测并补全'}
-                            </Button>
-                            <DialogContent className="sm:max-w-2xl">
-                              <DialogHeader>
-                                <DialogTitle>补全断层区间</DialogTitle>
-                                <DialogDescription>
-                                  系统会从本地话题时间轴里找出明显的时间断层，并推荐一个可直接补抓的区间。
-                                </DialogDescription>
-                              </DialogHeader>
-
-                              {gapCandidatesLoading ? (
-                                <div className="py-6 text-sm text-gray-500">正在分析断层，请稍候...</div>
-                              ) : !hasLocalTopics ? (
-                                <div className="py-2 text-sm text-gray-500">
-                                  当前群组还没有本地话题数据，暂时无法分析断层。请先执行一次“获取最新”或“继续爬取”。
-                                </div>
-                              ) : gapCandidates.length === 0 ? (
-                                <div className="space-y-3 py-2">
-                                  <div className="text-sm text-gray-600">
-                                    暂未检测到明显断层（当前默认阈值：大于等于 72 小时）。
-                                  </div>
-                                  <div className="text-xs text-gray-400">
-                                    如果这个群本身发帖很少，可能不会自动识别出断层；这种情况仍建议手动使用“按时间区间开始”补抓。
-                                  </div>
-                                </div>
-                              ) : (
-                                <div className="space-y-3">
-                                  <div className="text-xs text-gray-500">
-                                    已按时间跨度从大到小排序。建议优先补跨度最大的断层。
-                                  </div>
-                                  <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
-                                    {gapCandidates.map((gap) => (
-                                      <button
-                                        key={gap.gap_index}
-                                        type="button"
-                                        className={`w-full rounded-lg border p-3 text-left transition-colors ${
-                                          selectedGapIndex === gap.gap_index
-                                            ? 'border-violet-300 bg-violet-50'
-                                            : 'border-gray-200 hover:bg-gray-50'
-                                        }`}
-                                        onClick={() => setSelectedGapIndex(gap.gap_index)}
-                                      >
-                                        <div className="mb-1 flex items-center justify-between gap-3">
-                                          <div className="text-sm font-medium text-gray-900">
-                                            断层 #{gap.gap_index}
-                                          </div>
-                                          <Badge variant={selectedGapIndex === gap.gap_index ? 'default' : 'outline'} className="text-xs">
-                                            跨度 {formatGapDuration(gap)}
-                                          </Badge>
-                                        </div>
-                                        <div className="text-xs text-gray-700">
-                                          建议补抓：{formatDateTime(gap.suggested_start_time)} ~ {formatDateTime(gap.suggested_end_time)}
-                                        </div>
-                                        <div className="mt-1 text-[11px] text-gray-500">
-                                          相邻已存在话题：新侧 {formatDateTime(gap.newer_topic_time)} ／ 旧侧 {formatDateTime(gap.older_topic_time)}
-                                        </div>
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              )}
-
-                              <DialogFooter>
-                                <Button
-                                  variant="outline"
-                                  onClick={() => setGapDialogOpen(false)}
-                                >
-                                  取消
-                                </Button>
-                                <Button
-                                  variant="outline"
-                                  onClick={() => { void loadGapCandidates(); }}
-                                  disabled={gapCandidatesLoading}
-                                >
-                                  重新检测
-                                </Button>
-                                <Button
-                                  onClick={handleFillGap}
-                                  className="bg-violet-600 hover:bg-violet-700"
-                                  disabled={gapCandidatesLoading || gapCandidates.length === 0 || selectedGapIndex == null}
-                                >
-                                  开始补全
-                                </Button>
-                              </DialogFooter>
-                            </DialogContent>
-                          </Dialog>
-                          </div>
-                        )}
-                      </div>
-                      {/* 按时间区间爬取 */}
-                      {false && (
-                      <div
-                        className={`border rounded-lg p-3 cursor-pointer transition-all ${
-                          selectedCrawlOption === 'range'
-                            ? 'bg-teal-50 border-teal-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedCrawlOption('range')}
-                      >
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <Calendar className={`h-3 w-3 ${selectedCrawlOption === 'range' ? 'text-teal-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedCrawlOption === 'range' ? 'text-teal-700' : 'text-gray-600'}`}>
-                              按时间区间
-                            </span>
-                          </div>
-                        </div>
-
-                        {selectedCrawlOption === 'range' && (
-                          <div className="space-y-2">
-                            <div className="text-xs text-gray-600">快速选择</div>
-                            <div className="flex items-center gap-2">
-                              <Input
-                                type="number"
-                                min={1}
-                                value={quickLastDays}
-                                onChange={(e) => setQuickLastDays(parseInt(e.target.value || '1'))}
-                                onClick={(e) => e.stopPropagation()}
-                                className="h-7 text-xs w-24"
-                                placeholder="天数"
-                              />
-                              <span className="text-xs text-gray-500">天</span>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-7 text-xs"
-                                onClick={(e) => { e.stopPropagation(); setQuickLastDays(3); }}
-                              >
-                                3天
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-7 text-xs"
-                                onClick={(e) => { e.stopPropagation(); setQuickLastDays(7); }}
-                              >
-                                7天
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                className="h-7 text-xs"
-                                onClick={(e) => { e.stopPropagation(); setQuickLastDays(30); }}
-                              >
-                                30天
-                              </Button>
-                            </div>
-
-                            <div className="text-[10px] text-gray-400">或 自定义日期范围</div>
-                            <div className="flex items-center gap-2">
-                              <Input
-                                type="date"
-                                value={rangeStartDate}
-                                onChange={(e) => setRangeStartDate(e.target.value)}
-                                onClick={(e) => e.stopPropagation()}
-                                className="h-7 text-xs"
-                              />
-                              <span className="text-xs text-gray-500">~</span>
-                              <Input
-                                type="date"
-                                value={rangeEndDate}
-                                onChange={(e) => setRangeEndDate(e.target.value)}
-                                onClick={(e) => e.stopPropagation()}
-                                className="h-7 text-xs"
-                              />
-                            </div>
-
-                            <Button
-                              size="sm"
-                              className="w-full h-7 text-xs bg-teal-600 hover:bg-teal-700"
-                              onClick={(e) => { e.stopPropagation(); handleCrawlRange(); }}
-                              disabled={!!crawlLoading}
-                            >
-                              {crawlLoading === 'range' ? '执行中...' : '开始'}
-                            </Button>
-
-                            <div className="text-[10px] text-gray-400">
-                              未选择日期时，将按最近 {quickLastDays} 天执行
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                      )}
-                      {/* 数据管理 */}
-                      {groupStats && groupStats.topics_count > 0 && (
-                        <div className="border-t pt-3 mt-4">
-                          <div className="text-xs font-medium text-red-900 mb-2">数据管理</div>
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button
-                                size="sm"
-                                variant="destructive"
-                                className="w-full h-7 text-xs"
-                                disabled={!!crawlLoading || !!fileLoading}
-                              >
-                                删除所有话题数据
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle className="text-red-600">确认删除话题数据</AlertDialogTitle>
-                                <AlertDialogDescription className="text-red-700">
-                                  ⚠️ 警告：此操作将删除当前群组的所有话题数据！
-                                  包括话题、评论、用户信息等，此操作不可撤销。
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel>取消</AlertDialogCancel>
-                                <AlertDialogAction
-                                  onClick={handleDeleteTopics}
-                                  className="bg-red-600 hover:bg-red-700 focus:ring-red-600"
-                                >
-                                  确认删除
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        </div>
-                      )}
-
-                    {/* 话题爬取设置 */}
-                    <div className="border rounded-lg p-3 cursor-pointer transition-all border-blue-200 hover:bg-blue-50">
-                      <div className="flex items-center justify-between mb-2">
-                        <div className="flex items-center gap-2">
-                          <Settings className="h-3 w-3 text-blue-400" />
-                          <span className="text-xs font-medium text-blue-600">
-                            爬取间隔设置
-                          </span>
-                        </div>
-                        <span className="text-xs text-gray-500">
-                          {crawlPagesPerBatch}页/批次
-                        </span>
-                      </div>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="w-full h-7 text-xs"
-                        onClick={() => setCrawlSettingsOpen(true)}
-                      >
-                        配置间隔参数
-                      </Button>
-                    <div className="text-xs text-gray-500 mt-2">
-                      调整页面爬取间隔和批次设置，避免触发反爬虫机制。
-                    </div>
-                  </div>
-                    </div>
-                  </TabsContent>
-
-                  {/* 文件下载选项 */}
-                  <TabsContent value="download" className="space-y-3 mt-4">
-                    <div className="space-y-2">
-                      {/* 按时间下载 */}
-                      <div
-                        className={`border rounded-lg p-3 cursor-pointer transition-all ${
-                          selectedDownloadOption === 'time'
-                            ? 'bg-purple-50 border-purple-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedDownloadOption('time')}
-                      >
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <Calendar className={`h-3 w-3 ${selectedDownloadOption === 'time' ? 'text-purple-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedDownloadOption === 'time' ? 'text-purple-700' : 'text-gray-600'}`}>
-                              按时间
-                            </span>
-                          </div>
-                        </div>
-                        {selectedDownloadOption === 'time' && (
-                          <AlertDialog open={downloadTimeDialogOpen} onOpenChange={setDownloadTimeDialogOpen}>
-                            <Button
-                              size="sm"
-                              className="w-full h-7 text-xs bg-purple-600 hover:bg-purple-700"
-                              onClick={() => setDownloadTimeDialogOpen(true)}
-                              disabled={!!fileLoading}
-                            >
-                              {fileLoading === 'download-time' ? '执行中...' : '开始'}
-                            </Button>
-                            <AlertDialogContent>
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>获取最新文件或按时间区间下载</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  默认先补齐最近文件列表再下载；也可选择最近N天或自定义时间范围。
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <div className="space-y-3">
-                                <div className="text-xs text-gray-600">快速选择：最近N天</div>
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="number"
-                                    min={1}
-                                    value={quickLastDays}
-                                    onChange={(e) => setQuickLastDays(parseInt(e.target.value || '1'))}
-                                    className="h-7 text-xs w-24"
-                                  />
-                                  <span className="text-xs text-gray-500">天</span>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(3)}
-                                  >
-                                    3天
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(7)}
-                                  >
-                                    7天
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="outline"
-                                    className="h-7 text-xs"
-                                    onClick={() => setQuickLastDays(30)}
-                                  >
-                                    30天
-                                  </Button>
-                                </div>
-                                <div className="text-[10px] text-gray-400">或 自定义日期范围</div>
-                                <div className="flex items-center gap-2">
-                                  <Input
-                                    type="date"
-                                    value={rangeStartDate}
-                                    onChange={(e) => setRangeStartDate(e.target.value)}
-                                    className="h-7 text-xs"
-                                  />
-                                  <span className="text-xs text-gray-500">~</span>
-                                  <Input
-                                    type="date"
-                                    value={rangeEndDate}
-                                    onChange={(e) => setRangeEndDate(e.target.value)}
-                                    className="h-7 text-xs"
-                                  />
-                                </div>
-                              </div>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel onClick={(e) => { e.stopPropagation(); setDownloadTimeDialogOpen(false); }}>取消</AlertDialogCancel>
-                                <AlertDialogAction
-                                  onClick={() => handleDownloadByTime('latest')}
-                                  className="bg-purple-600 hover:bg-purple-700 focus:ring-purple-600"
-                                >
-                                  从最新开始
-                                </AlertDialogAction>
-                                <AlertDialogAction
-                                  onClick={() => handleDownloadByTime('range')}
-                                  className="bg-teal-600 hover:bg-teal-700 focus:ring-teal-600"
-                                >
-                                  按时间区间开始
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        )}
-                      </div>
-
-                      {/* 按热度下载 */}
-                      <div
-                        className={`border rounded-lg p-3 cursor-pointer transition-all ${
-                          selectedDownloadOption === 'count'
-                            ? 'bg-indigo-50 border-indigo-200'
-                            : 'border-gray-200 hover:bg-gray-50'
-                        }`}
-                        onClick={() => setSelectedDownloadOption('count')}
-                      >
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <TrendingUp className={`h-3 w-3 ${selectedDownloadOption === 'count' ? 'text-indigo-600' : 'text-gray-400'}`} />
-                            <span className={`text-xs font-medium ${selectedDownloadOption === 'count' ? 'text-indigo-700' : 'text-gray-600'}`}>
-                              按热度
-                            </span>
-                          </div>
-                        </div>
-                        {selectedDownloadOption === 'count' && (
-                          <Button
-                            size="sm"
-                            className="w-full h-7 text-xs bg-indigo-600 hover:bg-indigo-700"
-                            onClick={handleDownloadByCount}
-                            disabled={!!fileLoading}
-                          >
-                            {fileLoading === 'download-count' ? '执行中...' : '开始'}
-                          </Button>
-                        )}
-                      </div>
-
-                      {/* 下载间隔设置 */}
-                      <div className="border rounded-lg p-3 border-gray-200">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2">
-                            <Settings className="h-3 w-3 text-gray-400" />
-                            <span className="text-xs font-medium text-gray-600">
-                              下载间隔设置
-                            </span>
-                          </div>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-6 px-2 text-xs"
-                            onClick={() => setShowSettingsDialog(true)}
-                          >
-                            <Edit className="h-3 w-3 mr-1" />
-                            修改
-                          </Button>
-                        </div>
-                        <div className="mt-2 text-xs text-gray-500 space-y-1">
-                          <div>
-                            下载间隔: {downloadIntervalMin}-{downloadIntervalMax}秒 |
-                            长休眠: {Math.floor(longSleepIntervalMin/60)}-{Math.floor(longSleepIntervalMax/60)}分钟 |
-                            批次: {filesPerBatch}个文件
-                          </div>
-                          <div className="text-gray-400">
-                            {useRandomInterval ? '随机间隔模式' : `固定间隔模式 (取中间值: ${Math.round((downloadIntervalMin + downloadIntervalMax) / 2)}秒)`} -
-                            点击修改按钮可调整下载间隔和批次设置
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* 删除文件数据库 */}
-                      <div className="border rounded-lg p-3 cursor-pointer transition-all border-red-200 hover:bg-red-50">
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-2">
-                            <Trash2 className="h-3 w-3 text-red-400" />
-                            <span className="text-xs font-medium text-red-600">
-                              删除文件数据库
-                            </span>
-                          </div>
-                          <span className="text-xs text-gray-500">
-                            {localFileCount}/{groupInfo?.statistics?.files?.count || '?'}
-                          </span>
-                        </div>
+                      {hasLocalTopics ? (
                         <AlertDialog>
                           <AlertDialogTrigger asChild>
-                            <Button
-                              size="sm"
-                              variant="destructive"
-                              className="w-full h-7 text-xs"
-                              disabled={!!fileLoading}
-                            >
-                              {fileLoading === 'clear' ? '执行中...' : '删除数据库'}
+                            <Button className="h-10 w-full" disabled={taskActionDisabled || fetchingSingle}>
+                              <RefreshCw className={`h-4 w-4 ${crawlLoading === 'latest' ? 'animate-spin' : ''}`} />
+                              {crawlLoading === 'latest' ? '正在创建任务...' : '获取最新更新'}
                             </Button>
                           </AlertDialogTrigger>
                           <AlertDialogContent>
                             <AlertDialogHeader>
-                              <AlertDialogTitle className="text-red-600">确认删除文件数据库</AlertDialogTitle>
-                              <AlertDialogDescription className="text-red-700">
-                                ⚠️ 警告：此操作将删除当前群组的所有文件数据库！
-                                包括文件记录、下载状态等，此操作不可撤销。
+                              <AlertDialogTitle>确认获取最新更新</AlertDialogTitle>
+                              <AlertDialogDescription>从平台最新话题开始向后采集，直到与本地数据衔接。空库状态不会使用此按钮。</AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>取消</AlertDialogCancel>
+                              <AlertDialogAction onClick={handleCrawlLatest}>开始更新</AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      ) : (
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button className="h-10 w-full" disabled={taskActionDisabled || fetchingSingle}>
+                              <Archive className="h-4 w-4" />首次完整归档
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>确认首次完整归档</AlertDialogTitle>
+                              <AlertDialogDescription>{allCrawlDialogDescription}</AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>取消</AlertDialogCancel>
+                              <AlertDialogAction onClick={handleCrawlAll}>开始归档</AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      )}
+
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button variant="outline" className="mt-2 h-10 w-full" disabled={!hasLocalTopics || taskActionDisabled || fetchingSingle}>
+                            <Clock className="h-4 w-4" />继续采集更早历史
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>确认继续采集更早历史</AlertDialogTitle>
+                            <AlertDialogDescription>{allCrawlDialogDescription}</AlertDialogDescription>
+                          </AlertDialogHeader>
+                          <AlertDialogFooter>
+                            <AlertDialogCancel>取消</AlertDialogCancel>
+                            <AlertDialogAction onClick={handleCrawlAll}>继续采集</AlertDialogAction>
+                          </AlertDialogFooter>
+                        </AlertDialogContent>
+                      </AlertDialog>
+                    </div>
+
+                    <details className="group rounded-lg border border-slate-200 bg-slate-50/60 open:bg-white">
+                      <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-xs font-medium text-slate-700">
+                        <span className="flex items-center gap-2"><ListFilter className="h-3.5 w-3.5" />更多采集方式</span>
+                        <ChevronDown className="h-3.5 w-3.5 transition-transform group-open:rotate-180" />
+                      </summary>
+                      <div className="space-y-3 border-t border-slate-200 p-3">
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled} onClick={() => setPagedCrawlMode('historical')}>
+                          <BookOpen className="h-4 w-4" />按页数采集
+                        </Button>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled} onClick={() => setLatestDialogOpen(true)}>
+                          <Calendar className="h-4 w-4" />按时间范围采集
+                        </Button>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled || !hasLocalTopics} onClick={() => void handleOpenGapDialog()}>
+                          <RotateCcw className="h-4 w-4" />检测并补采疑似断层
+                        </Button>
+                        <div className="border-t border-slate-200 pt-3">
+                          <label htmlFor="single-topic-id" className="mb-1.5 block text-xs font-medium text-slate-700">采集指定话题</label>
+                          <div className="flex gap-2">
+                            <Input id="single-topic-id" inputMode="numeric" placeholder="话题 ID" value={singleTopicId} onChange={(event) => setSingleTopicId(event.target.value)} className="h-8 text-xs" />
+                            <Button size="sm" onClick={() => void handleFetchSingleTopic()} disabled={fetchingSingle || !!crawlLoading}>{fetchingSingle ? '采集中' : '采集'}</Button>
+                          </div>
+                        </div>
+                      </div>
+                    </details>
+
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-2 text-xs font-medium text-slate-700"><Settings className="h-3.5 w-3.5" />采集频率设置</span>
+                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-blue-600" onClick={() => setCrawlSettingsOpen(true)}>配置</Button>
+                      </div>
+                      <p className="mt-1.5 text-xs text-slate-500">{crawlIntervalMin}–{crawlIntervalMax} 秒/请求 · 每 {crawlPagesPerBatch} 页长休眠</p>
+                    </div>
+
+                    <Dialog open={latestDialogOpen} onOpenChange={setLatestDialogOpen}>
+                      <DialogContent className="sm:max-w-[480px]">
+                        <DialogHeader>
+                          <DialogTitle>按时间范围采集</DialogTitle>
+                          <DialogDescription>选择最近一段时间，或指定自定义起止日期。</DialogDescription>
+                        </DialogHeader>
+                        <div className="space-y-4 py-2">
+                          <div className="space-y-2">
+                            <label className="text-xs font-medium text-slate-700" htmlFor="crawl-last-days">最近天数</label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Input id="crawl-last-days" type="number" min={1} value={quickLastDays} onChange={(event) => setQuickLastDays(Math.max(1, Number(event.target.value) || 1))} className="h-8 w-20 text-xs" />
+                              {[3, 7, 30].map((days) => <Button key={days} size="sm" variant="outline" onClick={() => setQuickLastDays(days)}>{days} 天</Button>)}
+                            </div>
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-xs font-medium text-slate-700">自定义日期范围</label>
+                            <div className="flex items-center gap-2">
+                              <Input aria-label="开始日期" type="date" value={rangeStartDate} onChange={(event) => setRangeStartDate(event.target.value)} className="h-8 text-xs" />
+                              <span className="text-slate-400">至</span>
+                              <Input aria-label="结束日期" type="date" value={rangeEndDate} onChange={(event) => setRangeEndDate(event.target.value)} className="h-8 text-xs" />
+                            </div>
+                          </div>
+                          <p className="text-xs text-slate-500">未填写自定义日期时，将按最近 {quickLastDays} 天采集。</p>
+                        </div>
+                        <DialogFooter>
+                          <Button variant="outline" onClick={() => setLatestDialogOpen(false)}>取消</Button>
+                          <Button onClick={() => void handleCrawlRange()} disabled={taskActionDisabled}>开始采集</Button>
+                        </DialogFooter>
+                      </DialogContent>
+                    </Dialog>
+                  </TabsContent>
+
+                      <Dialog open={gapDialogOpen} onOpenChange={setGapDialogOpen}>
+                        <DialogContent className="sm:max-w-2xl">
+                          <DialogHeader>
+                            <DialogTitle>检测并补采疑似断层</DialogTitle>
+                            <DialogDescription>仅分析本地相邻话题的时间空白，无法发现最新或最老边界之外的缺失。</DialogDescription>
+                          </DialogHeader>
+                          {gapCandidatesLoading ? (
+                            <div className="flex items-center gap-2 py-6 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />正在分析断层...</div>
+                          ) : !hasLocalTopics ? (
+                            <div className="py-2 text-sm text-slate-500">请先完成首次归档，再检测内部断层。</div>
+                          ) : gapCandidates.length === 0 ? (
+                            <div className="space-y-2 py-2">
+                              <div className="text-sm text-slate-700">暂未检测到明显断层（阈值：至少 72 小时）。</div>
+                              <div className="text-xs text-slate-500">低活跃社群可能没有明显空档，可使用“按时间范围采集”手动补采。</div>
+                            </div>
+                          ) : (
+                            <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
+                              {gapCandidates.map((gap) => (
+                                <button
+                                  key={gap.gap_index}
+                                  type="button"
+                                  className={`w-full rounded-lg border p-3 text-left transition-colors ${selectedGapIndex === gap.gap_index ? 'border-blue-300 bg-blue-50' : 'border-slate-200 hover:bg-slate-50'}`}
+                                  onClick={() => setSelectedGapIndex(gap.gap_index)}
+                                >
+                                  <div className="mb-1 flex items-center justify-between gap-3">
+                                    <span className="text-sm font-medium text-slate-900">疑似断层 #{gap.gap_index}</span>
+                                    <Badge variant={selectedGapIndex === gap.gap_index ? 'default' : 'outline'}>跨度 {formatGapDuration(gap)}</Badge>
+                                  </div>
+                                  <div className="text-xs text-slate-600">建议补抓：{formatDateTime(gap.suggested_start_time)} ~ {formatDateTime(gap.suggested_end_time)}</div>
+                                  <div className="mt-1 text-[11px] text-slate-500">相邻话题：{formatDateTime(gap.newer_topic_time)} / {formatDateTime(gap.older_topic_time)}</div>
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                          <DialogFooter>
+                            <Button variant="outline" onClick={() => setGapDialogOpen(false)}>取消</Button>
+                            <Button variant="outline" onClick={() => void loadGapCandidates()} disabled={gapCandidatesLoading}>重新检测</Button>
+                            <Button onClick={() => void handleFillGap()} disabled={gapCandidatesLoading || gapCandidates.length === 0 || selectedGapIndex == null}>开始补采</Button>
+                          </DialogFooter>
+                        </DialogContent>
+                      </Dialog>
+
+                  {/* 文件下载选项 */}
+                  <TabsContent value="download" className="mt-4 space-y-4">
+                    <div>
+                      <div className="mb-3 flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-slate-900">文件下载</h3>
+                        <Badge variant="outline" className="text-[10px]">按时间优先</Badge>
+                      </div>
+                      <div className="mb-4 grid grid-cols-2 gap-2">
+                        {[
+                          { label: '文件总数', value: fileStats?.download_stats.total_files ?? localFileCount },
+                          { label: '已下载', value: fileStats?.download_stats.downloaded ?? 0 },
+                          { label: '待下载', value: fileStats?.download_stats.pending ?? 0 },
+                          { label: '失败', value: fileStats?.download_stats.failed ?? 0 },
+                        ].map((item) => (
+                          <div key={item.label} className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                            <div className="text-[11px] text-slate-500">{item.label}</div>
+                            <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">{item.value}</div>
+                          </div>
+                        ))}
+                      </div>
+                      <Button className="h-10 w-full" disabled={taskActionDisabled} onClick={() => void handleDownloadByTime('latest')}>
+                        <Download className="h-4 w-4" />更新并下载文件
+                      </Button>
+                      <Button variant="outline" className="mt-2 h-10 w-full" disabled={taskActionDisabled} onClick={() => void startFileTask('continue', { collectMode: 'none', statusFilter: 'pending' })}>
+                        <Play className="h-4 w-4" />继续下载未完成
+                      </Button>
+                      <p className="mt-2 text-xs leading-5 text-slate-500">继续下载只处理本地待下载记录，不会重新拉取文件列表。</p>
+                    </div>
+
+                    <details className="group rounded-lg border border-slate-200 bg-slate-50/60 open:bg-white">
+                      <summary className="flex cursor-pointer list-none items-center justify-between px-3 py-2.5 text-xs font-medium text-slate-700">
+                        <span className="flex items-center gap-2"><ListFilter className="h-3.5 w-3.5" />更多下载方式</span>
+                        <ChevronDown className="h-3.5 w-3.5 transition-transform group-open:rotate-180" />
+                      </summary>
+                      <div className="space-y-3 border-t border-slate-200 p-3">
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled} onClick={() => setDownloadTimeDialogOpen(true)}>
+                          <Calendar className="h-4 w-4" />按时间范围下载
+                        </Button>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled} onClick={() => void startFileTask('download-count', { collectMode: 'none', statusFilter: 'pending', sortBy: 'download_count' })}>
+                          <TrendingUp className="h-4 w-4" />按下载量排序下载
+                        </Button>
+                        <div className="space-y-2 border-y border-slate-200 py-3">
+                          <div className="text-xs font-medium text-slate-700">更新文件列表</div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <Button variant="outline" size="sm" disabled={taskActionDisabled} onClick={() => void handleCollectFiles('latest')}>更新最新</Button>
+                            <Button variant="outline" size="sm" disabled={taskActionDisabled} onClick={() => void handleCollectFiles('incremental')}>增量更新</Button>
+                          </div>
+                        </div>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled} onClick={() => void startFileTask('retry', { collectMode: 'none', statusFilter: 'failed' })}>
+                          <RotateCcw className="h-4 w-4" />重试失败文件
+                        </Button>
+                        <div className="border-t border-slate-200 pt-3">
+                          <label htmlFor="single-file-ids" className="mb-1.5 block text-xs font-medium text-slate-700">下载指定文件</label>
+                          <textarea id="single-file-ids" value={singleFileIds} onChange={(event) => setSingleFileIds(event.target.value)} placeholder="文件 ID，多个用逗号或换行分隔" rows={2} className="w-full resize-y rounded-md border border-input bg-background px-2.5 py-2 text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+                          <Button size="sm" className="mt-2 w-full" disabled={taskActionDisabled} onClick={() => void handleDownloadSpecificFiles()}>下载指定文件</Button>
+                        </div>
+                      </div>
+                    </details>
+
+                    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                      <div className="flex items-center justify-between">
+                        <span className="flex items-center gap-2 text-xs font-medium text-slate-700"><Settings className="h-3.5 w-3.5" />下载频率设置</span>
+                        <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-blue-600" onClick={() => setShowSettingsDialog(true)}>配置</Button>
+                      </div>
+                      <p className="mt-1.5 text-xs text-slate-500">{useRandomInterval ? `${downloadIntervalMin}–${downloadIntervalMax}` : downloadInterval} 秒/文件 · 每 {filesPerBatch} 个长休眠</p>
+                    </div>
+
+                    <Dialog open={downloadTimeDialogOpen} onOpenChange={setDownloadTimeDialogOpen}>
+                      <DialogContent className="sm:max-w-[480px]">
+                        <DialogHeader>
+                          <DialogTitle>按时间范围下载</DialogTitle>
+                          <DialogDescription>先收集时间范围内的文件记录，再按时间从新到旧下载。</DialogDescription>
+                        </DialogHeader>
+                        <div className="space-y-4 py-2">
+                          <div className="space-y-2">
+                            <label className="text-xs font-medium text-slate-700" htmlFor="download-last-days">最近天数</label>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <Input id="download-last-days" type="number" min={1} value={quickLastDays} onChange={(event) => setQuickLastDays(Math.max(1, Number(event.target.value) || 1))} className="h-8 w-20 text-xs" />
+                              {[3, 7, 30].map((days) => <Button key={days} size="sm" variant="outline" onClick={() => setQuickLastDays(days)}>{days} 天</Button>)}
+                            </div>
+                          </div>
+                          <div className="space-y-2">
+                            <label className="text-xs font-medium text-slate-700">自定义日期范围</label>
+                            <div className="flex items-center gap-2">
+                              <Input aria-label="下载开始日期" type="date" value={rangeStartDate} onChange={(event) => setRangeStartDate(event.target.value)} className="h-8 text-xs" />
+                              <span className="text-slate-400">至</span>
+                              <Input aria-label="下载结束日期" type="date" value={rangeEndDate} onChange={(event) => setRangeEndDate(event.target.value)} className="h-8 text-xs" />
+                            </div>
+                          </div>
+                        </div>
+                        <DialogFooter>
+                          <Button variant="outline" onClick={() => setDownloadTimeDialogOpen(false)}>取消</Button>
+                          <Button onClick={() => void handleDownloadByTime('range')} disabled={taskActionDisabled}>开始下载</Button>
+                        </DialogFooter>
+                      </DialogContent>
+                    </Dialog>
+                  </TabsContent>
+
+                  <TabsContent value="resources" className="mt-4 space-y-4">
+                    <section>
+                      <div className="mb-3 flex items-center justify-between">
+                        <h3 className="text-sm font-semibold text-slate-900">图片管理</h3>
+                        <Badge variant="outline" className="text-[10px]">本地资源</Badge>
+                      </div>
+                      <div className="mb-3 grid grid-cols-2 gap-2">
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">缓存文件</div>
+                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">{imageCacheFiles}</div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
+                          <div className="text-[11px] text-slate-500">入库记录</div>
+                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">{imageBlobTotal}</div>
+                        </div>
+                      </div>
+                      <div className="space-y-2">
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled || resourceActionDisabled} onClick={() => void handleBackfillBlobs()}>
+                          <Database className="h-4 w-4" />立即补入库
+                        </Button>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled || resourceActionDisabled} onClick={() => void handleRetrySkippedBlobs()}>
+                          <RotateCcw className="h-4 w-4" />重试跳过图片
+                        </Button>
+                        <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled || resourceActionDisabled} onClick={() => void handleRepairPlaceholders()}>
+                          <FileImage className="h-4 w-4" />修复异常图片
+                        </Button>
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button variant="outline" size="sm" className="w-full justify-start" disabled={taskActionDisabled || resourceActionDisabled}>
+                              <Trash2 className="h-4 w-4" />清理图片缓存
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>清理当前群组的图片缓存？</AlertDialogTitle>
+                              <AlertDialogDescription>
+                                仅删除当前群组的图片磁盘缓存，数据库中的话题与已入库图片不受影响。缓存清理后，再次浏览图片时会重新下载。此操作不可撤销，不影响其他群组。
                               </AlertDialogDescription>
                             </AlertDialogHeader>
                             <AlertDialogFooter>
                               <AlertDialogCancel>取消</AlertDialogCancel>
-                              <AlertDialogAction
-                                onClick={handleClearFileDatabase}
-                                className="bg-red-600 hover:bg-red-700 focus:ring-red-600"
-                              >
-                                确认删除
-                              </AlertDialogAction>
+                              <AlertDialogAction onClick={() => void clearImageCache()}>确认清理</AlertDialogAction>
                             </AlertDialogFooter>
                           </AlertDialogContent>
                         </AlertDialog>
                       </div>
+                    </section>
 
+                    <section className="border-t border-slate-200 pt-4">
+                      <h3 className="mb-3 text-sm font-semibold text-slate-900">文件管理</h3>
+                      <div className="space-y-2">
+                        <Button variant="outline" size="sm" className="w-full justify-start" onClick={() => void handleOpenDownloadFolder()}>
+                          <FolderOpen className="h-4 w-4" />打开下载目录
+                        </Button>
+                        <AlertDialog>
+                          <AlertDialogTrigger asChild>
+                            <Button variant="outline" size="sm" className="w-full justify-start border-red-200 text-red-600 hover:bg-red-50 hover:text-red-700" disabled={taskActionDisabled || !!fileLoading}>
+                              <Trash2 className="h-4 w-4" />重置文件数据库
+                            </Button>
+                          </AlertDialogTrigger>
+                          <AlertDialogContent>
+                            <AlertDialogHeader>
+                              <AlertDialogTitle>重置当前群组的文件数据库？</AlertDialogTitle>
+                              <AlertDialogDescription>
+                                将删除当前群组的文件索引和下载状态，并清理对应图片缓存；已下载到磁盘的文件会保留，但下次需要重新索引。此操作不可撤销，不影响其他群组。运行中的任务会阻止重置。
+                              </AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>取消</AlertDialogCancel>
+                              <AlertDialogAction className="bg-red-600 hover:bg-red-700" onClick={() => void handleClearFileDatabase()}>确认重置</AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                      </div>
+                    </section>
 
-                    </div>
+                    <section className="rounded-lg border border-red-200 bg-red-50/50 p-3">
+                      <h3 className="text-sm font-semibold text-red-900">数据管理</h3>
+                      <p className="mt-1 text-xs leading-5 text-red-700/80">重置话题库不会删除已下载文件，但会移除本地浏览、收藏与打印基础数据。</p>
+                      <AlertDialog>
+                        <AlertDialogTrigger asChild>
+                          <Button variant="outline" size="sm" className="mt-3 w-full border-red-200 bg-white text-red-600 hover:bg-red-50 hover:text-red-700" disabled={taskActionDisabled}>
+                            <Trash2 className="h-4 w-4" />重置话题数据库
+                          </Button>
+                        </AlertDialogTrigger>
+                        <AlertDialogContent>
+                          <AlertDialogHeader>
+                            <AlertDialogTitle>重置当前群组的话题数据库？</AlertDialogTitle>
+                            <AlertDialogDescription>
+                                将删除当前群组的话题、评论、标签、本地收藏及对应图片缓存；已下载文件会保留。此操作不可撤销，不影响其他群组。运行中的任务会阻止重置。
+                              </AlertDialogDescription>
+                            </AlertDialogHeader>
+                            <AlertDialogFooter>
+                              <AlertDialogCancel>取消</AlertDialogCancel>
+                              <AlertDialogAction className="bg-red-600 hover:bg-red-700" onClick={() => void handleDeleteTopics()}>确认重置</AlertDialogAction>
+                            </AlertDialogFooter>
+                          </AlertDialogContent>
+                        </AlertDialog>
+                    </section>
+                    <Button variant="ghost" size="sm" className="w-full text-xs text-slate-500" onClick={() => void loadCacheInfo()}>
+                      <RefreshCw className="h-3.5 w-3.5" />刷新资源统计
+                    </Button>
                   </TabsContent>
                 </Tabs>
 
-
-
                 {/* 任务状态显示 */}
+                {hasActiveGroupTask && (
+                  <div className="mt-4 rounded-lg border border-blue-200 bg-blue-50 p-3 text-xs text-blue-800">
+                    当前群组已有运行中的任务，完成后可继续创建新任务。可在中间“任务日志”中查看进度。
+                  </div>
+                )}
                 {(crawlLoading || fileLoading) && (
                   <div className="mt-4 p-3 bg-blue-50 border border-blue-200 rounded-lg">
                     <div className="flex items-center gap-2 mb-1">
@@ -3984,12 +3620,15 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                       {crawlLoading === 'gap' && '正在补全断层区间...'}
                       {fileLoading === 'download-time' && '正在按时间顺序下载文件...'}
                       {fileLoading === 'download-count' && '正在按下载次数下载文件...'}
-                      {fileLoading === 'clear' && '正在删除文件数据库...'}
+                      {fileLoading === 'clear' && '正在重置文件数据库...'}
+                      {fileLoading === 'continue' && '正在继续下载本地待下载文件...'}
+                      {fileLoading === 'retry' && '正在重试失败文件...'}
+                      {fileLoading === 'download-specific' && '正在下载指定文件...'}
+                      {fileLoading === 'collect' && '正在更新文件列表...'}
                     </p>
                   </div>
                 )}
               </CardContent>
-            </ScrollArea>
           </Card>
         </div>
       </div>
@@ -4051,7 +3690,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setPagedCrawlMode(null)}>取消</Button>
-            <Button onClick={() => void handlePagedCrawl()} disabled={!!crawlLoading}>
+            <Button onClick={() => void handlePagedCrawl()} disabled={taskActionDisabled}>
               {crawlLoading ? '创建任务中...' : '创建任务'}
             </Button>
           </DialogFooter>
@@ -4076,7 +3715,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
           className="fixed inset-0 z-50 flex items-center justify-center bg-background/70 backdrop-blur-sm"
         >
           <div className="flex flex-col items-center gap-3 px-6 py-5 rounded-xl border border-border bg-card shadow-lg">
-            <Loader2 className="h-8 w-8 animate-spin text-amber-600" />
+            <Loader2 className="h-8 w-8 animate-spin text-primary" />
             <div className="text-sm font-medium text-foreground">
               正在打开「{columnsTitle || '专栏'}」
             </div>
@@ -4086,5 +3725,6 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       )}
 
       </div>
+    </ProductShell>
   );
 }

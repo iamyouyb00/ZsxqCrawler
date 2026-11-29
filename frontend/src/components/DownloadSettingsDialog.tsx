@@ -41,8 +41,8 @@ export default function DownloadSettingsDialog({
   filesPerBatch,
   onSettingsChange,
 }: DownloadSettingsDialogProps) {
-  const [localDownloadInterval, setLocalDownloadInterval] = useState<number | ''>(downloadInterval);
-  const [localLongSleepInterval, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
+  const [, setLocalDownloadInterval] = useState<number | ''>(downloadInterval);
+  const [, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
   const [localFilesPerBatch, setLocalFilesPerBatch] = useState<number | ''>(filesPerBatch);
 
   // 新增范围设置状态
@@ -54,10 +54,12 @@ export default function DownloadSettingsDialog({
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('fast');
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   // 当对话框打开时，从后端加载下载器设置
   useEffect(() => {
     if (!open) return;
+    setSaveError(null);
     setLocalDownloadInterval(downloadInterval);
     setLocalLongSleepInterval(longSleepInterval);
     setLocalFilesPerBatch(filesPerBatch);
@@ -105,7 +107,7 @@ export default function DownloadSettingsDialog({
     };
 
     setSaving(true);
-    let backendSaved = true;
+    setSaveError(null);
     try {
       await apiClient.updateDownloaderSettings({
         download_interval_min: finalDownloadIntervalMin,
@@ -115,18 +117,18 @@ export default function DownloadSettingsDialog({
         long_delay_max: finalLongSleepIntervalMax,
       });
     } catch (error) {
-      backendSaved = false;
-      console.warn('更新后端下载器设置失败:', error);
+      const message = error instanceof Error ? error.message : String(error);
+      console.error('更新后端下载器设置失败:', error);
+      setSaveError(`保存失败：${message}`);
+      toast.error(`保存下载设置失败：${message}`, { duration: 8000 });
+      return;
+    } finally {
+      setSaving(false);
     }
 
     onSettingsChange(settingsToSend);
-    if (backendSaved) {
-      toast.success('下载设置已保存到后端');
-    } else {
-      toast.warning('下载设置已应用到本次任务，但后端下载器尚未初始化，未能同步到运行实例');
-    }
+    toast.success('下载设置已保存到后端');
     onOpenChange(false);
-    setSaving(false);
   };
 
   const handleCancel = () => {
@@ -169,9 +171,9 @@ export default function DownloadSettingsDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-[500px]">
         <DialogHeader>
-          <DialogTitle>下载间隔设置</DialogTitle>
+          <DialogTitle>下载频率设置</DialogTitle>
           <DialogDescription>
-            调整文件下载的间隔时间和批次设置，以避免触发反爬虫机制。
+            设置文件下载间隔、长休眠触发数量与每批处理数量，降低触发平台限流的风险。
           </DialogDescription>
         </DialogHeader>
 
@@ -319,14 +321,14 @@ export default function DownloadSettingsDialog({
             </div>
             <p className="text-xs text-gray-500">
               {useRandomInterval
-                ? '达到批次大小后的随机长时间休眠范围'
-                : `达到批次大小后的固定长时间休眠 (取中间值: ${Math.round(((longSleepIntervalMin || 0) + (longSleepIntervalMax || 0)) / 2)}秒)`
+                ? '达到每批文件数量后的随机等待时间范围'
+                : `达到每批文件数量后的固定等待时间（${Math.round(((longSleepIntervalMin || 0) + (longSleepIntervalMax || 0)) / 2)} 秒）`
               }
             </p>
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="longDelayInterval">长休眠触发间隔（批次）</Label>
+            <Label htmlFor="longDelayInterval">额外长休眠间隔（批次）</Label>
             <Input
               id="longDelayInterval"
               type="number"
@@ -335,12 +337,12 @@ export default function DownloadSettingsDialog({
               value={longDelayInterval}
               onChange={(e) => setLongDelayInterval(Number(e.target.value) || 10)}
             />
-            <p className="text-xs text-gray-500">下载多少个批次后触发一次长休眠。</p>
+            <p className="text-xs text-gray-500">每完成多少个批次，额外触发一次长休眠；留空时使用默认值。</p>
           </div>
 
           {/* 批次大小 */}
           <div className="space-y-2">
-            <Label htmlFor="filesPerBatch">批次大小 (个文件)</Label>
+            <Label htmlFor="filesPerBatch">每批文件数量</Label>
             <Input
               id="filesPerBatch"
               type="number"
@@ -421,8 +423,12 @@ export default function DownloadSettingsDialog({
           </div>
         </div>
 
+        {saveError && (
+          <p role="alert" className="text-sm text-destructive">{saveError}</p>
+        )}
+
         <DialogFooter>
-          <Button type="button" variant="outline" onClick={handleCancel}>
+          <Button type="button" variant="outline" onClick={handleCancel} disabled={saving}>
             取消
           </Button>
           <Button type="button" onClick={() => void handleSave()} disabled={saving}>

@@ -2,7 +2,6 @@
 
 import Link from 'next/link';
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import { toast } from 'sonner';
 import { ArrowRight, CalendarClock, History, Loader2, RefreshCw, Timer } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -31,7 +30,6 @@ const QUICK_ACTIONS: Array<{
 ];
 
 export default function CollectionPage() {
-  const router = useRouter();
   const [groups, setGroups] = useState<Group[]>([]);
   const [selectedGroupId, setSelectedGroupId] = useState<string>('');
   const [loadingGroups, setLoadingGroups] = useState(true);

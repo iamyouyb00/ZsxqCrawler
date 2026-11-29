@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { toast } from 'sonner';
 import { History, Loader2, Pause, Play, Square } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -12,6 +12,7 @@ import { apiClient, Group, Task } from '@/lib/api';
 import { getTaskProgressView, getTaskStatusLabel, getTaskTypeLabel, type TaskProgressView } from '@/lib/task-utils';
 import IndeterminateProgress from '@/components/IndeterminateProgress';
 import TaskHistoryDialog from '@/components/TaskHistoryDialog';
+import { createSerialPoller } from '@/lib/serial-poller';
 
 interface TaskPanelProps {
   /** 变更该值可立即刷新任务列表（如刚创建了任务） */
@@ -55,48 +56,100 @@ export default function TaskPanel({ refreshSignal }: TaskPanelProps) {
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [actionTaskId, setActionTaskId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const mountedRef = useRef(true);
+  const tasksGenerationRef = useRef(0);
+  const actionGenerationRef = useRef(0);
+  const tasksInFlightRef = useRef<Promise<void> | null>(null);
+  const tasksControllerRef = useRef<AbortController | null>(null);
+  const tasksSignalRef = useRef<AbortSignal | null>(null);
 
-  useEffect(() => {
-    loadTasks();
-    apiClient.getGroups().then((res) => setGroups(res.groups || [])).catch(() => undefined);
+  const loadTasks = useCallback((showLoading: boolean = true, signal?: AbortSignal): Promise<void> => {
+    if (tasksInFlightRef.current && !tasksSignalRef.current?.aborted) return tasksInFlightRef.current;
+    const generation = ++tasksGenerationRef.current;
+    const controller = signal ? null : new AbortController();
+    const requestSignal = signal || controller!.signal;
+    tasksSignalRef.current = requestSignal;
+    if (controller) tasksControllerRef.current = controller;
+    const isCurrent = () => mountedRef.current
+      && !requestSignal.aborted
+      && generation === tasksGenerationRef.current;
+    const request = (async () => {
+      try {
+        if (showLoading) setLoading(true);
+        const data = await apiClient.getTasks({ signal: requestSignal, timeoutMs: 12_000 });
+        if (!isCurrent()) return;
+        setTasks([...data].sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+      } catch (error) {
+        if (isCurrent()) console.error('加载任务列表失败:', error);
+      } finally {
+        if (isCurrent() && showLoading) setLoading(false);
+      }
+    })().finally(() => {
+      if (tasksInFlightRef.current === request) tasksInFlightRef.current = null;
+      if (tasksSignalRef.current === requestSignal) tasksSignalRef.current = null;
+      if (controller && tasksControllerRef.current === controller) tasksControllerRef.current = null;
+    });
+    tasksInFlightRef.current = request;
+    return request;
   }, []);
 
   useEffect(() => {
-    if (!autoRefresh) return;
-    const interval = setInterval(() => loadTasks(false), 3000);
-    return () => clearInterval(interval);
-  }, [autoRefresh]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      tasksControllerRef.current?.abort();
+      tasksControllerRef.current = null;
+      tasksGenerationRef.current += 1;
+      actionGenerationRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void apiClient.getGroups({ signal: controller.signal, timeoutMs: 12_000 })
+      .then((res) => {
+        if (!controller.signal.aborted && mountedRef.current) setGroups(res.groups || []);
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => {
+    if (!autoRefresh) {
+      void loadTasks(true);
+      return;
+    }
+    const poller = createSerialPoller({
+      intervalMs: 3_000,
+      task: (signal) => loadTasks(false, signal),
+    });
+    poller.start();
+    return () => poller.stop();
+  }, [autoRefresh, loadTasks]);
 
   // 外部创建任务后立即刷新，无需等待下一次轮询
   useEffect(() => {
     if (!refreshSignal) return;
     void loadTasks(false);
-  }, [refreshSignal]);
-
-  const loadTasks = async (showLoading: boolean = true) => {
-    try {
-      if (showLoading) setLoading(true);
-      const data = await apiClient.getTasks();
-      setTasks(data.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
-    } catch (error) {
-      console.error('加载任务列表失败:', error);
-    } finally {
-      if (showLoading) setLoading(false);
-    }
-  };
+  }, [refreshSignal, loadTasks]);
 
   const runAction = async (taskId: string, action: 'pause' | 'resume' | 'stop') => {
+    const generation = ++actionGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === actionGenerationRef.current;
     setActionTaskId(taskId);
     try {
       if (action === 'pause') await apiClient.pauseTask(taskId);
       else if (action === 'resume') await apiClient.resumeTask(taskId);
       else await apiClient.stopTask(taskId);
-      toast.success(action === 'pause' ? '已请求暂停任务' : action === 'resume' ? '任务已继续' : '已请求停止任务');
+      if (!mountedRef.current) return;
+      if (isCurrent()) {
+        toast.success(action === 'pause' ? '已请求暂停任务' : action === 'resume' ? '任务已继续' : '已请求停止任务');
+      }
       await loadTasks(false);
     } catch (err) {
-      toast.error(`操作失败：${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) toast.error(`操作失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setActionTaskId(null);
+      if (isCurrent()) setActionTaskId(null);
     }
   };
 

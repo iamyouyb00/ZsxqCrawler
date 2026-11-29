@@ -1,35 +1,53 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Database } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import DataOperations from '@/components/DataOperations';
 import ProductShell from '@/components/ProductShell';
 import { apiClient, ExportProgress, Group } from '@/lib/api';
+import { createSerialPoller } from '@/lib/serial-poller';
 
 export default function DataPage() {
   const [groups, setGroups] = useState<Group[]>([]);
   const [progress, setProgress] = useState<ExportProgress | null>(null);
   const [dataDir, setDataDir] = useState('');
+  const groupsRequestRef = useRef<AbortController | null>(null);
 
   const loadGroups = useCallback(() => {
-    apiClient.getGroups().then((result) => setGroups(result.groups || [])).catch(() => undefined);
+    groupsRequestRef.current?.abort();
+    const controller = new AbortController();
+    groupsRequestRef.current = controller;
+    apiClient.getGroups({ signal: controller.signal, timeoutMs: 12_000 })
+      .then((result) => {
+        if (!controller.signal.aborted) setGroups(result.groups || []);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (groupsRequestRef.current === controller) groupsRequestRef.current = null;
+      });
   }, []);
 
   useEffect(() => {
     loadGroups();
-    const loadProgress = () => {
-      apiClient.getExportProgress().then(setProgress).catch(() => undefined);
-    };
-    loadProgress();
-    // 导出由 DataOperations 中触发，状态卡片需轮询才能实时反映进度
-    const progressTimer = window.setInterval(loadProgress, 3000);
+    const progressPoller = createSerialPoller({
+      intervalMs: 3_000,
+      task: async (signal) => {
+        const nextProgress = await apiClient.getExportProgress({ signal, timeoutMs: 12_000 });
+        if (!signal.aborted) setProgress(nextProgress);
+      },
+    });
+    progressPoller.start();
 
     const electronApi = (window as any).electron;
     if (typeof electronApi?.getDataDir === 'function') {
       electronApi.getDataDir().then((dir: string) => setDataDir(dir || '')).catch(() => undefined);
     }
-    return () => window.clearInterval(progressTimer);
+    return () => {
+      progressPoller.stop();
+      groupsRequestRef.current?.abort();
+      groupsRequestRef.current = null;
+    };
   }, [loadGroups]);
 
   const openDatabaseFolder = async () => {

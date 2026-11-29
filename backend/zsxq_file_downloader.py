@@ -13,7 +13,7 @@ import os
 import random
 import sys
 import time
-from typing import Dict, Optional, Any
+from typing import Dict, List, Optional, Any
 
 import requests
 
@@ -690,6 +690,7 @@ class ZSXQFileDownloader:
             return False
 
         response = None
+        part_path = file_path + ".part"
         try:
             # 下载文件
             self.log(f"   🚀 开始下载...")
@@ -722,7 +723,7 @@ class ZSXQFileDownloader:
                 total_size = int(response.headers.get('content-length', 0))
                 downloaded_size = 0
 
-                with open(file_path, 'wb') as f:
+                with open(part_path, 'wb') as f:
                     for chunk in response.iter_content(chunk_size=8192):
                         if chunk:
                             f.write(chunk)
@@ -743,11 +744,13 @@ class ZSXQFileDownloader:
                                 if total_size == 0:
                                     self.log(f"   📊 已下载: {downloaded_size:,} bytes")
 
-                # 验证文件大小
-                final_size = os.path.getsize(file_path)
-                if file_size > 0 and final_size != file_size:
-                    self.log(f"   ⚠️ 文件大小不匹配: 预期{file_size:,}, 实际{final_size:,}")
+                # 大小校验通过后才原子替换，停止/异常不会破坏已有完整文件。
+                final_size = os.path.getsize(part_path)
+                if (total_size > 0 and final_size != total_size) or (file_size > 0 and final_size != file_size):
+                    self.log(f"   ❌ 文件大小不匹配: API={file_size:,}, HTTP={total_size:,}, 实际={final_size:,}")
+                    return False
 
+                os.replace(part_path, file_path)
                 self.log(f"   ✅ 下载完成: {safe_filename}")
                 self.log(f"   💾 保存路径: {file_path}")
 
@@ -764,11 +767,16 @@ class ZSXQFileDownloader:
 
         except Exception as e:
             self.log(f"   ❌ 下载异常: {e}")
-            if os.path.exists(file_path):
-                os.remove(file_path)
-                self.log(f"   🗑️ 删除不完整文件")
+            if os.path.exists(part_path):
+                os.remove(part_path)
+                self.log(f"   🗑️ 删除不完整临时文件")
             return False
         finally:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except OSError:
+                    pass
             if response is not None:
                 response.close()
 
@@ -1335,12 +1343,20 @@ class ZSXQFileDownloader:
             self.log("🔄 改为全量收集")
             return self.collect_files_by_time()
 
-    def download_files_from_database(self, max_files: Optional[int] = None, status_filter: str = 'pending', **kwargs) -> Dict[str, int]:
-        """从完整数据库下载文件（使用file_id字段）"""
+    def download_files_from_database(
+        self,
+        max_files: Optional[int] = None,
+        status_filter: str = 'pending',
+        file_ids: Optional[List[str]] = None,
+        **kwargs,
+    ) -> Dict[str, int]:
+        """从完整数据库下载文件，状态与文件ID均使用参数化过滤。"""
         self.log(f"📥 开始从完整数据库下载文件...")
         if max_files:
             self.log(f"   🎯 下载限制: {max_files}个文件")
         self.log(f"   🔍 状态筛选: {status_filter}")
+        if file_ids is not None:
+            self.log(f"   🎯 文件ID筛选: {len(file_ids)}个")
         recent_days = kwargs.get('recent_days')
         if recent_days:
             self.log(f"   📅 时间筛选: 最近{recent_days}天")
@@ -1364,6 +1380,14 @@ class ZSXQFileDownloader:
         # 构建查询条件
         query_conditions = "download_status = ?"
         query_params = [status_filter]
+
+        if file_ids is not None:
+            if not file_ids:
+                query_conditions += " AND 0 = 1"
+            else:
+                placeholders = ', '.join('?' for _ in file_ids)
+                query_conditions += f" AND CAST(file_id AS TEXT) IN ({placeholders})"
+                query_params.extend(str(file_id) for file_id in file_ids)
 
         # 如果指定了recent_days，添加时间筛选条件
         if recent_days:

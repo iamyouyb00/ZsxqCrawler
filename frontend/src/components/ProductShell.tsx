@@ -147,7 +147,7 @@ export default function ProductShell({ title, description, actions, children }: 
               <h1 className="truncate text-lg font-semibold">{title}</h1>
               {description && <p className="mt-0.5 text-xs text-muted-foreground">{description}</p>}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex max-w-full flex-wrap items-center justify-end gap-2">
               {actions}
               <Link href="/license">
                 <Badge

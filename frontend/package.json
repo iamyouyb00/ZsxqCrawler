@@ -6,7 +6,9 @@
     "dev": "next dev -p 3060",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test",
+    "lint": "eslint ."
   },
   "dependencies": {
     "@babel/runtime": "^7.27.6",
@@ -22,7 +24,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^0.525.0",
-    "next": "15.3.5",
+    "next": "16.4.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "sonner": "^2.0.6",
@@ -30,15 +32,30 @@
     "yet-another-react-lightbox": "^3.24.0"
   },
   "devDependencies": {
-    "@eslint/eslintrc": "^3",
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
     "eslint": "^9",
-    "eslint-config-next": "15.3.5",
+    "eslint-config-next": "16.4.6",
     "tailwindcss": "^4",
     "tw-animate-css": "^1.3.5",
     "typescript": "^5"
+  },
+  "overrides": {
+    "tar": "7.5.24",
+    "@eslint/plugin-kit": "0.7.3",
+    "@humanfs/node": "0.17.0",
+    "ajv": "6.15.0",
+    "brace-expansion": "5.1.0",
+    "flatted": "3.4.4",
+    "js-yaml": "5.5.0",
+    "minimatch": "11.0.9",
+    "nanoid": "6.0.2",
+    "picomatch": "4.0.7",
+    "postcss": "8.5.34",
+    "postcss-selector-parser": "6.1.5",
+    "sharp": "0.35.6",
+    "source-map-js": "1.2.4"
   }
 }

@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { Loader2, Play, Plus, Trash2, Square } from 'lucide-react';
 
@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { createSerialPoller } from '@/lib/serial-poller';
 
 interface SchedulePanelProps {
   groups?: Group[];
@@ -37,33 +38,81 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
   const [saving, setSaving] = useState(false);
   const [runningNow, setRunningNow] = useState(false);
   const [skippingCurrent, setSkippingCurrent] = useState(false);
+  const mountedRef = useRef(true);
+  const settingsGenerationRef = useRef(0);
+  const statusGenerationRef = useRef(0);
+  const mutationGenerationRef = useRef(0);
+  const loadControllerRef = useRef<AbortController | null>(null);
+
+  const refreshStatus = useCallback(async () => {
+    const generation = ++statusGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === statusGenerationRef.current;
+    try {
+      const result = await apiClient.getScheduleSettings({ timeoutMs: 12_000 });
+      if (isCurrent()) setStatus(result.status);
+    } catch {
+      // 状态轮询失败时保留最近一次成功结果。
+    }
+  }, []);
 
   const load = useCallback(async () => {
+    loadControllerRef.current?.abort();
+    const controller = new AbortController();
+    loadControllerRef.current = controller;
+    const settingsGeneration = ++settingsGenerationRef.current;
+    const statusGeneration = ++statusGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && !controller.signal.aborted
+      && settingsGeneration === settingsGenerationRef.current;
     try {
-      const result = await apiClient.getScheduleSettings();
+      const result = await apiClient.getScheduleSettings({ signal: controller.signal, timeoutMs: 12_000 });
+      if (!isCurrent()) return;
       setSettings({ ...DEFAULT_SETTINGS, ...result.settings });
-      setStatus(result.status);
+      if (statusGeneration === statusGenerationRef.current) setStatus(result.status);
       if (!groupsProp) {
         try {
-          const groupData = await apiClient.getGroups();
-          setGroups(groupData.groups || []);
+          const groupData = await apiClient.getGroups({ signal: controller.signal, timeoutMs: 12_000 });
+          if (isCurrent()) setGroups(groupData.groups || []);
         } catch {
           // 群组列表加载失败不影响定时配置编辑
         }
       }
     } catch (err) {
-      toast.error(`加载定时配置失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) toast.error(`加载定时配置失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setLoading(false);
+      if (loadControllerRef.current === controller) loadControllerRef.current = null;
+      if (isCurrent()) setLoading(false);
     }
   }, [groupsProp]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void load();
-    const timer = window.setInterval(() => {
-      apiClient.getScheduleSettings().then((r) => setStatus(r.status)).catch(() => undefined);
-    }, 5000);
-    return () => window.clearInterval(timer);
+    const statusPoller = createSerialPoller({
+      intervalMs: 5_000,
+      runImmediately: false,
+      task: (signal) => {
+        if (loadControllerRef.current) return;
+        const generation = ++statusGenerationRef.current;
+        return apiClient.getScheduleSettings({ signal, timeoutMs: 12_000 })
+          .then((result) => {
+            if (!signal.aborted && mountedRef.current && generation === statusGenerationRef.current) {
+              setStatus(result.status);
+            }
+          })
+          .catch(() => undefined);
+      },
+    });
+    statusPoller.start();
+    return () => {
+      mountedRef.current = false;
+      statusPoller.stop();
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+      settingsGenerationRef.current += 1;
+      statusGenerationRef.current += 1;
+      mutationGenerationRef.current += 1;
+    };
   }, [load]);
 
   const updateWindow = (index: number, patch: Partial<{ start: string; end: string }>) => {
@@ -97,44 +146,64 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
         return;
       }
     }
+    const generation = ++mutationGenerationRef.current;
+    ++settingsGenerationRef.current;
+    ++statusGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === mutationGenerationRef.current;
     setSaving(true);
     try {
       const result = await apiClient.updateScheduleSettings(settings);
+      if (!isCurrent()) return;
       setSettings(result.settings);
-      const latest = await apiClient.getScheduleSettings();
+      const latest = await apiClient.getScheduleSettings({ timeoutMs: 12_000 });
+      if (!isCurrent()) return;
+      // 保存在途时可能已启动旧状态轮询，保存结果必须使这些响应失效。
+      ++statusGenerationRef.current;
       setStatus(latest.status);
       toast.success('定时配置已保存并立即生效');
     } catch (err) {
-      toast.error(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) toast.error(`保存失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setSaving(false);
+      if (isCurrent()) setSaving(false);
     }
   };
 
   const handleRunNow = async () => {
+    const generation = ++mutationGenerationRef.current;
+    ++statusGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === mutationGenerationRef.current;
     setRunningNow(true);
     try {
       const result = await apiClient.runScheduleNow();
+      if (!isCurrent()) return;
       toast.success(`定时任务已创建: ${result.task_id}`);
+      await refreshStatus();
     } catch (err) {
-      toast.error(`触发失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) toast.error(`触发失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setRunningNow(false);
+      if (isCurrent()) setRunningNow(false);
     }
   };
 
   const handleSkipCurrent = async () => {
+    const generation = ++mutationGenerationRef.current;
+    ++settingsGenerationRef.current;
+    ++statusGenerationRef.current;
+    const isCurrent = () => mountedRef.current && generation === mutationGenerationRef.current;
     setSkippingCurrent(true);
     try {
       const result = await apiClient.skipCurrentScheduleSession();
+      if (!isCurrent()) return;
       toast.success(result.message || '已停止本时段采集');
       await load();
     } catch (err) {
-      toast.error(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) toast.error(`停止失败: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setSkippingCurrent(false);
+      if (isCurrent()) setSkippingCurrent(false);
     }
   };
+
+  const mutationPending = saving || runningNow || skippingCurrent;
 
   if (loading) {
     return (
@@ -367,18 +436,18 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
           )}
 
           <div className="flex flex-wrap items-center gap-2 border-t border-border pt-4">
-            <Button onClick={() => void handleSave()} disabled={saving}>
+            <Button onClick={() => void handleSave()} disabled={mutationPending}>
               {saving ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : null}
               保存设置
             </Button>
-            <Button variant="outline" onClick={() => void handleRunNow()} disabled={runningNow}>
+            <Button variant="outline" onClick={() => void handleRunNow()} disabled={mutationPending}>
               {runningNow ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Play className="mr-1 h-4 w-4" />}
               立即执行一次
             </Button>
             <Button
               variant="destructive"
               onClick={() => void handleSkipCurrent()}
-              disabled={skippingCurrent || !status?.active_window || status?.session_skipped}
+              disabled={mutationPending || !status?.active_window || status?.session_skipped}
             >
               {skippingCurrent ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Square className="mr-1 h-4 w-4" />}
               停止本时段（当日）

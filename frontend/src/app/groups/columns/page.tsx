@@ -18,6 +18,7 @@ import { toast } from 'sonner';
 import ImageGallery from '@/components/ImageGallery';
 import TaskLogViewer from '@/components/TaskLogViewer';
 import { createSafeHtml } from '@/lib/zsxq-content-renderer';
+import { createSerialPoller } from '@/lib/serial-poller';
 
 export default function ColumnsPage() {
   return (
@@ -69,6 +70,49 @@ function ColumnsPageContent() {
   const selectedTopicIdRef = useRef<string | null>(null);
   const columnsRefreshInFlightRef = useRef(false);
   const topicsRefreshInFlightRef = useRef(false);
+  const pageGenerationRef = useRef(0);
+  const columnsGenerationRef = useRef(0);
+  const topicsGenerationRef = useRef(0);
+  const detailGenerationRef = useRef(0);
+  const commentsGenerationRef = useRef(0);
+  const mountedRef = useRef(true);
+  const columnsRequestRef = useRef<AbortController | null>(null);
+  const topicsRequestRef = useRef<AbortController | null>(null);
+  const detailRequestRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pageGenerationRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
+    const generation = ++pageGenerationRef.current;
+    columnsGenerationRef.current += 1;
+    topicsGenerationRef.current += 1;
+    detailGenerationRef.current += 1;
+    commentsGenerationRef.current += 1;
+    columnsRequestRef.current?.abort();
+    topicsRequestRef.current?.abort();
+    detailRequestRef.current?.abort();
+    selectedColumnIdRef.current = null;
+    selectedTopicIdRef.current = null;
+    setColumns([]);
+    setStats(null);
+    setSelectedColumn(null);
+    setColumnTopics([]);
+    setSelectedTopic(null);
+    void loadColumns();
+    return () => {
+      if (pageGenerationRef.current === generation) pageGenerationRef.current += 1;
+      columnsRequestRef.current?.abort();
+      topicsRequestRef.current?.abort();
+      detailRequestRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [groupId]);
 
   useEffect(() => {
     selectedColumnIdRef.current = selectedColumn?.column_id ?? null;
@@ -147,21 +191,29 @@ function ColumnsPageContent() {
     options: { silent?: boolean } = {}
   ) => {
     const { silent = false } = options;
+    detailRequestRef.current?.abort();
+    const controller = new AbortController();
+    detailRequestRef.current = controller;
+    const generation = ++detailGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && !controller.signal.aborted
+      && generation === detailGenerationRef.current;
     try {
-      if (!silent) {
-        setDetailLoading(true);
-      }
-      const detail = await apiClient.getColumnTopicDetail(groupId, topicId);
+      if (!silent) setDetailLoading(true);
+      const detail = await apiClient.getColumnTopicDetail(groupId, topicId, {
+        signal: controller.signal,
+        timeoutMs: 12_000,
+      });
+      if (!isCurrent()) return;
+      selectedTopicIdRef.current = detail.topic_id;
       setSelectedTopic(detail);
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('加载文章详情失败:', error);
-      if (!silent) {
-        toast.error('加载文章详情失败');
-      }
+      if (!silent) toast.error('加载文章详情失败');
     } finally {
-      if (!silent) {
-        setDetailLoading(false);
-      }
+      if (detailRequestRef.current === controller) detailRequestRef.current = null;
+      if (isCurrent() && !silent) setDetailLoading(false);
     }
   }, [groupId]);
 
@@ -171,11 +223,18 @@ function ColumnsPageContent() {
     options: { silent?: boolean; preserveSelection?: boolean } = {}
   ) => {
     const { silent = false, preserveSelection = false } = options;
-
+    // 先检查静默刷新锁，避免被跳过的请求递增 generation 后让旧请求永久占用锁。
     if (silent && topicsRefreshInFlightRef.current) {
       return;
     }
 
+    const controller = new AbortController();
+    topicsRequestRef.current?.abort();
+    topicsRequestRef.current = controller;
+    const generation = ++topicsGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && !controller.signal.aborted
+      && generation === topicsGenerationRef.current;
     topicsRefreshInFlightRef.current = true;
 
     try {
@@ -183,10 +242,16 @@ function ColumnsPageContent() {
         setTopicsLoading(true);
       }
       if (!preserveSelection) {
+        ++detailGenerationRef.current;
+        selectedTopicIdRef.current = null;
         setSelectedTopic(null);
       }
 
-      const data = await apiClient.getColumnTopics(groupId, columnId);
+      const data = await apiClient.getColumnTopics(groupId, columnId, {
+        signal: controller.signal,
+        timeoutMs: 12_000,
+      });
+      if (!isCurrent()) return;
       const nextTopics = data.topics || [];
       setColumnTopics(nextTopics);
 
@@ -209,15 +274,13 @@ function ColumnsPageContent() {
         }
       }
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('加载专栏文章列表失败:', error);
-      if (!silent) {
-        toast.error('加载文章列表失败');
-      }
+      if (!silent) toast.error('加载文章列表失败');
     } finally {
-      topicsRefreshInFlightRef.current = false;
-      if (!silent) {
-        setTopicsLoading(false);
-      }
+      if (generation === topicsGenerationRef.current) topicsRefreshInFlightRef.current = false;
+      if (topicsRequestRef.current === controller) topicsRequestRef.current = null;
+      if (isCurrent() && !silent) setTopicsLoading(false);
     }
   }, [groupId, loadTopicDetail, readSavedSelection]);
 
@@ -226,11 +289,18 @@ function ColumnsPageContent() {
     options: { silent?: boolean; preserveSelection?: boolean } = {}
   ) => {
     const { silent = false, preserveSelection = false } = options;
-
-    if (columnsRefreshInFlightRef.current) {
+    // 群组切换后的非静默加载必须能取代旧请求，否则旧 finally 无法解除新群组的锁。
+    if (silent && columnsRefreshInFlightRef.current) {
       return;
     }
 
+    const controller = new AbortController();
+    columnsRequestRef.current?.abort();
+    columnsRequestRef.current = controller;
+    const generation = ++columnsGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && !controller.signal.aborted
+      && generation === columnsGenerationRef.current;
     columnsRefreshInFlightRef.current = true;
 
     try {
@@ -238,7 +308,11 @@ function ColumnsPageContent() {
         setLoading(true);
       }
 
-      const data = await apiClient.getGroupColumns(groupId);
+      const data = await apiClient.getGroupColumns(groupId, {
+        signal: controller.signal,
+        timeoutMs: 12_000,
+      });
+      if (!isCurrent()) return;
       const nextColumns = data.columns || [];
       setColumns(nextColumns);
       setStats(data.stats);
@@ -271,25 +345,29 @@ function ColumnsPageContent() {
         preserveSelection: preserveSelection && Boolean(preferredColumn),
       });
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('加载专栏目录失败:', error);
-      if (!silent) {
-        toast.error('加载专栏目录失败');
-      }
+      if (!silent) toast.error('加载专栏目录失败');
     } finally {
-      columnsRefreshInFlightRef.current = false;
-      if (!silent) {
-        setLoading(false);
-      }
+      if (generation === columnsGenerationRef.current) columnsRefreshInFlightRef.current = false;
+      if (columnsRequestRef.current === controller) columnsRequestRef.current = null;
+      if (isCurrent() && !silent) setLoading(false);
     }
   }, [groupId, loadColumnTopics, readSavedSelection]);
 
   // 获取完整评论
   const handleFetchMoreComments = async () => {
     if (!selectedTopic) return;
+    const topicId = selectedTopic.topic_id;
+    const generation = ++commentsGenerationRef.current;
+    const isCurrent = () => mountedRef.current
+      && generation === commentsGenerationRef.current
+      && selectedTopicIdRef.current === topicId;
 
     try {
       setLoadingComments(true);
-      const result = await apiClient.getColumnTopicFullComments(groupId, selectedTopic.topic_id);
+      const result = await apiClient.getColumnTopicFullComments(groupId, topicId);
+      if (!isCurrent()) return;
       if (result.success && result.comments) {
         // 更新当前选中文章的评论
         setSelectedTopic(prev => prev ? {
@@ -299,10 +377,11 @@ function ColumnsPageContent() {
         toast.success(`已获取 ${result.total} 条评论`);
       }
     } catch (error) {
+      if (!isCurrent()) return;
       console.error('获取完整评论失败:', error);
       toast.error('获取完整评论失败');
     } finally {
-      setLoadingComments(false);
+      if (generation === commentsGenerationRef.current) setLoadingComments(false);
     }
   };
 
@@ -366,6 +445,7 @@ function ColumnsPageContent() {
 
   // 选择专栏
   const handleSelectColumn = async (column: ColumnInfo) => {
+    selectedColumnIdRef.current = column.column_id;
     setSelectedColumn(column);
     saveSelection(column.column_id);
     await loadColumnTopics(column.column_id);
@@ -374,6 +454,7 @@ function ColumnsPageContent() {
   // 选择文章
   const handleSelectTopic = async (topic: ColumnTopic) => {
     if (topic.has_detail) {
+      selectedTopicIdRef.current = topic.topic_id;
       if (selectedColumn) saveSelection(selectedColumn.column_id, topic.topic_id);
       await loadTopicDetail(topic.topic_id);
     } else {
@@ -418,51 +499,31 @@ function ColumnsPageContent() {
   };
 
   useEffect(() => {
-    loadColumns();
-  }, [loadColumns]);
-
-  useEffect(() => {
     if (!fetchingColumns && !currentTaskId) {
       return;
     }
 
-    let stopped = false;
-
-    const refreshColumnsNaturally = async () => {
-      if (stopped || document.visibilityState !== 'visible') {
-        return;
-      }
-
-      await loadColumns({
-        silent: true,
-        preserveSelection: true,
-      });
-
-      if (currentTaskId) {
+    const poller = createSerialPoller({
+      intervalMs: 3_000,
+      task: async (signal) => {
+        if (signal.aborted || document.visibilityState !== 'visible') return;
+        await loadColumns({ silent: true, preserveSelection: true });
+        if (!currentTaskId || signal.aborted) return;
         try {
-          const task = await apiClient.getTask(currentTaskId);
-          if (['completed', 'failed', 'cancelled'].includes(task.status)) {
+          const task = await apiClient.getTask(currentTaskId, { signal, timeoutMs: 12_000 });
+          if (signal.aborted) return;
+          if (['completed', 'failed', 'cancelled', 'unknown'].includes(task.status)) {
             setFetchingColumns(false);
             setCurrentTaskId(null);
-            await loadColumns({
-              silent: true,
-              preserveSelection: true,
-            });
+            await loadColumns({ silent: true, preserveSelection: true });
           }
         } catch (error) {
-          console.warn('检查专栏采集任务状态失败:', error);
+          if (!signal.aborted) console.warn('检查专栏采集任务状态失败:', error);
         }
-      }
-    };
-
-    const firstRefreshTimer = window.setTimeout(refreshColumnsNaturally, 1000);
-    const intervalId = window.setInterval(refreshColumnsNaturally, 3000);
-
-    return () => {
-      stopped = true;
-      window.clearTimeout(firstRefreshTimer);
-      window.clearInterval(intervalId);
-    };
+      },
+    });
+    poller.start();
+    return () => poller.stop();
   }, [currentTaskId, fetchingColumns, loadColumns]);
 
   // 渲染导航栏内的紧凑统计信息

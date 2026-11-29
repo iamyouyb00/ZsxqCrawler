@@ -4,8 +4,14 @@
   "description": "知识星球数据采集器 - 桌面应用",
   "author": "ZsxqCrawler",
   "main": "electron/main.js",
+  "engines": {
+    "node": ">=22.12.0"
+  },
   "scripts": {
     "dev": "electron .",
+    "test": "node --test electron/*.test.js scripts/*.test.js",
+    "verify": "node --check electron/main.js && node --check electron/preload.js && node --check electron/data-migration.js && node --check electron/security.js && node --check scripts/patch-nsis.js && node --check scripts/prepare-ffmpeg.js && node --check scripts/release-gate.js && npm test",
+    "release:check": "node scripts/release-gate.js",
     "build:backend": "bash scripts/build-backend.sh",
     "build:frontend": "bash scripts/build-frontend.sh",
     "build": "bash scripts/build-all.sh",
@@ -14,11 +20,19 @@
     "build:win": "scripts\\build.bat",
     "dist:win": "scripts\\build.bat",
     "dist:win:portable": "scripts\\build-portable.bat",
-    "dist:mac": "electron-builder --mac",
-    "dist:linux": "electron-builder --linux"
+    "dist:mac": "npm run build",
+    "dist:linux": "npm run build"
   },
   "devDependencies": {
-    "electron": "^30.0.0",
-    "electron-builder": "^24.13.3"
+    "electron": "45.5.0",
+    "electron-builder": "26.18.0"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "minimatch": "11.0.9",
+      "@electron/universal": {
+        "minimatch": "11.0.9"
+      }
+    }
   }
 }

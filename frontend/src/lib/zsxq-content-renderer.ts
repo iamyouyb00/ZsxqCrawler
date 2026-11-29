@@ -1,202 +1,306 @@
 /**
- * 知识星球内容渲染工具
- * 处理知识星球特殊标签格式的解析和渲染
+ * 知识星球内容渲染工具。
+ *
+ * 安全边界：输入中的普通 HTML 一律按文本转义，只有白名单 <e .../> 标签会被
+ * 解析为受控 HTML。所有解码后的文本与 URL 都必须重新转义/校验后才能输出。
  */
 
-/**
- * 解码URL编码的字符串
- */
+const ZSXQ_ELEMENT_PATTERN = /<e(?=\s)((?:[^>"']|"[^"]*"|'[^']*')*)\/>/gi;
+const ATTRIBUTE_PATTERN = /([^\s=]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+const HTML_ESCAPE_MAP: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+};
+
+type TextStyleElement = {
+  kind: 'text-style';
+  tag: 'strong' | 'em' | 'del' | 'u';
+  text: string;
+};
+
+type HashtagElement = {
+  kind: 'hashtag';
+  text: string;
+  href: string;
+};
+
+type MentionElement = {
+  kind: 'mention';
+  text: string;
+};
+
+type LinkElement = {
+  kind: 'link';
+  text: string;
+  href: string;
+  isZsxqLink: boolean;
+};
+
+type ContentElement = TextStyleElement | HashtagElement | MentionElement | LinkElement;
+
+type ContentToken =
+  | { kind: 'text'; value: string }
+  | { kind: 'element'; element: ContentElement };
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => HTML_ESCAPE_MAP[character]);
+}
+
 function decodeTitle(encodedTitle: string): string {
   try {
     return decodeURIComponent(encodedTitle);
-  } catch (error) {
-    console.warn('解码失败:', encodedTitle, error);
+  } catch {
     return encodedTitle;
   }
 }
 
+function parseAttributes(source: string): Map<string, string> | null {
+  const attributes = new Map<string, string>();
+  const pattern = new RegExp(ATTRIBUTE_PATTERN.source, 'g');
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(source)) !== null) {
+    if (source.slice(cursor, match.index).trim() !== '') {
+      return null;
+    }
+
+    const name = match[1].toLowerCase();
+    if (attributes.has(name)) {
+      return null;
+    }
+
+    attributes.set(name, match[2] ?? match[3] ?? '');
+    cursor = pattern.lastIndex;
+  }
+
+  if (source.slice(cursor).trim() !== '') {
+    return null;
+  }
+
+  return attributes;
+}
+
+function hasOnlyAttributes(attributes: Map<string, string>, allowed: string[]): boolean {
+  if (attributes.size !== allowed.length) {
+    return false;
+  }
+  return allowed.every((name) => attributes.has(name));
+}
+
+function parseHttpUrl(value: string): URL | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'http:' || url.protocol === 'https:' ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function isZsxqHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === 'zsxq.com' || normalized.endsWith('.zsxq.com');
+}
+
+function createContentElement(attributes: Map<string, string>): ContentElement | null {
+  const type = attributes.get('type');
+
+  switch (type) {
+    case 'text_bold':
+    case 'text_italic':
+    case 'text_strikethrough':
+    case 'text_underline': {
+      if (!hasOnlyAttributes(attributes, ['type', 'title'])) {
+        return null;
+      }
+      const tag = {
+        text_bold: 'strong',
+        text_italic: 'em',
+        text_strikethrough: 'del',
+        text_underline: 'u',
+      } as const;
+      return {
+        kind: 'text-style',
+        tag: tag[type],
+        text: decodeTitle(attributes.get('title') ?? ''),
+      };
+    }
+
+    case 'hashtag': {
+      if (!hasOnlyAttributes(attributes, ['type', 'hid', 'title'])) {
+        return null;
+      }
+      const cleanTitle = decodeTitle(attributes.get('title') ?? '').replace(/^#+|#+$/g, '');
+      const hid = decodeTitle(attributes.get('hid') ?? '');
+      const href = `https://wx.zsxq.com/tags/${encodeURIComponent(cleanTitle)}/${encodeURIComponent(hid)}`;
+      const parsedUrl = parseHttpUrl(href);
+      if (!parsedUrl) {
+        return null;
+      }
+      return {
+        kind: 'hashtag',
+        text: `\n#${cleanTitle}`,
+        href: parsedUrl.href,
+      };
+    }
+
+    case 'mention': {
+      if (!hasOnlyAttributes(attributes, ['type', 'uid', 'title'])) {
+        return null;
+      }
+      const cleanTitle = decodeTitle(attributes.get('title') ?? '').replace(/^@+/, '');
+      return {
+        kind: 'mention',
+        text: `\n@${cleanTitle}`,
+      };
+    }
+
+    case 'web_url':
+    case 'web': {
+      if (!hasOnlyAttributes(attributes, ['type', 'href', 'title'])) {
+        return null;
+      }
+      const parsedUrl = parseHttpUrl(decodeTitle(attributes.get('href') ?? ''));
+      if (!parsedUrl) {
+        return null;
+      }
+      return {
+        kind: 'link',
+        text: decodeTitle(attributes.get('title') ?? ''),
+        href: parsedUrl.href,
+        isZsxqLink: isZsxqHostname(parsedUrl.hostname),
+      };
+    }
+
+    default:
+      return null;
+  }
+}
+
+function tokenizeContent(content: string): ContentToken[] {
+  const tokens: ContentToken[] = [];
+  const pattern = new RegExp(ZSXQ_ELEMENT_PATTERN.source, 'gi');
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = pattern.exec(content)) !== null) {
+    if (match.index > cursor) {
+      tokens.push({ kind: 'text', value: content.slice(cursor, match.index) });
+    }
+
+    const attributes = parseAttributes(match[1]);
+    const element = attributes ? createContentElement(attributes) : null;
+    if (element) {
+      tokens.push({ kind: 'element', element });
+    } else {
+      // 无法解析或不在白名单内的 <e> 标签也按普通文本显示，不能局部拼接原始 HTML。
+      tokens.push({ kind: 'text', value: match[0] });
+    }
+    cursor = pattern.lastIndex;
+  }
+
+  if (cursor < content.length) {
+    tokens.push({ kind: 'text', value: content.slice(cursor) });
+  }
+
+  return tokens;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function renderTextToken(value: string, searchTerm?: string): string {
+  if (!searchTerm) {
+    return escapeHtml(value);
+  }
+
+  const regex = new RegExp(`(${escapeRegExp(searchTerm)})`, 'gi');
+  return value
+    .split(regex)
+    .map((part, index) => {
+      const escapedPart = escapeHtml(part);
+      return index % 2 === 1
+        ? `<mark style="background-color: #fef08a; color: #000; padding: 0 2px; border-radius: 2px;">${escapedPart}</mark>`
+        : escapedPart;
+    })
+    .join('');
+}
+
+function renderLinkIcon(isZsxqLink: boolean): string {
+  if (isZsxqLink) {
+    return '<img src="https://zsxq.com/assets/img/zsxq_logo@2x.png" alt="知识星球" style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle; filter: brightness(0) saturate(100%) invert(47%) sepia(69%) saturate(959%) hue-rotate(121deg) brightness(98%) contrast(86%);" />';
+  }
+
+  return '<svg style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>';
+}
+
+function renderElement(
+  element: ContentElement,
+  renderText: (value: string) => string = escapeHtml,
+): string {
+  switch (element.kind) {
+    case 'text-style':
+      return `<${element.tag}>${renderText(element.text)}</${element.tag}>`;
+    case 'hashtag':
+      return `<br><a href="${escapeHtml(element.href)}" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:text-blue-800 font-medium no-underline transition-colors">#${renderText(element.text.slice(2))}</a>`;
+    case 'mention':
+      return `<br><span class="text-green-600 font-medium">@${renderText(element.text.slice(2))}</span>`;
+    case 'link':
+      return `<span style="display: inline-flex; align-items: center; vertical-align: middle;"><a href="${escapeHtml(element.href)}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; text-decoration: none; color: #2563eb;">${renderLinkIcon(element.isZsxqLink)}<span style="vertical-align: middle;">${renderText(element.text)}</span></a></span>`;
+  }
+}
+
 /**
- * 渲染知识星球内容中的特殊标签
+ * 渲染知识星球内容。普通文本始终转义，搜索高亮只作用于文本 token。
  */
-export function renderZsxqContent(content: string): string {
+export function renderZsxqContent(content: string, searchTerm?: string): string {
   if (!content) return '';
 
-  let renderedContent = content;
-
-  // 处理粗体文本标签 <e type="text_bold" title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="text_bold"\s+title="([^"]+)"\s*\/>/g,
-    (match, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      return `<strong>${decodedTitle}</strong>`;
-    }
-  );
-
-  // 处理话题标签 <e type="hashtag" hid="..." title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="hashtag"\s+hid="([^"]+)"\s+title="([^"]+)"\s*\/>/g,
-    (match, hid, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      // 移除标题中的 # 符号，因为我们会在显示时添加
-      const cleanTitle = decodedTitle.replace(/^#|#$/g, '');
-      const encodedCleanTitle = encodeURIComponent(cleanTitle);
-      
-      return `<br><a href="https://wx.zsxq.com/tags/${encodedCleanTitle}/${hid}" target="_blank" rel="noopener noreferrer" class="text-blue-600 hover:text-blue-800 font-medium no-underline transition-colors">#${cleanTitle}</a>`;
-    }
-  );
-
-  // 处理斜体文本标签 <e type="text_italic" title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="text_italic"\s+title="([^"]+)"\s*\/>/g,
-    (match, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      return `<em>${decodedTitle}</em>`;
-    }
-  );
-
-  // 处理删除线文本标签 <e type="text_strikethrough" title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="text_strikethrough"\s+title="([^"]+)"\s*\/>/g,
-    (match, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      return `<del>${decodedTitle}</del>`;
-    }
-  );
-
-  // 处理下划线文本标签 <e type="text_underline" title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="text_underline"\s+title="([^"]+)"\s*\/>/g,
-    (match, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      return `<u>${decodedTitle}</u>`;
-    }
-  );
-
-  // 处理链接标签 <e type="web_url" href="..." title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="web_url"\s+href="([^"]+)"\s+title="([^"]+)"\s*\/>/g,
-    (match, href, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      const decodedHref = decodeTitle(href);
-
-      // 判断是否为知识星球链接
-      const isZsxqLink = decodedHref.includes('t.zsxq.com') || decodedHref.includes('zsxq.com');
-      const linkIcon = isZsxqLink
-        ? `<img src="https://zsxq.com/assets/img/zsxq_logo@2x.png" alt="知识星球" style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle; filter: brightness(0) saturate(100%) invert(47%) sepia(69%) saturate(959%) hue-rotate(121deg) brightness(98%) contrast(86%);" />`
-        : `<svg style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>`;
-
-      return `<span style="display: inline-flex; align-items: center; vertical-align: middle;"><a href="${decodedHref}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; text-decoration: none; color: #2563eb;">${linkIcon}<span style="vertical-align: middle;">${decodedTitle}</span></a></span>`;
-    }
-  );
-
-  // 处理web链接标签 <e type="web" href="..." title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="web"\s+href="([^"]+)"\s+title="([^"]+)"\s*\/>/g,
-    (match, href, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      const decodedHref = decodeTitle(href);
-
-      // 判断是否为知识星球链接
-      const isZsxqLink = decodedHref.includes('t.zsxq.com') || decodedHref.includes('zsxq.com');
-      const linkIcon = isZsxqLink
-        ? `<img src="https://zsxq.com/assets/img/zsxq_logo@2x.png" alt="知识星球" style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle; filter: brightness(0) saturate(100%) invert(47%) sepia(69%) saturate(959%) hue-rotate(121deg) brightness(98%) contrast(86%);" />`
-        : `<svg style="display: inline-block; width: 16px; height: 16px; margin-right: 4px; vertical-align: middle;" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14"></path></svg>`;
-
-      return `<span style="display: inline-flex; align-items: center; vertical-align: middle;"><a href="${decodedHref}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; text-decoration: none; color: #2563eb;">${linkIcon}<span style="vertical-align: middle;">${decodedTitle}</span></a></span>`;
-    }
-  );
-
-  // 处理用户提及标签 <e type="mention" uid="..." title="..." />
-  renderedContent = renderedContent.replace(
-    /<e\s+type="mention"\s+uid="([^"]+)"\s+title="([^"]+)"\s*\/>/g,
-    (match, uid, encodedTitle) => {
-      const decodedTitle = decodeTitle(encodedTitle);
-      // 移除标题中已有的@符号，避免重复显示
-      const cleanTitle = decodedTitle.replace(/^@+/, '');
-
-      return `<br><span class="text-green-600 font-medium">@${cleanTitle}</span>`;
-    }
-  );
-
-  return renderedContent;
+  return tokenizeContent(content)
+    .map((token) => token.kind === 'text'
+      ? renderTextToken(token.value, searchTerm)
+      : renderElement(token.element, (value) => renderTextToken(value, searchTerm)))
+    .join('');
 }
 
 /**
  * 把 HTML 中残留的 `\n` 显式替换为 `<br/>`，并归一连续多余的 `<br/>`。
- *
- * 背景：知识星球 API 返回的 `talk.text / question.text / answer.text / comment.text`
- * 用 `\n` 表示换行；之前依赖父元素 `whitespace-pre-wrap` 让 `\n` 渲染为换行，
- * 但许多评论/专栏渲染点没有这个 class，导致换行被默认 `white-space: normal`
- * 折叠成空格、内容"全挤在一起"。在 HTML 出口直接把 `\n` 转 `<br/>` 可以
- * 在结构层面保证换行，与是否设置 `whitespace-pre-wrap` 解耦。
- *
- * 同时把 hashtag / mention 标签替换时人为插入的前导 `<br>` 与原文 `\n` 合并造成的
- * 连续多个 `<br>` 折叠为最多两个（即最多保留一个空行），避免视觉上过度堆叠。
  */
 function normalizeLineBreaks(html: string): string {
   if (!html) return html;
-  // 1) 统一换行符
   let out = html.replace(/\r\n?/g, '\n');
-  // 2) `\n` -> `<br/>`
   out = out.replace(/\n/g, '<br/>');
-  // 3) 折叠连续的 <br> 序列：3 个及以上压缩为 2 个（保留一个空行）
   out = out.replace(/(?:<br\s*\/?\s*>\s*){3,}/gi, '<br/><br/>');
   return out;
 }
 
-/**
- * 为React组件提供的安全HTML渲染
- */
+/** 为 React 组件提供安全 HTML。 */
 export function createSafeHtml(content: string) {
-  const renderedContent = renderZsxqContent(content);
-  return { __html: normalizeLineBreaks(renderedContent) };
+  return { __html: normalizeLineBreaks(renderZsxqContent(content)) };
 }
 
-/**
- * 提取内容中的纯文本（移除所有HTML标签）
- */
+/** 提取最终展示的纯文本，保留换行信息。 */
 export function extractPlainText(content: string): string {
   if (!content) return '';
 
-  // 先渲染特殊标签
-  const renderedContent = renderZsxqContent(content);
-
-  // 把 <br>、</p> 还原为 \n，再剥离其他 HTML 标签——保留行数信息，
-  // 让上层的 split('\n').length 行数检测继续工作。
-  const withNewlines = renderedContent
-    .replace(/<br\s*\/?\s*>/gi, '\n')
-    .replace(/<\/p\s*>/gi, '\n');
-  return withNewlines.replace(/<[^>]*>/g, '').trim();
+  return tokenizeContent(content)
+    .map((token) => token.kind === 'text' ? token.value : token.element.text)
+    .join('')
+    .replace(/\r\n?/g, '\n')
+    .trim();
 }
 
-/**
- * 在文本中高亮搜索关键词
- */
+/** 高亮普通文本；输入永远按文本处理，不会解析或破坏 HTML 标签。 */
 export function highlightSearchTerm(content: string, searchTerm: string): string {
-  if (!content || !searchTerm) return content;
-
-  // 转义搜索词中的特殊字符
-  const escapedSearchTerm = searchTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-  // 创建正则表达式，忽略大小写
-  const regex = new RegExp(`(${escapedSearchTerm})`, 'gi');
-
-  // 替换匹配的文本，添加黄色高亮样式
-  return content.replace(regex, '<mark style="background-color: #fef08a; color: #000; padding: 0 2px; border-radius: 2px;">$1</mark>');
+  if (!content || !searchTerm) return escapeHtml(content);
+  return renderTextToken(content, searchTerm);
 }
 
-/**
- * 为React组件提供的安全HTML渲染（带搜索高亮）
- */
+/** 为 React 组件提供带搜索高亮的安全 HTML。 */
 export function createSafeHtmlWithHighlight(content: string, searchTerm?: string) {
-  let renderedContent = renderZsxqContent(content);
-
-  // 如果有搜索词，添加高亮
-  if (searchTerm) {
-    renderedContent = highlightSearchTerm(renderedContent, searchTerm);
-  }
-
-  return { __html: normalizeLineBreaks(renderedContent) };
+  return { __html: normalizeLineBreaks(renderZsxqContent(content, searchTerm)) };
 }
-
-

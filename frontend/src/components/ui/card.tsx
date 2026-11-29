@@ -7,8 +7,8 @@ function Card({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card"
       className={cn(
-        // Claude 风格：克制的圆角 + 细线框（无阴影，依靠暖色边框增强层次）
-        "bg-card text-card-foreground flex flex-col gap-4 rounded-lg border border-border py-4",
+        // 商业版：白色表面、细边框与统一圆角
+        "bg-card text-card-foreground flex flex-col gap-4 rounded-xl border border-border py-4",
         className
       )}
       {...props}

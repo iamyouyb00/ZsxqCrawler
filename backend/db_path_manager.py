@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import sys
 from typing import Dict, Any
 
@@ -64,10 +65,35 @@ class DatabasePathManager:
         if not os.path.exists(self.base_dir):
             os.makedirs(self.base_dir, exist_ok=True)
             print(f"📁 创建数据库目录: {self.base_dir}")
-    
+
+    @staticmethod
+    def _validate_group_id(group_id: str) -> str:
+        """群组 ID 仅接受 ASCII 十进制数字，阻止路径穿越和特殊目录名。"""
+        if isinstance(group_id, bool) or not isinstance(group_id, (str, int)):
+            raise ValueError("群组 ID 必须是数字")
+        normalized = str(group_id)
+        if not re.fullmatch(r"[0-9]+", normalized):
+            raise ValueError("群组 ID 必须是数字")
+        return normalized
+
+    def _resolve_within_base(self, path: str) -> str:
+        """解析真实路径并确认其仍位于数据库基础目录内。"""
+        base_real = os.path.realpath(self.base_dir)
+        candidate_real = os.path.realpath(path)
+        try:
+            common = os.path.commonpath([base_real, candidate_real])
+        except ValueError as exc:
+            raise ValueError("数据库路径越界") from exc
+        if os.path.normcase(common) != os.path.normcase(base_real):
+            raise ValueError("数据库路径越界")
+        return candidate_real
+
     def get_group_dir(self, group_id: str) -> str:
         """获取指定群组的数据库目录"""
-        group_dir = os.path.join(self.base_dir, str(group_id))
+        normalized_group_id = self._validate_group_id(group_id)
+        group_dir = self._resolve_within_base(
+            os.path.join(self.base_dir, normalized_group_id)
+        )
         if not os.path.exists(group_dir):
             os.makedirs(group_dir, exist_ok=True)
             print(f"📁 创建群组目录: {group_dir}")
@@ -80,22 +106,31 @@ class DatabasePathManager:
     
     def get_topics_db_path(self, group_id: str) -> str:
         """获取话题数据库路径"""
-        group_dir = self.get_group_dir(group_id)
-        return os.path.join(group_dir, f"zsxq_topics_{group_id}.db")
-    
+        normalized_group_id = self._validate_group_id(group_id)
+        group_dir = self.get_group_dir(normalized_group_id)
+        return self._resolve_within_base(
+            os.path.join(group_dir, f"zsxq_topics_{normalized_group_id}.db")
+        )
+
     def get_files_db_path(self, group_id: str) -> str:
         """获取文件数据库路径"""
-        group_dir = self.get_group_dir(group_id)
-        return os.path.join(group_dir, f"zsxq_files_{group_id}.db")
-    
+        normalized_group_id = self._validate_group_id(group_id)
+        group_dir = self.get_group_dir(normalized_group_id)
+        return self._resolve_within_base(
+            os.path.join(group_dir, f"zsxq_files_{normalized_group_id}.db")
+        )
+
     def get_columns_db_path(self, group_id: str) -> str:
         """获取专栏数据库路径"""
-        group_dir = self.get_group_dir(group_id)
-        return os.path.join(group_dir, f"zsxq_columns_{group_id}.db")
-    
+        normalized_group_id = self._validate_group_id(group_id)
+        group_dir = self.get_group_dir(normalized_group_id)
+        return self._resolve_within_base(
+            os.path.join(group_dir, f"zsxq_columns_{normalized_group_id}.db")
+        )
+
     def get_config_db_path(self) -> str:
         """获取配置数据库路径（全局配置，不按群组分）"""
-        return os.path.join(self.base_dir, "zsxq_config.db")
+        return self._resolve_within_base(os.path.join(self.base_dir, "zsxq_config.db"))
     
     def get_main_db_path(self, group_id: str) -> str:
         """获取主数据库路径（兼容旧版本）"""
@@ -120,10 +155,11 @@ class DatabasePathManager:
     
     def get_database_info(self, group_id: str) -> Dict[str, Any]:
         """获取数据库信息"""
-        databases = self.list_group_databases(group_id)
+        normalized_group_id = self._validate_group_id(group_id)
+        databases = self.list_group_databases(normalized_group_id)
         info = {
-            'group_id': group_id,
-            'group_dir': self.get_group_dir(group_id),
+            'group_id': normalized_group_id,
+            'group_dir': self.get_group_dir(normalized_group_id),
             'databases': {}
         }
         
@@ -140,23 +176,24 @@ class DatabasePathManager:
     
     def migrate_old_databases(self, group_id: str, old_paths: Dict[str, str]) -> Dict[str, str]:
         """迁移旧的数据库文件到新的目录结构"""
+        normalized_group_id = self._validate_group_id(group_id)
         migration_results = {}
-        
+
         for db_type, old_path in old_paths.items():
             if not os.path.exists(old_path):
                 continue
             
             if db_type == 'topics':
-                new_path = self.get_topics_db_path(group_id)
+                new_path = self.get_topics_db_path(normalized_group_id)
             elif db_type == 'files':
-                new_path = self.get_files_db_path(group_id)
+                new_path = self.get_files_db_path(normalized_group_id)
             else:
                 continue
             
             try:
                 # 如果新路径已存在，备份
                 if os.path.exists(new_path):
-                    backup_path = f"{new_path}.backup"
+                    backup_path = self._resolve_within_base(f"{new_path}.backup")
                     os.rename(new_path, backup_path)
                     print(f"📦 备份现有数据库: {backup_path}")
                 
@@ -187,8 +224,12 @@ class DatabasePathManager:
             return groups
         
         for item in os.listdir(self.base_dir):
-            item_path = os.path.join(self.base_dir, item)
-            if os.path.isdir(item_path) and item.isdigit():  # 群组ID目录
+            try:
+                self._validate_group_id(item)
+                item_path = self._resolve_within_base(os.path.join(self.base_dir, item))
+            except ValueError:
+                continue
+            if os.path.isdir(item_path):  # 群组ID目录
                 # 检查是否有数据库文件
                 topics_db = self.get_topics_db_path(item)
                 if os.path.exists(topics_db):
@@ -206,8 +247,12 @@ class DatabasePathManager:
             return
         
         for item in os.listdir(self.base_dir):
-            item_path = os.path.join(self.base_dir, item)
-            if os.path.isdir(item_path) and item.isdigit():  # 群组ID目录
+            try:
+                self._validate_group_id(item)
+                item_path = self._resolve_within_base(os.path.join(self.base_dir, item))
+            except ValueError:
+                continue
+            if os.path.isdir(item_path):  # 群组ID目录
                 if not os.listdir(item_path):  # 空目录
                     os.rmdir(item_path)
                     print(f"🗑️ 删除空目录: {item_path}")

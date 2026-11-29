@@ -27,7 +27,8 @@ function TabsList({
       data-slot="tabs-list"
       className={cn(
         // 扁平风格：浅灰背景 + 小圆角，无阴影
-        "bg-muted text-muted-foreground inline-flex h-9 w-fit items-center justify-center rounded-md p-[3px]",
+        // 用 block 级 flex + w-fit，既保持内联宽度观感，也允许调用方用 grid/flex-wrap 覆盖布局
+        "bg-muted text-muted-foreground flex h-9 w-fit items-center justify-center rounded-md p-[3px]",
         className
       )}
       {...props}
