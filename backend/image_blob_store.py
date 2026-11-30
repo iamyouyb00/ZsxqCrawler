@@ -618,6 +618,7 @@ def list_pending_images_recent(
     after_image_id: int = 0,
     table: str = "images",
     skip_marked: bool = True,
+    topic_id: Optional[int] = None,
 ) -> List[Tuple[int, str, str, str]]:
     """按话题创建时间倒序取待入库图片（新话题优先），返回 (image_id, url, topic_id, create_time)。
 
@@ -628,8 +629,14 @@ def list_pending_images_recent(
     """
     url_expr = _pending_url_expression(conn, table, alias="i")
     where = ["i.image_data IS NULL", f"({url_expr}) IS NOT NULL", f"({url_expr}) != ''"]
+    params: List[Any] = []
     if skip_marked:
         where.append("i.blob_skip_at IS NULL")
+    if topic_id is not None:
+        if not has_column(conn, table, "topic_id"):
+            return []
+        where.append("CAST(i.topic_id AS TEXT) = ?")
+        params.append(str(topic_id))
 
     use_topic_time = (
         has_table(conn, "topics")
@@ -638,7 +645,6 @@ def list_pending_images_recent(
     )
     topic_expr = "COALESCE(i.topic_id, '')" if has_column(conn, table, "topic_id") else "''"
 
-    params: List[Any] = []
     if use_topic_time:
         select = (
             f"SELECT i.image_id, {url_expr}, {topic_expr}, "
@@ -669,6 +675,81 @@ def list_pending_images_recent(
         ]
     except sqlite3.Error:
         return []
+
+
+def get_topic_image_status_map(
+    conn: sqlite3.Connection, topic_ids: List[int], table: str = "images"
+) -> Dict[int, Dict[str, int]]:
+    """一次查询多个话题的图片计数，避免话题列表产生 N+1 请求。"""
+    result: Dict[int, Dict[str, int]] = {}
+    ids = list(dict.fromkeys(int(item) for item in topic_ids))
+    if not ids or not has_column(conn, table, "topic_id"):
+        return result
+    try:
+        url_expr = _pending_url_expression(conn, table)
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT CAST(topic_id AS INTEGER), COUNT(*), "
+            f"SUM(CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN image_data IS NULL AND ({url_expr}) IS NOT NULL AND ({url_expr}) != '' THEN 1 ELSE 0 END) "
+            f"FROM {table} WHERE CAST(topic_id AS TEXT) IN ({placeholders}) GROUP BY CAST(topic_id AS INTEGER)",
+            [str(item) for item in ids],
+        ).fetchall()
+        for topic_id, total, local, network in rows:
+            result[int(topic_id)] = {
+                "total": int(total or 0), "local": int(local or 0), "network": int(network or 0)
+            }
+    except sqlite3.Error:
+        pass
+    return result
+
+
+def get_topic_image_status(conn: sqlite3.Connection, topic_id: int, table: str = "images") -> Dict[str, int]:
+    """统计单话题的本地图片与网络图片数量。"""
+    result = {"total": 0, "local": 0, "network": 0}
+    try:
+        if not has_column(conn, table, "topic_id"):
+            return result
+        url_expr = _pending_url_expression(conn, table)
+        row = conn.execute(
+            f"SELECT COUNT(*), "
+            f"SUM(CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN image_data IS NULL AND ({url_expr}) IS NOT NULL AND ({url_expr}) != '' THEN 1 ELSE 0 END) "
+            f"FROM {table} WHERE CAST(topic_id AS TEXT) = ?",
+            (str(topic_id),),
+        ).fetchone()
+        result = {
+            "total": int(row[0] or 0),
+            "local": int(row[1] or 0),
+            "network": int(row[2] or 0),
+        }
+    except sqlite3.Error:
+        pass
+    return result
+
+
+def clear_topic_image_blobs(conn: sqlite3.Connection, topic_id: int, table: str = "images") -> int:
+    """删除单话题已保存的 BLOB 与状态，保留 URL 元数据以便恢复网络展示。"""
+    try:
+        if not has_column(conn, table, "topic_id"):
+            return 0
+        assignments = (
+            "image_data=NULL, content_type=NULL, image_hash=NULL, "
+            "stored_hash=NULL, stored_size=NULL, compression=NULL, oversized=NULL, "
+            "stored_at=NULL, blob_skip_at=NULL, blob_fail_count=0"
+        )
+        if has_column(conn, table, "local_path"):
+            assignments += ", local_path=NULL"
+        cursor = conn.execute(
+            f"UPDATE {table} SET {assignments} "
+            f"WHERE CAST(topic_id AS TEXT) = ? "
+            f"AND (image_data IS NOT NULL OR blob_skip_at IS NOT NULL OR COALESCE(blob_fail_count, 0) > 0)",
+            (str(topic_id),),
+        )
+        conn.commit()
+        return cursor.rowcount or 0
+    except sqlite3.Error:
+        return 0
 
 
 def mark_images_unrecoverable(

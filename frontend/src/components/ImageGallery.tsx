@@ -16,6 +16,7 @@ interface ImageVariant {
 
 interface ImageData {
   image_id?: string | number;
+  source?: 'local' | 'network' | 'unavailable';
   original?: ImageVariant;
   large?: ImageVariant;
   thumbnail?: ImageVariant;
@@ -31,84 +32,91 @@ interface ImageGalleryProps {
 const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', size = 'medium', groupId }) => {
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
-  // 仅展示已入库图片：BLOB 加载失败时标记为未入库，不再回退远程代理
   const [blobFailed, setBlobFailed] = useState<Set<string>>(new Set());
+  const [networkFailed, setNetworkFailed] = useState<Set<string>>(new Set());
 
-  // 如果没有图片，不渲染组件
-  if (!images || images.length === 0) {
-    return null;
-  }
+  if (!images || images.length === 0) return null;
 
-  const imageKey = (image: ImageData) => String(image.image_id ?? '');
-
-  // 只使用数据库 BLOB URL；image_id 是字符串形式的雪花 ID，禁止 Number 转换
-  const blobUrlFor = (image: ImageData): string => {
+  const imageKey = (image: ImageData, index = 0) => String(image.image_id ?? `index-${index}`);
+  const remoteUrlFor = (image: ImageData) => image.large?.url || image.original?.url || image.thumbnail?.url || '';
+  const blobUrlFor = (image: ImageData, index = 0) => {
     if (!groupId || image.image_id === undefined || image.image_id === null || image.image_id === '') return '';
-    if (blobFailed.has(imageKey(image))) return '';
+    if (blobFailed.has(imageKey(image, index))) return '';
     return apiClient.getDbImageUrl(groupId, image.image_id);
   };
-
-  // 已入库图片才能进入 lightbox；未入库的图片不提供远程回退
-  const storedImages = images.filter((image) => !!blobUrlFor(image));
-  const lightboxSlides = storedImages.map((image) => ({
-    src: blobUrlFor(image),
+  const displayUrlFor = (image: ImageData, index = 0) => blobUrlFor(image, index) || remoteUrlFor(image);
+  const displaySourceFor = (image: ImageData, index = 0): 'local' | 'network' | 'unavailable' => {
+    if (blobUrlFor(image, index)) return 'local';
+    const remoteUrl = remoteUrlFor(image);
+    if (!remoteUrl || networkFailed.has(imageKey(image, index))) return 'unavailable';
+    return 'network';
+  };
+  const displayableImages = images
+    .map((image, index) => ({ image, index }))
+    .filter(({ image, index }) => displaySourceFor(image, index) !== 'unavailable');
+  const lightboxSlides = displayableImages.map(({ image, index }) => ({
+    src: displaySourceFor(image, index) === 'local'
+      ? blobUrlFor(image, index)
+      : apiClient.getProxyImageUrl(remoteUrlFor(image), groupId),
     alt: '话题图片',
+    description: displaySourceFor(image, index) === 'local' ? '来源：本地' : '来源：网络',
   }));
 
-  // 处理缩略图点击：使用图片在"已入库列表"中的索引，保证 lightbox 定位正确
-  const handleThumbnailClick = (image: ImageData) => {
-    const index = storedImages.findIndex((item) => imageKey(item) === imageKey(image));
-    if (index < 0) return;
-    setCurrentImageIndex(index);
+  const handleThumbnailClick = (image: ImageData, index: number) => {
+    const displayIndex = displayableImages.findIndex((item) => item.index === index);
+    if (displayIndex < 0) return;
+    setCurrentImageIndex(displayIndex);
     setLightboxOpen(true);
   };
 
-  // 根据size属性获取对应的样式类（固定缩略图盒子尺寸，避免加载时宽度抖动）
   const getSizeClasses = () => {
     switch (size) {
-      case 'small':
-        return 'w-16 h-16';
-      case 'large':
-        return 'w-40 h-40';
-      case 'medium':
-      default:
-        return 'w-32 h-32';
+      case 'small': return 'w-16 h-16';
+      case 'large': return 'w-40 h-40';
+      default: return 'w-32 h-32';
     }
   };
 
   return (
     <div className={`space-y-2 w-full max-w-full overflow-hidden ${className}`}>
-      {/* 缩略图网格 */}
       <div className="flex gap-2 overflow-x-auto pb-2 w-full">
         {images.map((image, index) => {
-          const blobUrl = blobUrlFor(image);
-          const isStored = !!blobUrl;
+          const key = imageKey(image, index);
+          const source = displaySourceFor(image, index);
+          const displayUrl = displayUrlFor(image, index);
           return (
-            <div key={image.image_id ?? index} className={`relative flex-shrink-0 ${getSizeClasses()}`}>
-              {isStored ? (
+            <div key={key} className={`relative flex-shrink-0 ${getSizeClasses()}`}>
+              {source !== 'unavailable' && displayUrl ? (
                 <img
-                  src={blobUrl}
+                  src={source === 'local' ? displayUrl : apiClient.getProxyImageUrl(displayUrl, groupId)}
                   alt={`话题图片 ${index + 1}`}
-                  className={`w-full h-full rounded-lg border border-gray-200 cursor-pointer hover:opacity-90 transition-opacity object-cover`}
+                  className="w-full h-full rounded-lg border border-gray-200 cursor-pointer hover:opacity-90 transition-opacity object-cover"
                   loading="lazy"
                   decoding="async"
-                  onClick={() => handleThumbnailClick(image)}
+                  onClick={() => handleThumbnailClick(image, index)}
                   onError={() => {
-                    // BLOB 不存在（未入库）：标记后显示占位，不回退远程
-                    setBlobFailed((prev) => new Set(prev).add(imageKey(image)));
+                    if (source === 'local') {
+                      setBlobFailed((prev) => new Set(prev).add(key));
+                    } else {
+                      setNetworkFailed((prev) => new Set(prev).add(key));
+                    }
                   }}
                 />
               ) : (
                 <div
                   className="w-full h-full rounded-lg border border-dashed border-gray-300 bg-gray-50 flex flex-col items-center justify-center text-gray-400"
-                  title="该图片尚未入库，请执行图片补入库任务"
+                  title={source === 'unavailable' && remoteUrlFor(image) ? '网络图片加载失败' : '该图片没有可用地址'}
                 >
                   <ImageOff className="w-5 h-5" />
-                  <span className="mt-1 text-[10px]">未入库</span>
+                  <span className="mt-1 text-[10px]">加载失败</span>
                 </div>
               )}
 
-              {/* 多图时显示图片数量标识 */}
+              <span className={`absolute bottom-1 left-1 rounded px-1.5 py-0.5 text-[10px] text-white ${
+                source === 'local' ? 'bg-emerald-600/85' : source === 'network' ? 'bg-sky-600/85' : 'bg-gray-500/85'
+              }`}>
+                {source === 'local' ? '本地' : source === 'network' ? '网络' : '不可用'}
+              </span>
               {images.length > 1 && (
                 <div className="absolute top-1 right-1 bg-black bg-opacity-60 text-white text-xs px-1.5 py-0.5 rounded">
                   {index + 1}/{images.length}
@@ -119,35 +127,28 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
         })}
       </div>
 
-      {/* Lightbox 组件 */}
       <Lightbox
         open={lightboxOpen}
         close={() => setLightboxOpen(false)}
         slides={lightboxSlides}
         index={currentImageIndex}
-        // 启用插件
         plugins={[Zoom, Fullscreen]}
-        // 配置选项
-        carousel={{
-          finite: images.length <= 1, // 单图时不循环
-        }}
-        // 缩放配置
+        carousel={{ finite: displayableImages.length <= 1 }}
         zoom={{
-          maxZoomPixelRatio: 3, // 最大缩放比例
-          zoomInMultiplier: 2, // 缩放倍数
-          doubleTapDelay: 300, // 双击延迟
-          doubleClickDelay: 300, // 双击延迟
-          doubleClickMaxStops: 2, // 双击最大停止次数
-          keyboardMoveDistance: 300, // 键盘移动距离（最大化）
-          wheelZoomDistanceFactor: 10, // 滚轮缩放距离因子（最小化以提高灵敏度）
-          pinchZoomDistanceFactor: 10, // 捏合缩放距离因子（最小化以提高灵敏度）
-          scrollToZoom: true, // 滚轮缩放
+          maxZoomPixelRatio: 3,
+          zoomInMultiplier: 2,
+          doubleTapDelay: 300,
+          doubleClickDelay: 300,
+          doubleClickMaxStops: 2,
+          keyboardMoveDistance: 300,
+          wheelZoomDistanceFactor: 10,
+          pinchZoomDistanceFactor: 10,
+          scrollToZoom: true,
         }}
         render={{
-          buttonPrev: images.length <= 1 ? () => null : undefined,
-          buttonNext: images.length <= 1 ? () => null : undefined,
+          buttonPrev: displayableImages.length <= 1 ? () => null : undefined,
+          buttonNext: displayableImages.length <= 1 ? () => null : undefined,
         }}
-        // 样式配置
         styles={{
           container: {
             backgroundColor: 'rgba(0, 0, 0, 0.9)',
@@ -156,15 +157,10 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
             top: 0,
             left: 0,
             width: '100vw',
-            height: '100vh'
+            height: '100vh',
           },
         }}
-        // 动画配置
-        animation={{
-          fade: 300,
-          swipe: 500,
-          zoom: 200, // 缩放动画时间，减少以提高响应速度
-        }}
+        animation={{ fade: 300, swipe: 500, zoom: 200 }}
       />
     </div>
   );

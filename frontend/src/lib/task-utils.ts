@@ -12,6 +12,7 @@ const TASK_TYPE_LABELS: Record<string, string> = {
   download_single_file: '⬇️ 下载单个文件',
   scheduled_cycle: '⏰ 定时采集+下载',
   image_backfill: '🖼️ 图片入库',
+  topic_image_save: '话题图片保存',
   pdf_export: '📄 PDF 导出',
   columns_fetch: '📚 专栏采集',
   digest_fetch: '⭐ 精华主题采集',

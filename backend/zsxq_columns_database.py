@@ -877,7 +877,8 @@ class ZSXQColumnsDatabase:
         self.cursor.execute('''
             SELECT image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                    large_url, large_width, large_height, original_url, original_width,
-                   original_height, original_size, local_path
+                   original_height, original_size, local_path,
+                   CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
             FROM images WHERE topic_id = ?
         ''', (topic_id,))
         
@@ -886,6 +887,7 @@ class ZSXQColumnsDatabase:
             images.append({
                 # 雪花大整数转字符串，避免前端 JS Number 精度丢失
                 'image_id': str(row[0]),
+                'source': row[13],
                 'type': row[1],
                 'thumbnail': {
                     'url': row[2],
@@ -1071,14 +1073,16 @@ class ZSXQColumnsDatabase:
             self.cursor.execute('''
                 SELECT image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                        large_url, large_width, large_height, original_url, original_width,
-                       original_height, original_size
+                       original_height, original_size,
+                       CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
                 FROM images WHERE comment_id = ?
             ''', (comment_id,))
 
             images = []
             for img_row in self.cursor.fetchall():
                 images.append({
-                    'image_id': img_row[0],
+                    'image_id': str(img_row[0]),
+                    'source': img_row[12],
                     'type': img_row[1],
                     'thumbnail': {
                         'url': img_row[2],

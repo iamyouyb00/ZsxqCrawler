@@ -10,9 +10,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger } from '@/components/ui/alert-dialog';
-import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Star, Sparkles, Database, FolderOpen, ChevronDown, ListFilter, Play } from 'lucide-react';
+import { ArrowLeft, MessageSquare, Clock, Search, Download, BarChart3, FileText, RefreshCw, Heart, MessageCircle, TrendingUp, Calendar, Trash2, Settings, File, FileImage, FileVideo, FileAudio, Archive, ExternalLink, RotateCcw, BookOpen, Loader2, Star, Sparkles, Database, FolderOpen, ChevronDown, ListFilter, Play, Image as ImageIcon } from 'lucide-react';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { apiClient, Group, GroupStats, Topic, FileStatus, FileStats, Account, AccountSelf, GapCandidate, Task } from '@/lib/api';
+import { apiClient, Group, GroupStats, Topic, FileStatus, FileStats, Account, AccountSelf, GapCandidate, Task, TopicImageStatus } from '@/lib/api';
 import { getTaskStatusLabel, getTaskTypeLabel } from '@/lib/task-utils';
 import { toast } from 'sonner';
 import SafeImage from '@/components/SafeImage';
@@ -281,6 +281,9 @@ function GroupDetailPageContent() {
   const [tagsLoading, setTagsLoading] = useState(false);
   const [fetchingComments, setFetchingComments] = useState<Set<string>>(new Set());
   const [refreshingTopics, setRefreshingTopics] = useState<Set<string>>(new Set());
+  const [imageSavePending, setImageSavePending] = useState<Set<string>>(new Set());
+  const [imageSaveTasks, setImageSaveTasks] = useState<Map<string, string>>(new Map());
+  const imageSavePollingRef = useRef(false);
   const [deletingTopics, setDeletingTopics] = useState<Set<string>>(new Set());
   const [cacheInfo, setCacheInfo] = useState<any>(null);
   const [blobStats, setBlobStats] = useState<Record<string, Record<string, number>> | null>(null);
@@ -481,6 +484,8 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     setSelectedTopics(new Set());
     setCurrentTaskId(null);
     setTopicDetails(new Map());
+    setImageSavePending(new Set());
+    setImageSaveTasks(new Map());
     topicDetailsRef.current = new Map();
     topicsGroupIdRef.current = null;
     loadGroupDetail();
@@ -1600,6 +1605,91 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
 
+  const applyTopicImageStatus = useCallback((status: TopicImageStatus) => {
+    const id = String(status.topic_id);
+    setTopics((prev) => prev.map((topic) => String(topic.topic_id) === id ? {
+      ...topic,
+      image_total: status.total,
+      image_local_count: status.local,
+      image_network_count: status.network,
+      image_save_enabled: status.enabled,
+      image_save_partial: status.partial,
+      image_save_saving: status.saving,
+      image_save_task_id: status.task_id,
+    } : topic));
+  }, []);
+
+  const reloadTopicImageDetail = useCallback(async (topicId: number | string) => {
+    const id = String(topicId);
+    try {
+      const detail = await apiClient.getTopicDetail(id, groupId);
+      const next = new Map(topicDetailsRef.current);
+      next.set(id, detail);
+      topicDetailsRef.current = next;
+      setTopicDetails(next);
+    } catch (error) {
+      console.error('刷新话题图片详情失败:', error);
+    }
+  }, [groupId]);
+
+  const toggleTopicImageSave = async (topicId: number | string, enabled: boolean) => {
+    const id = String(topicId);
+    if (imageSavePending.has(id)) return;
+    setImageSavePending((prev) => new Set(prev).add(id));
+    try {
+      const status = await apiClient.setTopicImageSave(groupId, id, enabled);
+      applyTopicImageStatus(status);
+      setImageSaveTasks((prev) => {
+        const next = new Map(prev);
+        if (status.saving && status.task_id) next.set(id, status.task_id);
+        else next.delete(id);
+        return next;
+      });
+      if (!enabled) {
+        toast.success(`已关闭该话题图片保存，删除 ${status.deleted ?? 0} 张本地图片`);
+        await reloadTopicImageDetail(id);
+      } else if (!status.saving) {
+        toast.success('该话题图片已保存到本地');
+        await reloadTopicImageDetail(id);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : '切换话题图片保存失败');
+    } finally {
+      setImageSavePending((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  useEffect(() => {
+    if (imageSaveTasks.size === 0) return;
+    const timer = window.setInterval(async () => {
+      if (imageSavePollingRef.current) return;
+      imageSavePollingRef.current = true;
+      try {
+        for (const [id] of imageSaveTasks) {
+          const status = await apiClient.getTopicImageStatus(groupId, id);
+          applyTopicImageStatus(status);
+          if (!status.saving) {
+            setImageSaveTasks((prev) => {
+              const next = new Map(prev);
+              next.delete(id);
+              return next;
+            });
+            await reloadTopicImageDetail(id);
+          }
+        }
+      } catch (error) {
+        console.error('查询话题图片保存状态失败:', error);
+      } finally {
+        imageSavePollingRef.current = false;
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [imageSaveTasks, groupId, applyTopicImageStatus, reloadTopicImageDetail]);
+
   // 刷新单个话题
   const refreshSingleTopic = async (topicId: number | string) => {
     const id = String(topicId);
@@ -2117,7 +2207,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   // 话题卡片组件
-  const TopicCard = ({ topic, searchTerm, topicDetail, selected, onToggleSelected, onToggleFavorite, favoritePending }: {
+  const TopicCard = ({ topic, searchTerm, topicDetail, selected, onToggleSelected, onToggleFavorite, favoritePending, onToggleImageSave, imageSavePending, imageSaveSaving }: {
     topic: any;
     searchTerm?: string;
     topicDetail?: any;
@@ -2125,6 +2215,9 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     onToggleSelected: (topicId: number | string) => void;
     onToggleFavorite: (topicId: number | string) => void;
     favoritePending: boolean;
+    onToggleImageSave: (topicId: number | string, enabled: boolean) => void;
+    imageSavePending: boolean;
+    imageSaveSaving: boolean;
   }) => {
     const cardRef = useRef<HTMLDivElement>(null);
     const contentRef = useRef<HTMLDivElement>(null);
@@ -2132,6 +2225,21 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     // 详情由父组件预取并通过 props 提供
     const article = topicDetail?.talk?.article;
     const articleUrl = getSafeHttpUrl(article?.article_url || article?.inline_article_url);
+    const imageSaveEnabled = Boolean(topic.image_save_enabled || imageSaveSaving);
+    const imageSaveLabel = imageSavePending
+      ? '处理中'
+      : imageSaveSaving
+        ? '保存中'
+        : topic.image_save_partial
+          ? '部分保存'
+          : imageSaveEnabled
+            ? '已保存'
+            : '保存图片';
+    const imageSaveTitle = topic.image_save_partial
+      ? `已保存 ${topic.image_local_count ?? 0} 张，网络 ${topic.image_network_count ?? 0} 张；关闭将删除已保存图片`
+      : imageSaveEnabled
+        ? '关闭保存并删除该话题已保存的本地图片'
+        : '后台保存该话题的全部图片到本地数据库';
 
     return (
       <div ref={cardRef} className="w-full max-w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition-colors hover:border-slate-300" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
@@ -2267,6 +2375,52 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           ? '平台已收藏'
                           : '本地收藏'}
                   </button>
+
+                  {/* 话题级图片按需保存 */}
+                  {imageSaveEnabled ? (
+                    <AlertDialog>
+                      <AlertDialogTrigger asChild>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked="true"
+                          disabled={imageSavePending}
+                          className="flex items-center gap-1 text-xs text-emerald-700 hover:text-emerald-900 disabled:text-gray-400 transition-colors ml-2"
+                          title={imageSaveTitle}
+                        >
+                          <ImageIcon className="w-3 h-3" />
+                          {imageSaveLabel}
+                        </button>
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>关闭该话题的图片保存？</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            将停止正在进行的保存任务，并删除该话题已保存的 {topic.image_local_count ?? 0} 张本地图片。图片链接和话题内容会保留，之后仍可从网络加载。
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel>取消</AlertDialogCancel>
+                          <AlertDialogAction onClick={() => onToggleImageSave(topic.topic_id, false)}>
+                            关闭并删除本地图片
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  ) : (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked="false"
+                      onClick={() => onToggleImageSave(topic.topic_id, true)}
+                      disabled={imageSavePending || !topic.image_total}
+                      className="flex items-center gap-1 text-xs text-gray-500 hover:text-emerald-700 disabled:text-gray-300 transition-colors ml-2"
+                      title={topic.image_total ? imageSaveTitle : '该话题没有图片'}
+                    >
+                      {imageSaveSaving ? <Loader2 className="w-3 h-3 animate-spin" /> : <ImageIcon className="w-3 h-3" />}
+                      {imageSaveLabel}
+                    </button>
+                  )}
 
                   {/* 刷新按钮 */}
                   <button type="button"
@@ -3303,6 +3457,9 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                               onToggleSelected={toggleTopicSelection}
                               onToggleFavorite={toggleLocalFavorite}
                               favoritePending={favoritePending.has(String((topic as any).topic_id || ''))}
+                              onToggleImageSave={toggleTopicImageSave}
+                              imageSavePending={imageSavePending.has(String((topic as any).topic_id || ''))}
+                              imageSaveSaving={imageSaveTasks.has(String((topic as any).topic_id || '')) || Boolean((topic as any).image_save_saving)}
                             />
                           </div>
                         ))}

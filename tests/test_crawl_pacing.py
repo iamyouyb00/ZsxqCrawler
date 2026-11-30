@@ -17,6 +17,16 @@ class ParseCrawlSettingsTest(unittest.TestCase):
         self.assertEqual(parse_crawl_settings(None), CRAWL_SETTING_DEFAULTS)
         self.assertEqual(parse_crawl_settings({}), CRAWL_SETTING_DEFAULTS)
 
+    def test_auto_save_images_defaults_to_false(self):
+        self.assertIs(CRAWL_SETTING_DEFAULTS["auto_save_images"], False)
+        self.assertIs(parse_crawl_settings({})["auto_save_images"], False)
+
+    def test_auto_save_images_parses_boolean_strings_strictly(self):
+        self.assertIs(parse_crawl_settings({"auto_save_images": "false"})["auto_save_images"], False)
+        self.assertIs(parse_crawl_settings({"auto_save_images": "true"})["auto_save_images"], True)
+        self.assertIs(parse_crawl_settings({"auto_save_images": "0"})["auto_save_images"], False)
+        self.assertIs(parse_crawl_settings({"auto_save_images": "1"})["auto_save_images"], True)
+
     def test_custom_values_are_kept(self):
         settings = parse_crawl_settings(
             {

@@ -82,6 +82,15 @@ class PendingImagesRecentTest(unittest.TestCase):
         self.assertEqual(list_pending_images_recent(conn, limit=10), [])
         conn.close()
 
+    def test_topic_filter_only_returns_requested_topic(self):
+        conn = _make_conn()
+        _add(conn, 1, "11", create_time="2026-11-20T10:00:00.000+0800")
+        _add(conn, 2, "22", create_time="2026-11-21T10:00:00.000+0800")
+        rows = list_pending_images_recent(conn, limit=10, topic_id=11)
+        self.assertEqual([row[0] for row in rows], [1])
+        self.assertEqual(rows[0][2], "11")
+        conn.close()
+
     def test_fallback_without_topics_table(self):
         conn = _make_conn(topics=False)
         _add(conn, 7, "t-a")

@@ -17,6 +17,14 @@
 
 这部分历史上反复出问题，**任何涉及图片、采集、任务、续跑的改动都要先读这一节**。
 
+### 1.0 按需保存策略（当前产品行为）
+
+- 手动采集与定时采集共用 `[crawl] auto_save_images`，默认 `false`；关闭时只保存 URL。
+- `/api/proxy-image` 只做安全代理与文件缓存，**不得**浏览时隐式回填 BLOB。
+- 每个话题的开关开启后立即创建 `topic_image_save` 任务；关闭必须停止任务并删除该话题 BLOB。
+- UI 图片的 `source` 字段只有 `local`（数据库 BLOB）与 `network`（远程安全代理）；文件缓存不算 local。
+- 话题任务不写群级 `image_backfill_progress`，也不参与启动续跑；关闭删除与 BLOB/失败元数据写入必须共用话题锁。
+
 ### 1.1 「100% 入库」的唯一口径
 
 - **唯一判据是 `pending == 0`**，不要用「任务显示完成」「处理了 N 张」判断。
@@ -98,14 +106,14 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 路由、任务编排；`_fetch_topic_image_urls`（外层退避重试）+ `_fetch_topic_image_urls_once`、`_is_transient_refresh_failure`、`run_image_backfill_task`、`_count_pending_images` |
-| `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、`mark_image_failure(mark_skip=)`、`mark_images_unrecoverable`、`list_pending_images_recent`、`is_placeholder_image`、`fetch_url`、`ensure_image_indexes`（待入库部分索引，幂等） |
+| `backend/main.py` | 路由、任务编排；采集图片开关、话题图片状态/保存/删除、`run_image_backfill_task`、`_count_pending_images` |
+| `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
 | `backend/zsxq_retry.py` | 1059 全局重试策略：`GLOBAL_API_MAX_RETRIES`、`retry_wait_seconds`、`should_retry_api_code` |
 | `backend/image_backfill_progress.py` | 进度表状态机（running/completed/pending、续跑入队） |
 | `backend/zsxq_database.py` | `import_topic_data(topic_data, atomic=)`（SAVEPOINT 原子入库） |
 | `backend/zsxq_interactive_crawler.py` | `store_batch_data` 原子导入并统计 `errors` |
-| `backend/crawl_pacing.py` | 采集节奏唯一出处（请求间隔、长休眠、每批页数） |
+| `backend/crawl_pacing.py` | 采集节奏与 `auto_save_images` 默认值/严格布尔解析 |
 | `scripts/diag_image_progress.py` | 进度/签名/失败分布诊断（真实 schema：`blob_skip_at`/`blob_fail_count`/`original_url`） |
 | `scripts/probe_pending_cursor.py` | 待入库游标不重不漏验证 |
 | `scripts/probe_image_fetch.py` | 真实可下载且非占位图验证 |
@@ -116,6 +124,7 @@
 | `tests/test_image_refresh_errors.py` | 1007/1011/网络/业务失败分类 |
 | `tests/test_image_refresh_transient.py` | 网络/5xx/429 退避重试、耗尽标 `transient` |
 | `tests/test_image_failure_counting.py` | 失败必计数、达阈值才跳过、重置可救回 |
+| `tests/test_image_save_policy.py` | 全局开关、代理不回填、来源、话题防重/删除/并发关闭 |
 | `tests/test_image_transient_failure.py` | 1059 等临时故障永不写 `blob_skip_at` |
 | `tests/test_topic_import_atomicity.py` | 话题原子入库、失败整体回滚并计 `errors` |
 | `tests/test_image_url_fallback.py` | URL 兜底与历史补齐 |

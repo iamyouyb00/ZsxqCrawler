@@ -31,6 +31,8 @@ CRAWL_SETTING_DEFAULTS: Dict[str, Any] = {
     "long_sleep_interval_max": 300.0,
     "pages_per_batch": 15,
     "light_sync_days": 5,
+    # 手动/定时采集是否自动把图片写入数据库；默认按需保存。
+    "auto_save_images": False,
     # 文件下载节奏：此前只存在于内存单例里，重启即丢且对 Web 下载任务无效。
     # 统一放进 [crawl]，让「系统设置 → 下载设置」真正作用于后台下载任务。
     "download_interval_min": 15.0,
@@ -64,12 +66,30 @@ DOWNLOAD_SETTING_KEYS = (
 REQUESTS_PER_PAGE = 20
 
 
+def parse_bool_setting(value: Any, default: bool = False) -> bool:
+    """严格解析布尔配置，避免 bool("false") 被当成开启。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off", ""}:
+            return False
+    return default
+
+
 def parse_crawl_settings(stored: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """把 [crawl] 段的原始值规整成合法配置，非法项回退默认值。"""
     stored = stored or {}
     result: Dict[str, Any] = {}
     for key, default in CRAWL_SETTING_DEFAULTS.items():
         raw_value = stored.get(key, default)
+        if isinstance(default, bool):
+            result[key] = parse_bool_setting(raw_value, default)
+            continue
         try:
             value = type(default)(raw_value)
         except (TypeError, ValueError):

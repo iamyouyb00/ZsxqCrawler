@@ -21,6 +21,7 @@ export default function SettingsPage() {
     long_sleep_interval_max: 300,
     pages_per_batch: 15,
     light_sync_days: 5,
+    auto_save_images: false,
   });
   const [downloadSettings, setDownloadSettings] = useState<DownloaderRuntimeSettings>({
     download_interval_min: 15,
@@ -99,7 +100,7 @@ export default function SettingsPage() {
         <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Activity className="h-4 w-4" />采集设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数与轻量同步窗口，保存后写入配置；话题、评论、文件与图片入库都按这里的节奏请求。</p>
+            <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数、轻量同步窗口与采集时图片保存策略；话题、评论、文件与图片请求都按这里的节奏执行。</p>
             <Button variant="outline" onClick={() => setCrawlOpen(true)} disabled={settingsLoading}>编辑采集设置</Button>
           </CardContent>
         </Card>
@@ -144,6 +145,7 @@ export default function SettingsPage() {
         longSleepInterval={(crawlSettings.long_sleep_interval_max + crawlSettings.long_sleep_interval_min) / 2}
         pagesPerBatch={crawlSettings.pages_per_batch}
         lightSyncDays={crawlSettings.light_sync_days}
+        autoSaveImages={crawlSettings.auto_save_images}
         onSettingsChange={(values) => setCrawlSettings((prev) => ({
           ...prev,
           crawl_interval_min: values.crawlIntervalMin ?? prev.crawl_interval_min,
@@ -152,6 +154,7 @@ export default function SettingsPage() {
           long_sleep_interval_max: values.longSleepIntervalMax ?? prev.long_sleep_interval_max,
           pages_per_batch: values.pagesPerBatch,
           light_sync_days: values.lightSyncDays ?? prev.light_sync_days,
+          auto_save_images: values.autoSaveImages,
         }))}
       />
 

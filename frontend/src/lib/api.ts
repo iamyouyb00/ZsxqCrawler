@@ -192,6 +192,20 @@ export interface CrawlSettings {
   long_sleep_interval_max: number;
   pages_per_batch: number;
   light_sync_days: number;
+  auto_save_images: boolean;
+}
+
+export interface TopicImageStatus {
+  topic_id: string;
+  total: number;
+  local: number;
+  network: number;
+  enabled: boolean;
+  saving: boolean;
+  partial: boolean;
+  task_id: string | null;
+  deduplicated?: boolean;
+  deleted?: number;
 }
 
 export interface McpPromptInfo {
@@ -219,6 +233,13 @@ export interface Topic {
   favorite_source?: 'local' | 'platform' | 'local+platform' | null;
   /** 收藏时间（本地或平台，取其中较晚者用于排序） */
   favorite_time?: string | null;
+  image_total?: number;
+  image_local_count?: number;
+  image_network_count?: number;
+  image_save_enabled?: boolean;
+  image_save_partial?: boolean;
+  image_save_saving?: boolean;
+  image_save_task_id?: string | null;
 }
 
 export interface TopicsPdfExportRequest {
@@ -937,6 +958,19 @@ class ApiClient {
   // 获取数据库中入库的图片 BLOB URL（image_id 为雪花主键，用字符串避免精度丢失）
   getDbImageUrl(groupId: string, imageId: string | number): string {
     return withApiToken(`${getApiBaseUrl() || this.baseUrl}/api/groups/${groupId}/images/blob/${imageId}`);
+  }
+
+  // 话题级图片按需保存；关闭会删除该话题已保存的 BLOB。
+  getTopicImageStatus(groupId: number | string, topicId: number | string): Promise<TopicImageStatus> {
+    return this.request(`/api/groups/${groupId}/topics/${topicId}/images/status`);
+  }
+
+  setTopicImageSave(groupId: number | string, topicId: number | string, enabled: boolean): Promise<TopicImageStatus> {
+    return this.request(`/api/groups/${groupId}/topics/${topicId}/images/save`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+      timeoutMs: 30_000,
+    });
   }
 
   // 图片入库统计

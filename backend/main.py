@@ -68,6 +68,7 @@ from .crawl_pacing import (
     CrawlPacer,
     load_crawl_settings,
     parse_crawl_settings,
+    parse_bool_setting,
 )
 from .zsxq_database import ZSXQDatabase
 from .zsxq_file_database import ZSXQFileDatabase
@@ -341,7 +342,7 @@ _GROUP_EXCLUSIVE_TASK_TYPES = {
     "crawl_historical", "crawl_all", "crawl_incremental", "crawl_latest_until_complete",
     "crawl_time_range", "collect_files", "download_files", "download_file", "download_single_file", "columns_fetch",
     "digest_fetch",
-    "image_backfill", "image_repair",
+    "image_backfill", "image_repair", "topic_image_save",
 }
 _active_group_tasks: Dict[str, str] = {}
 _group_mutations_in_progress: set = set()
@@ -4127,7 +4128,7 @@ def run_crawl_historical_task(task_id: str, group_id: str, pages: int, per_page:
             return
 
         add_task_log(task_id, f"✅ 获取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
-        trigger_auto_image_backfill(group_id, source_task_id=task_id)
+        trigger_crawl_image_backfill(group_id, source_task_id=task_id)
         complete_crawl_task(task_id, group_id, "历史数据爬取完成", result)
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -4357,6 +4358,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                             f"  └ 采集完成：新增 {new_topics}，更新 {result.get('updated_topics', 0)}"
                         )
                         progress_warning = check_topic_time_progress(task_id, group_id)
+                        trigger_crawl_image_backfill(group_id, source_task_id=task_id, log_callback=emit)
                         topic_time_after = (current_tasks.get(task_id) or {}).get("topic_time_after") or ""
                         if (new_topics > 0 or not progress_warning) and _topic_time_reached_window(
                             topic_time_after, window
@@ -4403,8 +4405,6 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                 total=len(group_ids),
                 unit="个群组",
             )
-            # 本群组采集完成后触发图片入库（防重由 trigger 内部保证）
-            trigger_auto_image_backfill(group_id, source_task_id=task_id, log_callback=emit)
 
         result_summary = f"完成 {completed_groups}/{len(group_ids)} 个群组"
         if failed_items:
@@ -5043,7 +5043,7 @@ async def crawl_all(group_id: str, request: CrawlSettingsRequest):
 
                 add_task_log(task_id, "🎉 全量爬取完成！")
                 add_task_log(task_id, f"📊 最终统计: 新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}, 总页数: {result.get('pages', 0)}")
-                trigger_auto_image_backfill(group_id, source_task_id=task_id)
+                trigger_crawl_image_backfill(group_id, source_task_id=task_id)
                 complete_crawl_task(task_id, group_id, "全量爬取完成", result)
             except Exception as e:
                 add_task_log(task_id, f"❌ 全量爬取失败: {str(e)}")
@@ -5112,7 +5112,7 @@ async def crawl_incremental(group_id: str, request: CrawlHistoricalRequest):
                     return
 
                 add_task_log(task_id, f"✅ 增量爬取完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
-                trigger_auto_image_backfill(group_id, source_task_id=task_id)
+                trigger_crawl_image_backfill(group_id, source_task_id=task_id)
                 complete_crawl_task(task_id, group_id, "增量爬取完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
@@ -5188,7 +5188,7 @@ async def crawl_latest_until_complete(group_id: str, request: CrawlSettingsReque
                     return
 
                 add_task_log(task_id, f"✅ 获取最新记录完成！新增话题: {result.get('new_topics', 0)}, 更新话题: {result.get('updated_topics', 0)}")
-                trigger_auto_image_backfill(group_id, source_task_id=task_id)
+                trigger_crawl_image_backfill(group_id, source_task_id=task_id)
                 complete_crawl_task(task_id, group_id, "获取最新记录完成", result)
             except Exception as e:
                 if not is_task_stopped(task_id):
@@ -7177,7 +7177,6 @@ async def proxy_image(url: str, group_id: str = None):
         if group_id is not None:
             validate_group_id(group_id)
         content, content_type, cache_status = await asyncio.to_thread(_load_proxy_image_sync, url, group_id)
-        _spawn_background_task(asyncio.to_thread(_backfill_blob_from_url, url, group_id, content, content_type))
         return Response(
             content=content,
             media_type=content_type,
@@ -7339,6 +7338,10 @@ def _collect_image_urls_from_node(node: Any, acc: Dict[str, str]) -> None:
             _collect_image_urls_from_node(item, acc)
 
 
+class TopicImageSaveRequest(BaseModel):
+    enabled: bool = Field(description="是否保存该话题图片；关闭会删除已保存图片")
+
+
 class TopicImageRefreshResult(NamedTuple):
     """话题图片链接刷新结果，保留可诊断的 HTTP/业务错误信息。"""
 
@@ -7491,7 +7494,7 @@ def _fetch_topic_image_urls_once(topic_id: str, cookie: str) -> TopicImageRefres
     return TopicImageRefreshResult(urls, "", http_status)
 
 
-def _count_pending_images(db_paths) -> int:
+def _count_pending_images(db_paths, topic_id: Optional[int] = None) -> int:
     """统计三库中仍未入库、且未被标记跳过的图片总数。
 
     与 ``list_pending_images_recent`` 的筛选口径一致（有可用 URL、未跳过），
@@ -7511,10 +7514,16 @@ def _count_pending_images(db_paths) -> int:
             # 老库可能还没补齐 BLOB 列，这里不迁移，直接按 URL 统计
             url_expr = image_blob_module._pending_url_expression(conn, "images", alias="i")
             where = ["i.image_data IS NULL", f"({url_expr}) IS NOT NULL", f"({url_expr}) != ''"]
+            params = []
             if image_blob_module.has_column(conn, "images", "blob_skip_at"):
                 where.append("i.blob_skip_at IS NULL")
+            if topic_id is not None:
+                if not image_blob_module.has_column(conn, "images", "topic_id"):
+                    continue
+                where.append("CAST(i.topic_id AS TEXT) = ?")
+                params.append(str(topic_id))
             row = conn.execute(
-                f"SELECT COUNT(*) FROM images i WHERE {' AND '.join(where)}"
+                f"SELECT COUNT(*) FROM images i WHERE {' AND '.join(where)}", params
             ).fetchone()
             total += int(row[0] or 0) if row else 0
         except Exception:
@@ -7567,11 +7576,152 @@ def resume_incomplete_image_backfills() -> list:
     return resumed
 
 
+# 话题级图片保存：按 (群组, 话题) 防重，并与关闭删除共用锁。
+_topic_image_jobs_lock = threading.RLock()
+_topic_image_jobs: Dict[Tuple[str, int], str] = {}
+_topic_image_locks: Dict[Tuple[str, int], threading.Lock] = {}
+_topic_image_generations: Dict[Tuple[str, int], int] = {}
+
+
+def _topic_image_lock(key: Tuple[str, int]) -> threading.Lock:
+    with _topic_image_jobs_lock:
+        return _topic_image_locks.setdefault(key, threading.Lock())
+
+
+def _topic_image_generation(key: Tuple[str, int]) -> int:
+    with _topic_image_jobs_lock:
+        return _topic_image_generations.get(key, 0)
+
+
+def _topic_image_save_cancelled(key: Tuple[str, int], generation: int) -> bool:
+    with _topic_image_jobs_lock:
+        return _topic_image_generations.get(key, 0) != generation
+
+
+def _validate_topic_image_topic(group_id: str, topic_id: str) -> Tuple[str, int]:
+    group_id = validate_group_id(group_id)
+    raw_topic_id = str(topic_id).strip()
+    if not raw_topic_id.isascii() or not raw_topic_id.isdigit() or int(raw_topic_id) <= 0:
+        raise HTTPException(status_code=400, detail="topic_id 必须是正整数")
+    normalized = int(raw_topic_id)
+    path_manager = get_db_path_manager()
+    topics_path = path_manager.get_topics_db_path(group_id)
+    columns_path = path_manager.get_columns_db_path(group_id)
+    for db_path, table in ((topics_path, "topics"), (columns_path, "topic_details")):
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path)
+            row = conn.execute(
+                f"SELECT 1 FROM {table} WHERE CAST(topic_id AS TEXT)=? LIMIT 1", (raw_topic_id,)
+            ).fetchone()
+            if row:
+                return group_id, normalized
+        except sqlite3.Error:
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    raise HTTPException(status_code=404, detail="话题不存在于该群组的本地数据库")
+
+
+def _topic_image_db_paths(group_id: str):
+    path_manager = get_db_path_manager()
+    return [
+        path_manager.get_topics_db_path(group_id),
+        path_manager.get_files_db_path(group_id),
+        path_manager.get_columns_db_path(group_id),
+    ]
+
+
+def _get_topic_image_status(group_id: str, topic_id: int) -> Dict[str, Any]:
+    status = {"total": 0, "local": 0, "network": 0}
+    for db_path in _topic_image_db_paths(group_id):
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path)
+            if not image_blob_module.has_table(conn, "images"):
+                continue
+            image_blob_module.migrate_images_columns(conn)
+            counts = image_blob_module.get_topic_image_status(conn, topic_id)
+            for key in status:
+                status[key] += counts[key]
+        finally:
+            if conn is not None:
+                conn.close()
+    key = (group_id, topic_id)
+    with _topic_image_jobs_lock:
+        task_id = _topic_image_jobs.get(key, "")
+    task = current_tasks.get(task_id) or {}
+    saving = bool(task_id and task.get("status") in {"pending", "running", "paused", "stopping"})
+    status.update({
+        "topic_id": str(topic_id),
+        "enabled": bool(status["local"] or saving),
+        "saving": saving,
+        "task_id": task_id if saving else None,
+        "partial": bool(status["local"] and status["network"]),
+    })
+    return status
+
+
+def _request_topic_image_save_stop(task_id: str) -> None:
+    """只停止指定任务，不误停全局 crawler_instance。"""
+    with task_state_lock:
+        task = current_tasks.get(task_id)
+        if not task or task.get("status") not in {"pending", "running", "paused", "stopping"}:
+            return
+        task_stop_flags[task_id] = True
+        task["status"] = "stopping"
+        task["message"] = "话题图片保存正在停止"
+        task["updated_at"] = datetime.now()
+        event = task_pause_events.get(task_id)
+        if event is not None:
+            event.set()
+    add_task_log(task_id, "🛑 话题图片保存已关闭，正在停止")
+    threading.Thread(target=_finalize_stopped_task_after_grace, args=(task_id,), daemon=True).start()
+
+
+def _delete_topic_saved_images(group_id: str, topic_id: int) -> int:
+    deleted = 0
+    cache_manager = get_image_cache_manager(group_id)
+    for db_path in _topic_image_db_paths(group_id):
+        if not db_path or not os.path.isfile(db_path):
+            continue
+        conn = None
+        try:
+            conn = sqlite3.connect(db_path, check_same_thread=False)
+            if not image_blob_module.has_table(conn, "images"):
+                continue
+            image_blob_module.migrate_images_columns(conn)
+            if image_blob_module.has_column(conn, "images", "topic_id"):
+                url_expr = image_blob_module._pending_url_expression(conn, "images")
+                urls = [str(row[0]) for row in conn.execute(
+                    f"SELECT {url_expr} FROM images WHERE CAST(topic_id AS TEXT)=?", (str(topic_id),)
+                ) if row[0]]
+                for url in urls:
+                    cached = cache_manager.get_cached_path(url)
+                    if cached and cached.exists():
+                        try:
+                            cached.unlink()
+                        except OSError:
+                            pass
+            deleted += image_blob_module.clear_topic_image_blobs(conn, topic_id)
+        finally:
+            if conn is not None:
+                conn.close()
+    return deleted
+
+
 def run_image_backfill_task(
     task_id: str,
     group_id: str,
     use_local_cache: bool = True,
     limit: int = 0,
+    topic_id: Optional[int] = None,
+    generation: Optional[int] = None,
 ) -> None:
     """后台任务：把群组三库中未入库的图片补进数据库 BLOB。
 
@@ -7590,6 +7740,13 @@ def run_image_backfill_task(
     pending_at_start = 0
     pending_after = 0
     try:
+        # 话题级保存不参与群级进度，也不写入启动续跑队列。
+        topic_id = int(topic_id) if topic_id is not None else None
+        topic_key = (group_id, topic_id) if topic_id is not None else None
+        topic_generation = (
+            int(generation) if generation is not None else _topic_image_generation(topic_key)
+        ) if topic_key else 0
+
         update_task(task_id, "running", "开始图片入库")
         path_manager = get_db_path_manager()
         cache_manager = get_image_cache_manager(group_id)
@@ -7604,8 +7761,9 @@ def run_image_backfill_task(
         ]
 
         # 先把"未完成"写盘：即使随后被强杀/因 Cookie 失效提前退出，下次启动也能据此续跑
-        pending_at_start = _count_pending_images(db_paths)
-        image_backfill_progress.mark_running(group_id, pending=pending_at_start)
+        pending_at_start = _count_pending_images(db_paths, topic_id=topic_id)
+        if topic_id is None:
+            image_backfill_progress.mark_running(group_id, pending=pending_at_start)
 
         # 预检 Cookie：失效时抓任何图片都只会拿到 401，若照常逐张尝试会先跑满
         # IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES 张、再空转 3 轮风控长休眠。
@@ -7624,8 +7782,11 @@ def run_image_backfill_task(
                     "图片待入库，请重新登录后再继续"
                 )
                 add_task_log(task_id, f"⛔ {message}")
-                # 保持 running：重新登录后下次启动会自动续跑，不必重新手动点
-                image_backfill_progress.update_progress(group_id, 0, 0, 0, pending_at_start)
+                # 话题级保存不参与群级进度，也不写入启动续跑队列。
+                if topic_id is None:
+                    image_backfill_progress.update_progress(
+                        group_id, 0, 0, 0, pending_at_start
+                    )
                 update_task(task_id, "failed", message)
                 return
             if health == COOKIE_HEALTH_UNKNOWN:
@@ -7663,6 +7824,34 @@ def run_image_backfill_task(
         cookie_invalid_reason = False
         # 已标记不可恢复的图片永久跳过，不再重复检测；需要重试时用“重试跳过图片”入口清零标记
         skipped_at = datetime.now().isoformat(timespec="seconds")
+
+        def mark_unrecoverable(image_id: int = 0, topic_id: str = "") -> int:
+            """话题级标记与关闭删除共用锁，避免关闭后又被写回失败状态。"""
+            if topic_key:
+                with _topic_image_lock(topic_key):
+                    if _topic_image_save_cancelled(topic_key, topic_generation):
+                        return 0
+                    return image_blob_module.mark_images_unrecoverable(
+                        conn, skipped_at, image_id=image_id, topic_id=topic_id
+                    )
+            return image_blob_module.mark_images_unrecoverable(
+                conn, skipped_at, image_id=image_id, topic_id=topic_id
+            )
+
+        def mark_failure(image_id: int, mark_skip: bool = True) -> bool:
+            """话题级失败计数与关闭删除共用锁，避免关闭后继续写元数据。"""
+            if topic_key:
+                with _topic_image_lock(topic_key):
+                    if _topic_image_save_cancelled(topic_key, topic_generation):
+                        return False
+                    return image_blob_module.mark_image_failure(
+                        conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at,
+                        mark_skip=mark_skip,
+                    )
+            return image_blob_module.mark_image_failure(
+                conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at,
+                mark_skip=mark_skip,
+            )
 
         def resolve_image_url(topic_id: str, image_id: int, current_url: str) -> Tuple[str, str]:
             """过期链接的刷新：返回 (最新原图 URL, 状态)，状态同 _fetch_topic_image_urls。
@@ -7720,11 +7909,15 @@ def run_image_backfill_task(
                         after_create_time=after_create_time,
                         after_image_id=after_image_id,
                         skip_marked=True,
+                        topic_id=topic_id,
                     )
                     if not pending:
                         break
                     batch = []
-                    for image_id, url, topic_id, create_time in pending:
+                    for image_id, url, image_topic_id, create_time in pending:
+                        if topic_key and _topic_image_save_cancelled(topic_key, topic_generation):
+                            add_task_log(task_id, "🛑 话题图片保存已取消")
+                            return
                         after_image_id = image_id
                         after_create_time = create_time
                         if is_task_stopped(task_id):
@@ -7755,7 +7948,7 @@ def run_image_backfill_task(
                             if fetched:
                                 raw, content_type = fetched
                         if raw is None:
-                            fresh_url, refresh_status = resolve_image_url(topic_id, image_id, url)
+                            fresh_url, refresh_status = resolve_image_url(image_topic_id, image_id, url)
                             if refresh_status == "stopped":
                                 add_task_log(task_id, "🛑 图片入库任务已停止")
                                 return
@@ -7767,6 +7960,9 @@ def run_image_backfill_task(
                                 fetched = image_blob_module.fetch_url(fresh_url, cookie=backfill_cookie)
                                 if fetched:
                                     raw, content_type = fetched
+                        if topic_key and _topic_image_save_cancelled(topic_key, topic_generation):
+                            add_task_log(task_id, "🛑 话题图片保存已取消")
+                            return
                         if raw and image_blob_module.looks_like_image(raw):
                             batch.append((image_id, raw, content_type))
                             consecutive_failures = 0
@@ -7774,23 +7970,17 @@ def run_image_backfill_task(
                             blocked_topic_ids.clear()
                         elif refresh_status == "deleted":
                             # 话题已删除：图片永久不可用，标记后跳过（不计失败、不触发熔断）
-                            if topic_id:
-                                marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
-                                    conn, skipped_at, topic_id=topic_id
-                                )
+                            if image_topic_id:
+                                marked_unrecoverable += mark_unrecoverable(topic_id=image_topic_id)
                             else:
-                                marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
-                                    conn, skipped_at, image_id=image_id
-                                )
+                                marked_unrecoverable += mark_unrecoverable(image_id=image_id)
                             deleted_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
                             blocked_topic_ids.clear()
                         elif refresh_status == "" and not fresh_url:
                             # 话题还在但详情里已经没有这张图片：永久缺失，同样标记后跳过
-                            marked_unrecoverable += image_blob_module.mark_images_unrecoverable(
-                                conn, skipped_at, image_id=image_id
-                            )
+                            marked_unrecoverable += mark_unrecoverable(image_id=image_id)
                             missing_skipped += 1
                             consecutive_failures = 0
                             blocked_streak = 0
@@ -7802,12 +7992,9 @@ def run_image_backfill_task(
                                 # 只累计 blob_fail_count 用于观测与熔断判定，
                                 # 绝不能写 blob_skip_at，否则可救回的图会被永久钉死。
                                 # 下次命中同一张图成功下载时 store_image 会把计数清零。
-                                image_blob_module.mark_image_failure(
-                                    conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at,
-                                    mark_skip=False,
-                                )
+                                mark_failure(image_id, mark_skip=False)
                                 if refresh_status == "rate_limited":
-                                    blocked_topic_ids.add(topic_id)
+                                    blocked_topic_ids.add(image_topic_id)
                                     blocked_streak = len(blocked_topic_ids)
                                     consecutive_failures = 0
                                 else:
@@ -7822,14 +8009,12 @@ def run_image_backfill_task(
                                 # 反复重试、blob_fail_count 永远为 0、进度永远卡住。风控
                                 # 分支已经在上面单独计数，这里覆盖其余情况（含签名过期后
                                 # 刷新返回 deleted/blocked/URL 未命中等）。
-                                if image_blob_module.mark_image_failure(
-                                    conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at
-                                ):
+                                if mark_failure(image_id):
                                     marked_failed += 1
                                 # 链接刷新明确 401 = 登录态已失效。此时继续逐张重试只会
                                 # 空转更多请求，直接停本轮并提示重新登录（与启动预检同一口径）。
                                 if refresh_status == "blocked" and "HTTP 401" in _topic_refresh_failure_detail(
-                                    topic_refresh.get(topic_id) or TopicImageRefreshResult({}, "blocked")
+                                    topic_refresh.get(image_topic_id) or TopicImageRefreshResult({}, "blocked")
                                 ):
                                     cookie_invalid_reason = True
                         processed += 1
@@ -7872,7 +8057,14 @@ def run_image_backfill_task(
                         if limit and processed >= limit:
                             break
                     if batch:
-                        stats_result = image_blob_module.backfill_from_bytes(conn, batch)
+                        if topic_key:
+                            with _topic_image_lock(topic_key):
+                                if _topic_image_save_cancelled(topic_key, topic_generation):
+                                    add_task_log(task_id, "🛑 话题图片保存已取消")
+                                    return
+                                stats_result = image_blob_module.backfill_from_bytes(conn, batch)
+                        else:
+                            stats_result = image_blob_module.backfill_from_bytes(conn, batch)
                         stored += stats_result["stored"]
                     skip_note = f"，跳过 {deleted_skipped + missing_skipped}" if (deleted_skipped or missing_skipped) else ""
                     add_task_log(
@@ -7880,10 +8072,11 @@ def run_image_backfill_task(
                         f"[{db_name}] 已处理 {processed}，入库 {stored}，失败 {failed}{skip_note}",
                     )
                     # 每批落一次进度：中断后可从"已处理/已入库"继续判断完成度
-                    pending_now = _count_pending_images(db_paths)
-                    image_backfill_progress.update_progress(
-                        group_id, processed, stored, failed, pending_now
-                    )
+                    pending_now = _count_pending_images(db_paths, topic_id=topic_id)
+                    if topic_id is None:
+                        image_backfill_progress.update_progress(
+                            group_id, processed, stored, failed, pending_now
+                        )
                     if stop_reason:
                         break
                     if limit and processed >= limit:
@@ -7911,7 +8104,7 @@ def run_image_backfill_task(
         limit_note = f"，本次上限 {limit} 张" if limit and processed >= limit else ""
 
         # 以"实际剩余待入库数量"判定是否真正跑完：只有 0 张剩余才算 100% 入库
-        pending_after = _count_pending_images(db_paths)
+        pending_after = _count_pending_images(db_paths, topic_id=topic_id)
         completeness_note = f"，剩余待入库 {pending_after} 张" if pending_after else "，已全部入库"
 
         if cookie_invalid_reason:
@@ -7926,9 +8119,10 @@ def run_image_backfill_task(
                 f"⛔ {message}（已处理 {processed}，入库 {stored}，失败 {failed}"
                 f"{deleted_note}{missing_note}{marked_note}{refresh_note}）",
             )
-            image_backfill_progress.update_progress(
-                group_id, processed, stored, failed, pending_after
-            )
+            if topic_id is None:
+                image_backfill_progress.update_progress(
+                    group_id, processed, stored, failed, pending_after
+                )
             update_task(task_id, "failed", message)
             return
 
@@ -7939,9 +8133,10 @@ def run_image_backfill_task(
                 f"{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}"
                 f"{completeness_note}）",
             )
-            image_backfill_progress.update_progress(
-                group_id, processed, stored, failed, pending_after
-            )
+            if topic_id is None:
+                image_backfill_progress.update_progress(
+                    group_id, processed, stored, failed, pending_after
+                )
             update_task(task_id, "completed", f"图片入库暂停：本次入库 {stored} 张，剩余 {pending_after} 张待下次")
             return
 
@@ -7952,9 +8147,10 @@ def run_image_backfill_task(
                 f"⏸️ 本轮结束，仍有 {pending_after} 张待入库（已处理 {processed}，入库 {stored}，"
                 f"失败 {failed}{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}）",
             )
-            image_backfill_progress.update_progress(
-                group_id, processed, stored, failed, pending_after
-            )
+            if topic_id is None:
+                image_backfill_progress.update_progress(
+                    group_id, processed, stored, failed, pending_after
+                )
             update_task(
                 task_id, "completed",
                 f"图片入库本轮结束：入库 {stored} 张，剩余 {pending_after} 张待继续",
@@ -7966,10 +8162,12 @@ def run_image_backfill_task(
             f"✅ 图片入库完成（全部入库）：处理 {processed}，入库 {stored}，失败 {failed}"
             f"{deleted_note}{missing_note}{marked_note}{refresh_note}",
         )
-        image_backfill_progress.mark_completed(
-            group_id, processed, stored, failed, pending=0
-        )
-        update_task(task_id, "completed", f"图片入库完成：{stored} 张，已无待入库图片")
+        if topic_id is None:
+            image_backfill_progress.mark_completed(
+                group_id, processed, stored, failed, pending=0
+            )
+        task_label = f"话题 {topic_id} 图片保存完成" if topic_id is not None else "图片入库完成"
+        update_task(task_id, "completed", f"{task_label}：{stored} 张，已无待入库图片")
     except Exception as e:
         # 异常中断：保留 running 状态，下次启动续跑
         if not is_task_stopped(task_id):
@@ -8005,6 +8203,19 @@ def reset_image_skip_marks(group_id: str) -> int:
             if conn is not None:
                 conn.close()
     return cleared
+
+
+def trigger_crawl_image_backfill(
+    group_id: str,
+    source_task_id: str = "",
+    log_callback=None,
+) -> Optional[str]:
+    """按统一全局策略决定采集结束后是否自动保存图片。"""
+    if not load_crawl_settings(load_config).get("auto_save_images", False):
+        return None
+    return trigger_auto_image_backfill(
+        group_id, source_task_id=source_task_id, log_callback=log_callback
+    )
 
 
 def trigger_auto_image_backfill(
@@ -8228,6 +8439,99 @@ def repair_placeholder_blobs(group_id: str, limit: int = 0):
         raise HTTPException(status_code=500, detail=f"创建修复任务失败: {str(e)}")
 
 
+@app.get("/api/groups/{group_id}/topics/{topic_id}/images/status")
+def get_topic_image_status(group_id: str, topic_id: str):
+    """返回话题图片本地/网络数量与保存任务状态。"""
+    try:
+        group_id, normalized = _validate_topic_image_topic(group_id, topic_id)
+        return _get_topic_image_status(group_id, normalized)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取话题图片状态失败: {exc}")
+
+
+@app.put("/api/groups/{group_id}/topics/{topic_id}/images/save")
+def set_topic_image_save(group_id: str, topic_id: str, request: TopicImageSaveRequest):
+    """开启时后台保存话题图片；关闭时停止任务并删除已保存图片。"""
+    try:
+        group_id, normalized = _validate_topic_image_topic(group_id, topic_id)
+        key = (group_id, normalized)
+        if not request.enabled:
+            with _topic_image_jobs_lock:
+                _topic_image_generations[key] = _topic_image_generations.get(key, 0) + 1
+                old_task_id = _topic_image_jobs.pop(key, "")
+            if old_task_id:
+                _request_topic_image_save_stop(old_task_id)
+            # 与工作线程的 BLOB 写入共用锁；取消代次确保写入前再次检查。
+            with _topic_image_lock(key):
+                deleted = _delete_topic_saved_images(group_id, normalized)
+            status = _get_topic_image_status(group_id, normalized)
+            status.update({"enabled": False, "saving": False, "task_id": None, "deleted": deleted})
+            return status
+
+        with _topic_image_jobs_lock:
+            existing_id = _topic_image_jobs.get(key, "")
+            existing = current_tasks.get(existing_id) or {}
+            if existing.get("status") in {"pending", "running", "paused", "stopping"}:
+                status = _get_topic_image_status(group_id, normalized)
+                status["deduplicated"] = True
+                return status
+
+            # 重新开启时清零历史失败/跳过标记，给用户一次明确的恢复机会。
+            # 创建任务与关闭请求在同一把锁内线性化，避免关闭返回后任务又被创建。
+            for db_path in _topic_image_db_paths(group_id):
+                if not db_path or not os.path.isfile(db_path):
+                    continue
+                conn = None
+                try:
+                    conn = sqlite3.connect(db_path)
+                    if image_blob_module.has_table(conn, "images"):
+                        image_blob_module.migrate_images_columns(conn)
+                        conn.execute(
+                            "UPDATE images SET blob_skip_at=NULL, blob_fail_count=0 "
+                            "WHERE CAST(topic_id AS TEXT)=?", (str(normalized),)
+                        )
+                        conn.commit()
+                finally:
+                    if conn is not None:
+                        conn.close()
+
+            generation = _topic_image_generations.get(key, 0) + 1
+            _topic_image_generations[key] = generation
+            task_id = create_task(
+                "topic_image_save", f"保存话题图片 ({group_id}，{normalized})", group_id,
+                params={"topic_id": str(normalized), "use_local_cache": True},
+            )
+            _topic_image_jobs[key] = task_id
+
+            def run_topic_save() -> None:
+                try:
+                    run_image_backfill_task(
+                        task_id, group_id, True, 0,
+                        topic_id=normalized, generation=generation,
+                    )
+                finally:
+                    with _topic_image_jobs_lock:
+                        if _topic_image_jobs.get(key) == task_id:
+                            _topic_image_jobs.pop(key, None)
+
+            try:
+                _spawn_task_worker(task_id, run_topic_save)
+            except Exception:
+                with _topic_image_jobs_lock:
+                    if _topic_image_jobs.get(key) == task_id:
+                        _topic_image_jobs.pop(key, None)
+                raise
+            status = _get_topic_image_status(group_id, normalized)
+            status.update({"enabled": True, "saving": True, "task_id": task_id, "deduplicated": False})
+            return status
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"保存话题图片失败: {exc}")
+
+
 @app.post("/api/groups/{group_id}/images/backfill")
 def backfill_image_blobs(group_id: str):
     """启动把群组历史图片补入数据库的后台任务。"""
@@ -8367,6 +8671,7 @@ _CRAWL_SETTING_LABELS = {
     "long_sleep_interval_max": "最大长休眠（秒）",
     "pages_per_batch": "每批页数",
     "light_sync_days": "轻量同步天数",
+    "auto_save_images": "采集时保存图片",
 }
 
 
@@ -8376,14 +8681,7 @@ def get_crawl_settings():
     try:
         config = load_config() or {}
         stored = config.get("crawl", {}) or {}
-        result: Dict[str, Any] = {}
-        for key, default in _DEFAULT_CRAWL_SETTINGS.items():
-            raw_value = stored.get(key, default)
-            try:
-                result[key] = type(default)(raw_value)
-            except (TypeError, ValueError):
-                result[key] = default
-        return result
+        return parse_crawl_settings(stored)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取爬取设置失败: {str(e)}")
 
@@ -8396,6 +8694,9 @@ def update_crawl_settings(settings: dict):
         values: Dict[str, Any] = {}
         for key, default in _DEFAULT_CRAWL_SETTINGS.items():
             raw_value = payload.get(key, default)
+            if isinstance(default, bool):
+                values[key] = parse_bool_setting(raw_value, default)
+                continue
             try:
                 values[key] = type(default)(raw_value)
             except (TypeError, ValueError):
@@ -8682,6 +8983,17 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
 
         # 处理话题数据
         topics_list = []
+        image_status_map = {}
+        if image_blob_module.has_table(db.conn, "images"):
+            image_status_map = image_blob_module.get_topic_image_status_map(
+                db.conn, [int(row[0]) for row in topics if row[0] is not None]
+            )
+        with _topic_image_jobs_lock:
+            active_topic_jobs = {
+                topic_id: task_id for (job_group, topic_id), task_id in _topic_image_jobs.items()
+                if job_group == str(group_id)
+                and (current_tasks.get(task_id) or {}).get("status") in {"pending", "running", "paused", "stopping"}
+            }
         for topic in topics:
             # 注意：topic_id 可能超过 JavaScript 的安全整数范围（2^53-1），
             # 如果以数字形式传递到前端会发生精度丢失（例如 82811852151825212 变成 82811852151825220）。
@@ -8698,6 +9010,17 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
                 "sticky": bool(topic[8]) if topic[8] is not None else False,
                 "imported_at": topic[15] if len(topic) > 15 else None  # 获取时间
             }
+            image_counts = image_status_map.get(int(topic[0]), {"total": 0, "local": 0, "network": 0})
+            saving = int(topic[0]) in active_topic_jobs
+            topic_data.update({
+                "image_total": image_counts["total"],
+                "image_local_count": image_counts["local"],
+                "image_network_count": image_counts["network"],
+                "image_save_enabled": bool(image_counts["local"] or saving),
+                "image_save_partial": bool(image_counts["local"] and image_counts["network"]),
+                "image_save_saving": saving,
+                "image_save_task_id": active_topic_jobs.get(int(topic[0])),
+            })
 
             # 添加内容文本
             if topic[6] == 'q&a':
@@ -8933,7 +9256,7 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
 
                 message = f"精华主题采集完成：新增 {total_new}，更新 {total_updated}，共 {pages} 页"
                 add_task_log(task_id, f"✅ {message}")
-                trigger_auto_image_backfill(group_id, source_task_id=task_id)
+                trigger_crawl_image_backfill(group_id, source_task_id=task_id)
                 update_task(task_id, "completed", message, {
                     "new_topics": total_new,
                     "updated_topics": total_updated,
@@ -10013,7 +10336,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
             if not end_time_param or (last_time_dt_in_page and last_time_dt_in_page < start_dt):
                 break
 
-        trigger_auto_image_backfill(group_id, source_task_id=task_id)
+        trigger_crawl_image_backfill(group_id, source_task_id=task_id)
         complete_crawl_task(task_id, group_id, "时间区间爬取完成", total_stats)
     except Exception as e:
         if not is_task_stopped(task_id):
@@ -10776,7 +11099,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                           details_count=details_count, files_count=files_count, status='completed')
 
         result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇文章（含刷新）, {files_count} 个文件, {videos_count} 个视频"
-        trigger_auto_image_backfill(group_id, source_task_id=task_id)
+        trigger_crawl_image_backfill(group_id, source_task_id=task_id)
         update_task(task_id, "completed", result_msg)
         
     except Exception as e:

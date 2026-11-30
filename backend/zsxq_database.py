@@ -927,7 +927,8 @@ class ZSXQDatabase:
             SELECT
                 image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                 large_url, large_width, large_height,
-                original_url, original_width, original_height, original_size
+                original_url, original_width, original_height, original_size,
+                CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
             FROM images
             WHERE topic_id = ? AND COALESCE(owner_type, 'talk') = ?
             ORDER BY image_id
@@ -937,6 +938,7 @@ class ZSXQDatabase:
         for img_row in self.cursor.fetchall():
             images.append({
                 "image_id": str(img_row[0]),
+                "source": img_row[12],
                 "type": img_row[1],
                 "thumbnail": {
                     "url": img_row[2],
@@ -1335,7 +1337,8 @@ class ZSXQDatabase:
                     SELECT
                         image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                         large_url, large_width, large_height,
-                        original_url, original_width, original_height, original_size
+                        original_url, original_width, original_height, original_size,
+                        CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
                     FROM images
                     WHERE topic_id = ? AND comment_id IS NULL
                       AND COALESCE(owner_type, 'talk') = 'talk'
@@ -1347,6 +1350,7 @@ class ZSXQDatabase:
                     images.append({
                         # image_id 为雪花大整数，必须序列化为字符串，避免前端 JS Number 精度丢失
                         "image_id": str(img_row[0]),
+                        "source": img_row[12],
                         "type": img_row[1],
                         "thumbnail": {
                             "url": img_row[2],
@@ -1490,7 +1494,8 @@ class ZSXQDatabase:
                     SELECT
                         image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                         large_url, large_width, large_height,
-                        original_url, original_width, original_height, original_size
+                        original_url, original_width, original_height, original_size,
+                        CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
                     FROM images
                     WHERE comment_id = ?
                       AND COALESCE(owner_type, 'comment') = 'comment'
@@ -1502,6 +1507,7 @@ class ZSXQDatabase:
                     images.append({
                         # image_id 为雪花大整数，必须序列化为字符串，避免前端 JS Number 精度丢失
                         "image_id": str(img_row[0]),
+                        "source": img_row[12],
                         "type": img_row[1],
                         "thumbnail": {
                             "url": img_row[2],

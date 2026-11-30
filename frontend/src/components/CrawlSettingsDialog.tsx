@@ -23,6 +23,7 @@ interface CrawlSettingsDialogProps {
   longSleepInterval: number;
   pagesPerBatch: number;
   lightSyncDays?: number;
+  autoSaveImages?: boolean;
   onSettingsChange: (settings: {
     crawlInterval: number;
     longSleepInterval: number;
@@ -32,6 +33,7 @@ interface CrawlSettingsDialogProps {
     longSleepIntervalMin?: number;
     longSleepIntervalMax?: number;
     lightSyncDays?: number;
+    autoSaveImages: boolean;
   }) => void;
 }
 
@@ -42,12 +44,14 @@ export default function CrawlSettingsDialog({
   longSleepInterval,
   pagesPerBatch,
   lightSyncDays = 5,
+  autoSaveImages = false,
   onSettingsChange,
 }: CrawlSettingsDialogProps) {
   const [, setLocalCrawlInterval] = useState<number | ''>(crawlInterval);
   const [, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
   const [localPagesPerBatch, setLocalPagesPerBatch] = useState<number | ''>(pagesPerBatch);
   const [localLightSyncDays, setLocalLightSyncDays] = useState<number | ''>(lightSyncDays);
+  const [localAutoSaveImages, setLocalAutoSaveImages] = useState(autoSaveImages);
 
   // 新增范围设置状态
   const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(2);
@@ -65,6 +69,7 @@ export default function CrawlSettingsDialog({
     setLocalLongSleepInterval(longSleepInterval);
     setLocalPagesPerBatch(pagesPerBatch);
     setLocalLightSyncDays(lightSyncDays);
+    setLocalAutoSaveImages(autoSaveImages);
 
     let cancelled = false;
     apiClient.getCrawlSettings()
@@ -76,6 +81,7 @@ export default function CrawlSettingsDialog({
         setLongSleepIntervalMax(settings.long_sleep_interval_max);
         setLocalPagesPerBatch(settings.pages_per_batch);
         setLocalLightSyncDays(settings.light_sync_days ?? 5);
+        setLocalAutoSaveImages(settings.auto_save_images ?? false);
         setSelectedPreset(null);
       })
       .catch((error) => {
@@ -85,7 +91,7 @@ export default function CrawlSettingsDialog({
     return () => {
       cancelled = true;
     };
-  }, [open, crawlInterval, longSleepInterval, pagesPerBatch, lightSyncDays]);
+  }, [open, crawlInterval, longSleepInterval, pagesPerBatch, lightSyncDays, autoSaveImages]);
 
   const handleSave = async () => {
     // 确保所有值都有默认值
@@ -105,6 +111,7 @@ export default function CrawlSettingsDialog({
         : Math.round((finalLongSleepIntervalMin + finalLongSleepIntervalMax) / 2),
       pagesPerBatch: finalPagesPerBatch,
       lightSyncDays: finalLightSyncDays,
+      autoSaveImages: localAutoSaveImages,
       crawlIntervalMin: useRandomInterval ? finalCrawlIntervalMin : undefined,
       crawlIntervalMax: useRandomInterval ? finalCrawlIntervalMax : undefined,
       longSleepIntervalMin: useRandomInterval ? finalLongSleepIntervalMin : undefined,
@@ -120,6 +127,7 @@ export default function CrawlSettingsDialog({
         long_sleep_interval_max: finalLongSleepIntervalMax,
         pages_per_batch: finalPagesPerBatch,
         light_sync_days: finalLightSyncDays,
+        auto_save_images: localAutoSaveImages,
       });
       onSettingsChange(settingsToSend);
       toast.success('爬取设置已保存到后端');
@@ -137,6 +145,7 @@ export default function CrawlSettingsDialog({
     setLocalLongSleepInterval(longSleepInterval);
     setLocalPagesPerBatch(pagesPerBatch);
     setLocalLightSyncDays(lightSyncDays);
+    setLocalAutoSaveImages(autoSaveImages);
     onOpenChange(false);
   };
 
@@ -179,6 +188,20 @@ export default function CrawlSettingsDialog({
         </DialogHeader>
 
         <div className="space-y-4 py-4">
+          <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3">
+            <input
+              type="checkbox"
+              checked={localAutoSaveImages}
+              onChange={(event) => setLocalAutoSaveImages(event.target.checked)}
+              className="mt-1 h-4 w-4 accent-blue-600"
+            />
+            <span className="space-y-1">
+              <span className="block text-sm font-medium">采集时保存图片</span>
+              <span className="block text-xs leading-5 text-slate-500">
+                手动与定时采集共用此设置。关闭时只保存话题和图片链接，浏览网络图片不会写入数据库；可在话题旁单独保存。
+              </span>
+            </span>
+          </label>
           {/* 间隔模式选择 */}
           <div className="space-y-2">
             <Label>间隔模式</Label>
