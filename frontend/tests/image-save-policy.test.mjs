@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import { apiClient } from '../src/lib/api.ts';
@@ -71,4 +72,18 @@ test('网络图片与本地图片使用不同安全地址', () => {
   assert.match(remote, /\/api\/proxy-image\?/);
   assert.match(remote, /url=https%3A%2F%2Fimages\.zsxq\.com%2Fa\.png/);
   assert.match(local, /\/api\/groups\/123\/images\/blob\/456$/);
+});
+
+test('图片来源变化后重新加载本地图片，失败缓存不跨来源复用', () => {
+  const source = readFileSync(
+    new URL('../src/components/ImageGallery.tsx', import.meta.url),
+    'utf8',
+  );
+
+  assert.match(source, /image\.source === 'network' \|\| image\.source === 'unavailable'/);
+  assert.match(source, /const failureKeyFor =[\s\S]*?image\.source[\s\S]*?remoteUrlFor\(image\)/);
+  assert.match(source, /blobFailed\.has\(failureKeyFor\(image, index\)\)/);
+  assert.match(source, /networkFailed\.has\(failureKeyFor\(image, index\)\)/);
+  assert.doesNotMatch(source, /blobFailed\.has\(imageKey\(image, index\)\)/);
+  assert.doesNotMatch(source, /networkFailed\.has\(imageKey\(image, index\)\)/);
 });

@@ -65,9 +65,10 @@ test('侧边栏支持折叠且折叠态保留可点击入口', () => {
   assert.ok(shell.includes('aria-label={item.label}'), '折叠后需用 aria-label 保留可访问名称');
   assert.ok(shell.includes('title={compact ? item.label : undefined}'), '折叠后需用 title 提供悬浮提示');
 
-  // 折叠状态持久化
-  assert.ok(shell.includes("'zsxq.sidebar.collapsed'"));
-  assert.ok(shell.includes('localStorage.setItem'));
+  // 主导航默认折叠，不再恢复上次展开状态
+  assert.ok(shell.includes('const [collapsed, setCollapsed] = useState(true)'));
+  assert.ok(shell.includes('setCollapsed((prev) => !prev)'), '手动展开/折叠仍需可用');
+  assert.equal(shell.includes('zsxq.sidebar.collapsed'), false, '不应恢复旧的展开状态');
 });
 
 /**
@@ -83,6 +84,21 @@ test('应用外壳固定视口高度，仅主内容区滚动', () => {
     '顶部栏不需要 sticky：外层已固定，内容只在 main 内滚动',
   );
   assert.ok(shell.includes('shrink-0'), 'header/footer 需 shrink-0 防止被压缩');
+});
+
+/**
+ * 社群详情页左右侧栏在滚动后吸顶时，不能再保留 top-24 偏移，
+ * 否则标题栏下方会出现一大块空白。
+ */
+test('社群详情页粘性侧栏贴住滚动区顶部', () => {
+  const page = read('app/group/page.tsx');
+  const stickyCount = (page.match(/xl:sticky xl:top-0/g) || []).length;
+  assert.equal(stickyCount, 2, '左右侧栏都应使用 xl:top-0 吸顶');
+  assert.equal(
+    page.includes('xl:top-24'),
+    false,
+    '吸顶偏移 top-24 会在滚动后产生空白',
+  );
 });
 
 /**

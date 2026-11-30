@@ -3116,7 +3116,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         </Card>
 
         <div className="grid items-start gap-4 xl:grid-cols-[210px_minmax(0,1fr)_300px] 2xl:grid-cols-[240px_minmax(0,1fr)_340px]">
-          <Card className="rounded-xl border-slate-200 shadow-sm xl:sticky xl:top-24">
+          <Card className="rounded-xl border-slate-200 shadow-sm xl:sticky xl:top-0">
             <CardContent className="space-y-5 p-4">
               <section>
                 <div className="mb-3 flex items-center justify-between">
@@ -3597,7 +3597,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
 
         {/* 右侧：采集、下载与资源管理 */}
-        <div className="min-w-0 xl:sticky xl:top-24">
+        <div className="min-w-0 xl:sticky xl:top-0">
           <Card className="min-w-0 rounded-xl border-slate-200 shadow-sm">
             <CardContent className="min-w-0 p-3">
                 {/* 模式切换 */}

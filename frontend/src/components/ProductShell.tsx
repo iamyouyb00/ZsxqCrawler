@@ -41,9 +41,6 @@ const NAV_ITEMS = [
   { href: '/manual', label: '使用手册', icon: BookOpen },
 ];
 
-// 折叠状态持久化：刷新或切换路由后保持用户选择
-const COLLAPSE_STORAGE_KEY = 'zsxq.sidebar.collapsed';
-
 export default function ProductShell({ title, description, actions, children }: ProductShellProps) {
   const pathname = usePathname();
   const router = useRouter();
@@ -52,26 +49,11 @@ export default function ProductShell({ title, description, actions, children }: 
   const [license, setLicense] = useState<LicenseStatus | null>(null);
   // 窄屏（<md）下侧边栏隐藏，改用抽屉提供导航入口
   const [drawerOpen, setDrawerOpen] = useState(false);
-  // 惰性初始化读取折叠状态：SSR 阶段为 false，客户端首次渲染即拿到持久化值
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    try {
-      return window.localStorage.getItem(COLLAPSE_STORAGE_KEY) === '1';
-    } catch {
-      return false;
-    }
-  });
+  // 主导航默认折叠，仅保留当前页面的手动展开状态
+  const [collapsed, setCollapsed] = useState(true);
 
   const toggleCollapsed = () => {
-    setCollapsed((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem(COLLAPSE_STORAGE_KEY, next ? '1' : '0');
-      } catch {
-        // 忽略持久化失败，折叠状态在当前会话内仍然生效
-      }
-      return next;
-    });
+    setCollapsed((prev) => !prev);
   };
 
   useEffect(() => {

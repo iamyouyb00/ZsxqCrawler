@@ -7,7 +7,8 @@ export default function Home() {
   const router = useRouter();
 
   useEffect(() => {
-    router.replace('/console');
+    // 显式带 trailingSlash，与静态导出目录结构一致，避免中转 308
+    router.replace('/console/');
   }, [router]);
 
   return (

@@ -39,16 +39,22 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
 
   const imageKey = (image: ImageData, index = 0) => String(image.image_id ?? `index-${index}`);
   const remoteUrlFor = (image: ImageData) => image.large?.url || image.original?.url || image.thumbnail?.url || '';
+  const failureKeyFor = (image: ImageData, index = 0) => (
+    `${imageKey(image, index)}:${image.source ?? 'unknown'}:${remoteUrlFor(image)}`
+  );
   const blobUrlFor = (image: ImageData, index = 0) => {
+    // 后端已明确来源时，网络图片不再先请求一次必然 404 的本地接口。
+    if (image.source === 'network' || image.source === 'unavailable') return '';
     if (!groupId || image.image_id === undefined || image.image_id === null || image.image_id === '') return '';
-    if (blobFailed.has(imageKey(image, index))) return '';
+    if (blobFailed.has(failureKeyFor(image, index))) return '';
     return apiClient.getDbImageUrl(groupId, image.image_id);
   };
   const displayUrlFor = (image: ImageData, index = 0) => blobUrlFor(image, index) || remoteUrlFor(image);
   const displaySourceFor = (image: ImageData, index = 0): 'local' | 'network' | 'unavailable' => {
+    if (image.source === 'unavailable') return 'unavailable';
     if (blobUrlFor(image, index)) return 'local';
     const remoteUrl = remoteUrlFor(image);
-    if (!remoteUrl || networkFailed.has(imageKey(image, index))) return 'unavailable';
+    if (!remoteUrl || networkFailed.has(failureKeyFor(image, index))) return 'unavailable';
     return 'network';
   };
   const displayableImages = images
@@ -95,10 +101,11 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
                   decoding="async"
                   onClick={() => handleThumbnailClick(image, index)}
                   onError={() => {
+                    const failureKey = failureKeyFor(image, index);
                     if (source === 'local') {
-                      setBlobFailed((prev) => new Set(prev).add(key));
+                      setBlobFailed((prev) => new Set(prev).add(failureKey));
                     } else {
-                      setNetworkFailed((prev) => new Set(prev).add(key));
+                      setNetworkFailed((prev) => new Set(prev).add(failureKey));
                     }
                   }}
                 />
