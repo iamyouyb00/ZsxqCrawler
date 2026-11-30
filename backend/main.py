@@ -7388,10 +7388,70 @@ def probe_cookie_health(cookie: str, force_refresh: bool = False) -> str:
         return COOKIE_HEALTH_UNKNOWN
 
 
+# 话题/作者已永久不可用的业务码：1007=话题不存在或已删除，1011=作者已被拉黑。
+# 命中即标记图片不可恢复并跳过，绝不能当普通失败反复重试。
+TOPIC_GONE_ERROR_CODES = (1007, 1011)
+
+
+# 系统级临时故障：网络抖动、限流、服务端错误。重试自愈，**绝不能**据此把图片判死。
+TRANSIENT_HTTP_STATUS = frozenset({408, 425, 429})
+
+
+def _is_transient_refresh_failure(result: TopicImageRefreshResult) -> bool:
+    """判断一次刷新失败是否属于系统级临时故障（可退避重试，不可永久跳过）。
+
+    - 1059 风控（``rate_limited``）：平台临时拦截；
+    - HTTP 429/408/425、5xx：限流或服务端故障；
+    - 连接异常、超时、坏 JSON、无效 payload：网络层/网关抖动或被 WAF 拦截页顶替，
+      拿不到可信结论，只能重试，**绝不能**据此把图片判死；
+    - 只有明确的业务级 4xx（URL/权限，401 另判 Cookie）才算内容级失败。
+    """
+    if result.status == "rate_limited":
+        return True
+    if result.status != "blocked":
+        return False
+    if result.http_status is not None:
+        if result.http_status >= 500 or result.http_status in TRANSIENT_HTTP_STATUS:
+            return True
+        if not 200 <= result.http_status < 300:
+            # 明确 4xx：URL/权限问题，重试无意义
+            return False
+    if result.error_code:
+        # 平台给了明确业务码（如 403），这是确定性结论，不能当临时故障
+        return result.error_code >= 500
+    # 既没有可信 HTTP 状态、也没有业务码（坏 JSON、被拦截页顶替）：不可信，按临时故障
+    return True
+
+
 def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResult:
-    """重新拉取话题详情并区分真实 1059、删除、网络和业务失败。"""
+    """重新拉取话题详情并区分真实 1059、删除、网络和业务失败。
+
+    话题详情是图片链接刷新的唯一入口，平台对它的风控（code 1059）与网络抖动
+    都是瞬时命中，实测同一请求稍后重试即成功。这里按全局统一策略对
+    ``rate_limited`` 与系统级临时故障退避重试，避免一次抖动就白白失败一张图、
+    并把话题计入熔断；重试耗尽后临时故障返回 ``transient``，调用方只计数、
+    绝不写 blob_skip_at，下一轮还能救回。
+    """
     if not topic_id:
         return TopicImageRefreshResult({}, "deleted")
+    retry_index = 0
+    while True:
+        result = _fetch_topic_image_urls_once(topic_id, cookie)
+        if result.status == "rate_limited":
+            if not should_retry_api_code(result.error_code, retry_index):
+                return result
+        elif not _is_transient_refresh_failure(result):
+            return result
+        time.sleep(retry_wait_seconds(retry_index))
+        retry_index += 1
+        if retry_index >= GLOBAL_API_MAX_RETRIES:
+            if result.status == "blocked":
+                return result._replace(status="transient")
+            return result
+
+
+def _fetch_topic_image_urls_once(topic_id: str, cookie: str) -> TopicImageRefreshResult:
+    """发起一次话题详情请求并按错误码分类（不含重试）。"""
     try:
         response = requests.get(
             f"https://api.zsxq.com/v2/topics/{topic_id}",
@@ -7417,7 +7477,7 @@ def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResu
         return TopicImageRefreshResult({}, "blocked", http_status, None, "InvalidPayload")
     if not payload.get("succeeded"):
         error_code = normalize_error_code(payload.get("code"))
-        if error_code == 1007:
+        if error_code in TOPIC_GONE_ERROR_CODES:
             return TopicImageRefreshResult({}, "deleted", http_status, error_code, "APIError")
         status = "rate_limited" if is_global_retry_code(error_code) else "blocked"
         return TopicImageRefreshResult({}, status, http_status, error_code, "APIError")
@@ -7622,7 +7682,12 @@ def run_image_backfill_task(
                 if cached.status == "":
                     refreshed_topic_count += 1
                 elif cached.status != "deleted":
-                    label = "风控拦截" if cached.status == "rate_limited" else "刷新失败"
+                    if cached.status == "rate_limited":
+                        label = "风控拦截"
+                    elif cached.status == "transient":
+                        label = "临时故障"
+                    else:
+                        label = "刷新失败"
                     add_task_log(
                         task_id,
                         f"⚠️ 话题 {topic_id} 图片链接{label}："
@@ -7732,18 +7797,32 @@ def run_image_backfill_task(
                             blocked_topic_ids.clear()
                         else:
                             failed += 1
-                            if refresh_status == "rate_limited":
-                                # 只有真实业务码 1059 才计入风控连续话题数；同一话题多图不重复计数。
-                                blocked_topic_ids.add(topic_id)
-                                blocked_streak = len(blocked_topic_ids)
-                                consecutive_failures = 0
+                            if refresh_status in ("rate_limited", "transient"):
+                                # 风控（1059）与网络/5xx 抖动都是**临时**故障：
+                                # 只累计 blob_fail_count 用于观测与熔断判定，
+                                # 绝不能写 blob_skip_at，否则可救回的图会被永久钉死。
+                                # 下次命中同一张图成功下载时 store_image 会把计数清零。
+                                image_blob_module.mark_image_failure(
+                                    conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at,
+                                    mark_skip=False,
+                                )
+                                if refresh_status == "rate_limited":
+                                    blocked_topic_ids.add(topic_id)
+                                    blocked_streak = len(blocked_topic_ids)
+                                    consecutive_failures = 0
+                                else:
+                                    blocked_topic_ids.clear()
+                                    blocked_streak = 0
+                                    consecutive_failures += 1
                             else:
                                 blocked_topic_ids.clear()
                                 blocked_streak = 0
                                 consecutive_failures += 1
-                                # 链接刷新失败可能只是 Cookie/网络问题，不永久标记图片；
-                                # 仅直接抓取持续失败达到阈值时才标记不可恢复。
-                                if not refresh_status and image_blob_module.mark_image_failure(
+                                # 任何"这次没拿到图"的路径都必须计入失败次数，否则该图会被
+                                # 反复重试、blob_fail_count 永远为 0、进度永远卡住。风控
+                                # 分支已经在上面单独计数，这里覆盖其余情况（含签名过期后
+                                # 刷新返回 deleted/blocked/URL 未命中等）。
+                                if image_blob_module.mark_image_failure(
                                     conn, image_id, IMAGE_FAIL_MARK_LIMIT, skipped_at
                                 ):
                                     marked_failed += 1

@@ -764,7 +764,10 @@ class ZSXQInteractiveCrawler:
                     synced = self.db.sync_existing_topic(topic_data)
                     if not synced['found']:
                         # 查询后话题行消失（并发删除）：退回完整导入
-                        self.db.import_topic_data(topic_data)
+                        if not self.db.import_topic_data(topic_data, atomic=True):
+                            stats['errors'] += 1
+                            self.log(f"   ⚠️ 话题 {topic_id} 完整导入失败，已整体回滚")
+                            continue
                         stats['new_topics'] += 1
                         continue
 
@@ -787,8 +790,12 @@ class ZSXQInteractiveCrawler:
                     stats['skipped_topics'] += 1
                     continue
 
-                # 导入数据
-                self.db.import_topic_data(topic_data)
+                # 导入数据（原子写入：任一步失败整体回滚，避免留下"有话题没正文"的残缺行）
+                if not self.db.import_topic_data(topic_data, atomic=True):
+                    # 导入失败必须如实计入 errors，否则任务会显示"采集完成"却实际没入库
+                    stats['errors'] += 1
+                    self.log(f"   ❌ 话题 {topic_id} 入库失败（已整体回滚，不计为成功）")
+                    continue
 
                 # 检查是否需要获取更多评论
                 comments_count = topic_data.get('comments_count', 0)

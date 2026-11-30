@@ -660,11 +660,17 @@ def mark_image_failure(
     fail_limit: int,
     skipped_at: str,
     table: str = "images",
+    mark_skip: bool = True,
 ) -> bool:
     """记录一次抓取失败，连续失败达到 fail_limit 次后标记为永久跳过。
 
     单次失败（网络抖动、偶发 403）不计入跳过，避免把可恢复的图片钉死；
     返回 True 表示本次已写入 blob_skip_at。
+
+    ``mark_skip=False`` 只累计失败次数、永不写 blob_skip_at，供**临时故障**
+    使用：平台风控（1059）会自行恢复，若同样计入阈值就会把本来可下载的图片
+    永久判死（实测：同一张图连续 3 次撞上 1059 即被跳过，之后重试入口也救不回
+    新一轮风控期间的表现）。计数仍要累计，否则任务无法判断是否在空转。
     """
     if fail_limit <= 0 or not image_id:
         return False
@@ -678,7 +684,7 @@ def mark_image_failure(
             f"SELECT blob_fail_count FROM {table} WHERE image_id=?", (image_id,)
         ).fetchone()
         count = int(row[0] or 0) if row else 0
-        if count >= fail_limit:
+        if mark_skip and count >= fail_limit:
             conn.execute(
                 f"UPDATE {table} SET blob_skip_at=? WHERE image_id=? AND image_data IS NULL",
                 (skipped_at, image_id),

@@ -1,0 +1,138 @@
+# AGENTS.md
+
+面向在本仓库里改代码的 AI/人类协作者。这里只写**跨会话仍然成立的重要结论与决策**，
+操作步骤类内容看 [`docs/开发指南.md`](docs/开发指南.md)、[`docs/测试手册.md`](docs/测试手册.md)、
+[`docs/维护手册.md`](docs/维护手册.md)。
+
+| 项目 | 内容 |
+|------|------|
+| 技术栈 | FastAPI 后端（`backend/`）+ Next.js 静态导出前端（`frontend/`）+ Electron 外壳（`electron/`） |
+| 数据 | SQLite，按社群分三库（话题/文件/专栏）+ `config.toml` + `accounts.json` |
+| 测试入口 | `scripts/run_module_tests.py`（按模块）、`pytest tests/`（全量）、`scripts/static_check.py`（静态门禁） |
+| 前端规则 | 见 [`frontend/AGENTS.md`](frontend/AGENTS.md)（Next.js 版本差异警告，改前端前必读） |
+
+---
+
+## 1. 图片入库：口径与失败分类（最重要）
+
+这部分历史上反复出问题，**任何涉及图片、采集、任务、续跑的改动都要先读这一节**。
+
+### 1.1 「100% 入库」的唯一口径
+
+- **唯一判据是 `pending == 0`**，不要用「任务显示完成」「处理了 N 张」判断。
+- `pending` 定义：`image_data IS NULL` 且 `COALESCE(original_url, large_url, thumbnail_url)` 非空
+  且 `blob_skip_at IS NULL`。
+- 两个分母必须区分清楚：
+  - 全量口径 = `total`：包含话题已被平台删除的图，**物理上不可能 100%**；
+  - 可入库口径 = `stored + pending`（跳过项不参与），真实目标是这一口径 100%。
+- 出现在导出/统计里的 `stored` 必须是**真图 BLOB**，不是 1734 字节防盗链占位图。
+
+### 1.2 失败必须分三类，不能一刀切判死
+
+| 类别 | 触发条件 | 处理 | 是否写 `blob_skip_at` |
+|------|----------|------|----------------------|
+| 内容级不可恢复 | `1007`=话题不存在/已删除、`1011`=作者被拉黑、刷新成功但详情里已无此图、老库无 `topic_id` 之外的确证缺失 | `mark_images_unrecoverable()` | **写**，立即跳过 |
+| 平台临时风控 | `code=1059` → `status=rate_limited` | `mark_image_failure(..., mark_skip=False)` 只计数；同话题累计到 `IMAGE_REFRESH_BLOCK_LIMIT` 熔断长休眠 | **绝不写** |
+| 系统级临时故障 | 连接异常/超时、HTTP `408/425/429`、`5xx`、坏 JSON、HTTP 200 但缺 `topic`（被拦截页顶替） | 单次刷新内退避重试（≤ `GLOBAL_API_MAX_RETRIES`=10），耗尽返回 `status=transient`；调用方只计数 | **绝不写** |
+
+**决策依据**：真实取证显示，一轮 60 次失败对应的图片事后重放，结果全是
+「`deleted(1007)`」或「下载成功」——当轮失败来自系统级瞬时故障，不是坏图。
+所以把瞬时故障算成单图失败会把可救回的图永久钉死，这是本轮修复的核心。
+
+只有**拿到明确 API 应答的内容级失败**（明确 4xx + 业务码）才走默认
+`mark_skip=True`，累计到 `IMAGE_FAIL_MARK_LIMIT`=3 才跳过；`retry-skipped`
+入口可清零标记重新排队。下载成功时 `store_image()` 会把 `blob_fail_count` 清零。
+
+### 1.3 已知坑
+
+- **过期图片签名**：过期 URL 下载会返回 HTTP 200 的 **1734 字节占位 JPEG**
+  （MD5 固定）。`download_image_bytes()` 会抛「知识星球防盗链占位图」，这不是真图，
+  不能入库。正确链路：发现过期 → 刷新话题详情拿新签名 → 再下载。
+- **`fetch_url()` 吞异常返回 `None`**：这是"没入库却看不出原因"的观测缺口，
+  排查时要靠 `backend/image_blob_store.py` 的 `blob_fail_count` 与临时诊断脚本还原。
+- **话题批量入库必须原子**：`import_topic_data(..., atomic=True)`（SAVEPOINT/ROLLBACK），
+  否则失败会留下半成品话题并虚报成功；`store_batch_data` 已按此实现并把失败计入 `stats['errors']`。
+- **长任务不要挂在后端进程里**：后端 uvicorn 曾被外部终止（无崩溃栈），全量图片入库要用
+  脱离会话的独立进程（后台 shell / `start /b`），并写进度表 `image_backfill_progress`。
+- **节流**：图片入库走 `backend/crawl_pacing.py`，实测约 0.3 张/秒（请求间隔 2–5s，
+  每 300 请求长休眠 3–5 分钟）。全量数千张需要数小时，不要以为卡死。
+- Cookie 偶发 `code=401, Unauthorized` 但配置内 Cookie 仍能拉图时，优先核对账号库回退逻辑，
+  不要直接判"Cookie 全失效"。
+
+### 1.4 关键常量（`backend/main.py`）
+
+| 常量 | 值 | 含义 |
+|------|----|------|
+| `IMAGE_FAIL_MARK_LIMIT` | 3 | 内容级失败达此次数才写 `blob_skip_at` |
+| `IMAGE_REFRESH_BLOCK_LIMIT` | 6 | 同轮连续多少个话题风控即熔断长休眠 |
+| `IMAGE_BACKFILL_MAX_COOLDOWNS` | 3 | 本轮最多长休眠几次，超过即停本轮 |
+| `IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES` | 20 | 连续内容级失败熔断阈值 |
+| `IMAGE_AUTO_BACKFILL_LIMIT` | 300 | 采集后自动回填单次上限 |
+| `GLOBAL_API_MAX_RETRIES` | 10 | 1059/临时故障单次刷新内的最大重试次数 |
+| `TRANSIENT_HTTP_STATUS` | `{408, 425, 429}` | 判为临时故障的 HTTP 状态 |
+| `TOPIC_GONE_ERROR_CODES` | `(1007, 1011)` | 判为内容级不可恢复的业务码 |
+
+---
+
+## 2. 改动与验证惯例
+
+1. **先跑模块测试再跑全量**：
+   ```powershell
+   .\.venv\Scripts\python.exe scripts\run_module_tests.py -m image
+   .\.venv\Scripts\python.exe -m pytest tests -q
+   .\.venv\Scripts\python.exe -m ruff check backend tests scripts
+   .\.venv\Scripts\python.exe scripts\static_check.py
+   ```
+2. **新增测试文件要登记两处**：`scripts/run_module_tests.py` 的模块清单、`docs/测试手册.md`
+   的用例清单表；否则静态门禁/文档一致性检查会发现不了它。
+3. **真实链路验证优先于单测**：图片链路的通过标准是真实库里 `pending` 下降，
+   且 `blob_skip_at` 只来自 1007/1011/missing，不来自 1059/网络错误。
+4. 导出行为（Markdown / ZIP / PDF / DOCX）是独立回归面，**不要为了图片链路改动它们的行为**。
+5. 编码：Windows 环境下 PowerShell 读中文先设
+   `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`，Python 设
+   `PYTHONIOENCODING=utf-8`，否则输出乱码会被误当成内容损坏。
+
+---
+
+## 3. 文件清单（图片入库链路）
+
+| 文件 | 职责 / 本轮相关点 |
+|------|------------------|
+| `backend/main.py` | 路由、任务编排；`_fetch_topic_image_urls`（外层退避重试）+ `_fetch_topic_image_urls_once`、`_is_transient_refresh_failure`、`run_image_backfill_task`、`_count_pending_images` |
+| `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、`mark_image_failure(mark_skip=)`、`mark_images_unrecoverable`、`list_pending_images_recent`、`is_placeholder_image`、`fetch_url` |
+| `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
+| `backend/zsxq_retry.py` | 1059 全局重试策略：`GLOBAL_API_MAX_RETRIES`、`retry_wait_seconds`、`should_retry_api_code` |
+| `backend/image_backfill_progress.py` | 进度表状态机（running/completed/pending、续跑入队） |
+| `backend/zsxq_database.py` | `import_topic_data(topic_data, atomic=)`（SAVEPOINT 原子入库） |
+| `backend/zsxq_interactive_crawler.py` | `store_batch_data` 原子导入并统计 `errors` |
+| `backend/crawl_pacing.py` | 采集节奏唯一出处（请求间隔、长休眠、每批页数） |
+| `scripts/diag_image_progress.py` | 进度/签名/失败分布诊断（真实 schema：`blob_skip_at`/`blob_fail_count`/`original_url`） |
+| `scripts/probe_pending_cursor.py` | 待入库游标不重不漏验证 |
+| `scripts/probe_image_fetch.py` | 真实可下载且非占位图验证 |
+| `scripts/diag_image_reachability.py` | 可达性统计（明明能下却没下的） |
+| `tests/test_image_pending_order.py` | 新话题优先、游标不重不漏 |
+| `tests/test_image_backfill_progress.py` | 进度表状态机、续跑、完成度口径 |
+| `tests/test_image_backfill_cookie_precheck.py` | Cookie 预检分级、失效即停 |
+| `tests/test_image_refresh_errors.py` | 1007/1011/网络/业务失败分类 |
+| `tests/test_image_refresh_transient.py` | 网络/5xx/429 退避重试、耗尽标 `transient` |
+| `tests/test_image_failure_counting.py` | 失败必计数、达阈值才跳过、重置可救回 |
+| `tests/test_image_transient_failure.py` | 1059 等临时故障永不写 `blob_skip_at` |
+| `tests/test_topic_import_atomicity.py` | 话题原子入库、失败整体回滚并计 `errors` |
+| `tests/test_image_url_fallback.py` | URL 兜底与历史补齐 |
+| `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
+| `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
+
+---
+
+## 4. 数据库字段速查（`images` 表，三库同构）
+
+| 字段 | 含义 |
+|------|------|
+| `image_id` | 主键 |
+| `topic_id` | 所属话题，老库可能缺列（此时无法判永久缺失） |
+| `original_url` / `large_url` / `thumbnail_url` | 三级 URL，`COALESCE` 取第一个非空 |
+| `image_data` | 真图 BLOB，非空即视为已入库 |
+| `blob_skip_at` | 已判不可恢复，**永久跳过**；`retry-skipped` 清零 |
+| `blob_fail_count` | 连续失败次数；**临时故障也会累加**，仅用于观测与熔断，不等于判死 |
+
+迁移入口是 `migrate_images_columns(conn)`，幂等。

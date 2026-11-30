@@ -37,9 +37,13 @@ MODULES: dict[str, dict] = {
         "files": [
             "test_image_pending_order.py",
             "test_image_refresh_errors.py",
+            "test_image_refresh_transient.py",
             "test_image_url_fallback.py",
             "test_image_backfill_progress.py",
             "test_image_backfill_cookie_precheck.py",
+            "test_image_failure_counting.py",
+            "test_image_transient_failure.py",
+            "test_topic_import_atomicity.py",
         ],
         "hint": "失败时先看第 4 节专项验证：pending 口径、游标、Cookie 预检",
     },

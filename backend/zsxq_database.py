@@ -311,13 +311,37 @@ class ZSXQDatabase:
         except sqlite3.Error:
             pass
 
-    def import_topic_data(self, topic_data: Dict[str, Any]) -> bool:
-        """导入话题数据到数据库"""
+    def import_topic_data(self, topic_data: Dict[str, Any], atomic: bool = False) -> bool:
+        """导入话题数据到数据库。
+
+        ``atomic=True`` 时把整条话题的写入放进 SAVEPOINT：任何一步失败都整体回滚，
+        不会留下「只写了 topics 行、没有正文/图片/评论」的半成品。批量采集应当传
+        ``atomic=True``，否则一旦某一步抛错，话题会以残缺状态留在库里，而调用方
+        又看不到失败（只能看到一条空话题，正文和附件全部丢失）。
+
+        默认 ``False`` 保持既有行为（尽量写入能写的内容，不中断单话题流程），
+        供单话题补采等"容忍部分失败"的场景使用。
+        """
+        savepoint = "topic_import"
+        use_savepoint = False
+        if atomic:
+            try:
+                # 显式开启事务：sqlite3 的隐式事务要等第一条写语句才生效，这里在
+                # 写入任何数据之前先开，保证后续 SAVEPOINT 一定处在事务内。
+                if not self.conn.in_transaction:
+                    self.conn.execute("BEGIN")
+                self.conn.execute("SAVEPOINT %s" % savepoint)
+                use_savepoint = True
+            except sqlite3.Error:
+                use_savepoint = False
         try:
             topic_id = topic_data.get('topic_id')
             group_info = topic_data.get('group', {})
             
             if not topic_id:
+                if use_savepoint:
+                    self.conn.execute("ROLLBACK TO %s" % savepoint)
+                    self.conn.execute("RELEASE %s" % savepoint)
                 return False
             
 
@@ -370,9 +394,17 @@ class ZSXQDatabase:
             if 'talk' in topic_data and topic_data['talk'] and 'files' in topic_data['talk']:
                 self._import_files(topic_id, topic_data['talk']['files'])
 
+            if use_savepoint:
+                self.conn.execute("RELEASE %s" % savepoint)
             return True
             
         except Exception as e:
+            if use_savepoint:
+                try:
+                    self.conn.execute("ROLLBACK TO %s" % savepoint)
+                    self.conn.execute("RELEASE %s" % savepoint)
+                except sqlite3.Error:
+                    pass
             print(f"❌ 导入话题数据失败: {e}")
             import traceback
             traceback.print_exc()

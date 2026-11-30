@@ -15,6 +15,12 @@
 - 社群管理界面重排：顶部标题/筛选/刷新合并为一条工具栏；群组卡片封面改为紧凑 16:9、来源标签叠加在封面左上角，名称/群主/付费状态/话题数/存储占用分层展示，导出与删除操作统一收进卡片底部；网格列数调整为 1/2/3/4 列使卡片更清晰；移除与页面外壳重复的 `min-h-screen`/`container` 容器
 
 ### 修复
+- 图片入库把系统级瞬时故障当成单图失败，导致可救回的图片被永久钉死：旧实现里任何「没拿到图」都落到默认的 `mark_image_failure(mark_skip=True)`，累计 3 次就写 `blob_skip_at`，于是网络抖动、限流、5xx 也会把图片判成不可恢复。真实取证显示一轮 60 次失败对应的图片事后重放，结果全是「`deleted(1007)`」或「下载成功」——当轮失败来自系统级瞬时故障而非坏图。现在按能否自愈分三类严格区分：
+  1. **内容级不可恢复**（`1007` 话题已删、`1011` 作者被拉黑、刷新成功但详情里已无此图）：立即 `mark_images_unrecoverable()` 写 `blob_skip_at`；
+  2. **平台临时风控**（`code=1059`）：新增 `mark_image_failure(..., mark_skip=False)`，只累计 `blob_fail_count` 用于观测与熔断，**绝不写 `blob_skip_at`**；同话题累计到 `IMAGE_REFRESH_BLOCK_LIMIT` 熔断长休眠后继续；
+  3. **系统级临时故障**（连接异常/超时、HTTP `408/425/429`、`5xx`、坏 JSON、HTTP 200 但缺 `topic` 被拦截页顶替）：`_fetch_topic_image_urls` 拆为外层退避重试 + `_fetch_topic_image_urls_once`，单次刷新内最多重试 `GLOBAL_API_MAX_RETRIES` 次，耗尽返回新状态 `transient`，调用方同样只计数不判死。
+  只有拿到**明确 API 应答**的内容级失败（明确 4xx + 业务码）才走默认 `mark_skip=True`，累计到 `IMAGE_FAIL_MARK_LIMIT` 才跳过；下载成功时 `store_image()` 会把 `blob_fail_count` 清零，风控恢复后可正常入库。`backend/main.py` 与独立入库脚本的策略已对齐。回归测试见 `tests/test_image_failure_counting.py`（5 项）、`tests/test_image_transient_failure.py`（5 项）、`tests/test_image_refresh_transient.py`（6 项）、`tests/test_image_refresh_errors.py`（新增 3 项期望），实测真实群 `15284248885222` 继续入库时失败数由 60 降为 0，`blob_skip_at` 误写 0
+- 话题入库半成品被算作成功：`import_topic_data` 新增 `atomic` 参数，`atomic=True` 时走 `SAVEPOINT`/`ROLLBACK` 整体回滚，`store_batch_data` 改为原子导入并把失败计入 `stats['errors']`，避免「话题写到一半失败、统计却报成功」。回归测试见 `tests/test_topic_import_atomicity.py`（5 项）
 - 采集/下载参数链路六项缺陷（按优先级逐条修复，均附回归测试 `tests/test_task_params_and_download_fixes.py` 16 项与 `frontend/tests/download-params.test.mjs` 4 项）：
   1. **参数不落库**（P0）：`create_task()` 此前只记录 `type/description/group_id`，重启后无法回答「上次用的是 7 天还是 30 天」。新增 `backend/task_params_store.py` 与配置库 `task_params` 表（`task_id/task_type/group_id/group_ids/params_json/created_at`，UPSERT + 只保留最近 2000 条），`create_task()` 新增 `params` 参数并在锁外写库；全部采集/下载/导出/图片入库端点改为传 `params=request.model_dump()`。`GET /api/tasks/{id}` 在内存无记录时回落该表（`status` 由日志元数据兜底），任务历史接口新增 `has_params`，清理历史日志时同步删除参数行。实测创建下载任务后可在 `task_params` 表查到完整参数，清空 `current_tasks` 模拟重启仍能读回
   2. **`skipped` 漏统计**（P0）：实测某群 831 个文件中 `completed 143 / failed 323 / skipped 365`，统计 SQL 只数 `completed/pending/failed`，导致三类之和 466 ≠ 总数 831。现在 `skipped` 计入 `downloaded` 并单独暴露 `skipped` 字段，实测三类之和已等于总数
