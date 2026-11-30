@@ -99,6 +99,9 @@ D:\Tools\ZsxqCrawler\
 - **压缩策略**：大于 3MB 的静态图片先转 WebP q90（视觉无损），压缩后仍超过 3MB、压缩失败或动图则原样保存；3MB 及以下不转码
 - **展示逻辑**：前端优先读数据库图片，读取失败（旧数据未入库）自动回退本地缓存/在线代理
 - **数据位置**：图片二进制随各群数据库存于 `output/databases/<群ID>/` 下的 `zsxq_topics_*.db`、`zsxq_files_*.db`、`zsxq_columns_*.db`
+- **待入库索引**：`images` 表带一条部分索引 `idx_images_pending`，筛选条件与待入库查询完全一致，
+  使「还剩多少张要入库」的统计从全表扫描（8040 张实测 19ms）降到 0.1ms 级；
+  由 `migrate_images_columns()` 幂等创建，旧库下次打开时自动补上
 
 ### 6. 首次配置
 

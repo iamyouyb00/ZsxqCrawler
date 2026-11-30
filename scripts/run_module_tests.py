@@ -36,6 +36,7 @@ MODULES: dict[str, dict] = {
         "label": "图片入库（回调/游标/预检/兜底）",
         "files": [
             "test_image_pending_order.py",
+            "test_image_pending_index.py",
             "test_image_refresh_errors.py",
             "test_image_refresh_transient.py",
             "test_image_url_fallback.py",

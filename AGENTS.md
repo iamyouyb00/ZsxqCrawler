@@ -99,7 +99,7 @@
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
 | `backend/main.py` | 路由、任务编排；`_fetch_topic_image_urls`（外层退避重试）+ `_fetch_topic_image_urls_once`、`_is_transient_refresh_failure`、`run_image_backfill_task`、`_count_pending_images` |
-| `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、`mark_image_failure(mark_skip=)`、`mark_images_unrecoverable`、`list_pending_images_recent`、`is_placeholder_image`、`fetch_url` |
+| `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、`mark_image_failure(mark_skip=)`、`mark_images_unrecoverable`、`list_pending_images_recent`、`is_placeholder_image`、`fetch_url`、`ensure_image_indexes`（待入库部分索引，幂等） |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
 | `backend/zsxq_retry.py` | 1059 全局重试策略：`GLOBAL_API_MAX_RETRIES`、`retry_wait_seconds`、`should_retry_api_code` |
 | `backend/image_backfill_progress.py` | 进度表状态机（running/completed/pending、续跑入队） |
