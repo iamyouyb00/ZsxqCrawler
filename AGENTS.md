@@ -80,6 +80,51 @@
 | `TRANSIENT_HTTP_STATUS` | `{408, 425, 429}` | 判为临时故障的 HTTP 状态 |
 | `TOPIC_GONE_ERROR_CODES` | `(1007, 1011)` | 判为内容级不可恢复的业务码 |
 
+### 1.5 离线构建指南（New）
+
+此章节记录纯离线构建的最佳实践、资源预置要求以及常见避坑点。
+
+#### 1.5.1 `scripts\build-offline.bat`：完全离线 Windows 构建脚本
+
+- **硬禁网络**：脚本通过 `npm_config_offline=true`、`ELECTRON_SKIP_BINARY_DOWNLOAD=1`、`PIP_NO_INDEX=1`、`PUBLISH=never` 等环境变量完全禁网。
+- **资源预置要求**：脚本**绝不联网**，必须在有网环境先运行 `scripts\prepare-offline-cache.bat` 填充所有缓存。
+- **关键环境变量**：
+  - `OFFLINE_DIR`：本地缓存根目录（默认 `.offline`）
+  - `SKIP_NPM_CI`：默认 `1`，复用已装 `node_modules`；`0` 时需要完整 `npm_config_cache` 并已运行 `npm ci --offline`
+  - `SKIP_PIP_INSTALL`：默认 `1`，复用 `.venv-build`；`0` 时需要 `%OFFLINE_DIR%\wheels` 含构建依赖
+  - `ELECTRON_DIST_DIR`：本地 Electron 运行时目录（含 `electron.exe` + `resources/` + `locales/` + `*.dll`）。若不传，脚本退化为只用 `%LOCALAPPDATA%\electron\Cache` + `%LOCALAPPDATA%\electron-builder\Cache`（仍不联网）
+  - `PUBLISH=never` / `ELECTRON_PUBLISH=never`：禁止发布
+  - `CSC_IDENTITY_AUTO_DISCOVERY=false` + 清空 `WIN_CSC_LINK/WIN_CSC_KEY_PASSWORD`：不签名
+- **输出产物**：`dist\ZsxqCrawler-Setup-*.exe`、`dist\ZsxqCrawler-*-portable.exe`、`dist\win-unpacked\`
+- **常见避坑**：
+  - `ETIMEDOUT` 多为瞬时问题，重试 `npx --no-install electron-builder --win --x64` 通常能解决
+  - `electronDist` 必须包含完整 electron 运行时，而不仅仅是 `electron.exe`
+  - `pip --no-index` 需 wheelhouse 完整（`hatchling`、`pyinstaller` 等）；默认 `SKIP_PIP_INSTALL=1` 最省
+  - `npm.cmd ci --offline` 要求 `npm_config_cache` 已被 `prepare-offline-cache.bat` 填充，否则明确失败而非下载
+
+#### 1.5.2 编码规范（Windows cmd + Python）
+
+- **Windows cmd `.bat` 脚本**：必须 ASCII-only + CRLF（符合 `.gitattributes *.bat eol=crlf`）。使用 `chcp 936` 配合中文输出时注意编码，或全部转为纯 ASCII。
+- **Python 脚本**：始终在开头设 `PYTHONIOENCODING=utf-8`，或使用 `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`（PowerShell 场景）。
+- **统一输出建议**：
+  - cmd：`chcp 936` + 关键输出转码或避免中文日志
+  - PowerShell：`$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`
+  - Python：`PYTHONIOENCODING=utf-8`
+- **已验证**：`scripts/build-offline.bat` 为 ASCII-only + CRLF，0 non-ASCII 字符，通过 `.gitattributes` 校验。
+
+### 1.4 关键常量（`backend/main.py`）
+
+| 常量 | 值 | 含义 |
+|------|----|------|
+| `IMAGE_FAIL_MARK_LIMIT` | 3 | 内容级失败达此次数才写 `blob_skip_at` |
+| `IMAGE_REFRESH_BLOCK_LIMIT` | 6 | 同轮连续多少个话题风控即熔断长休眠 |
+| `IMAGE_BACKFILL_MAX_COOLDOWNS` | 3 | 本轮最多长休眠几次，超过即停本轮 |
+| `IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES` | 20 | 连续内容级失败熔断阈值 |
+| `IMAGE_AUTO_BACKFILL_LIMIT` | 300 | 采集后自动回填单次上限 |
+| `GLOBAL_API_MAX_RETRIES` | 10 | 1059/临时故障单次刷新内的最大重试次数 |
+| `TRANSIENT_HTTP_STATUS` | `{408, 425, 429}` | 判为临时故障的 HTTP 状态 |
+| `TOPIC_GONE_ERROR_CODES` | `(1007, 1011)` | 判为内容级不可恢复的业务码 |
+
 ---
 
 ## 2. 改动与验证惯例
