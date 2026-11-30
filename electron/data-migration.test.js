@@ -39,6 +39,35 @@ test("partial target still receives every missing data category", (t) => {
   assert.ok(fs.existsSync(path.join(target, STATE_FILE)));
 });
 
+test("a source can restrict which data names it contributes", (t) => {
+  const { root, source, target } = fixture(t);
+  const repoRoot = path.join(root, "repo");
+  // 仓库根目录：output 是旧数据，images 是版本库里的文档截图
+  write(path.join(repoRoot, "output", "logs", "a.txt"), "log");
+  write(path.join(repoRoot, "images", "home.png"), "screenshot");
+  write(path.join(repoRoot, "config.toml"), "repo-config");
+
+  const names = ["output", "config.toml"]; // 不含 images
+  migrateData({
+    target,
+    sources: [source, { path: repoRoot, names }],
+    logger: quiet,
+  });
+
+  assert.equal(fs.readFileSync(path.join(target, "output", "logs", "a.txt"), "utf8"), "log");
+  assert.equal(fs.readFileSync(path.join(target, "config.toml"), "utf8"), "repo-config");
+  // 仓库截图不应被当成用户数据搬走
+  assert.equal(fs.existsSync(path.join(target, "images")), false);
+});
+
+test("plain string sources still use the default data names", (t) => {
+  const { source, target } = fixture(t);
+  write(path.join(source, "images", "cache.png"), "cached");
+  migrateData({ target, sources: [source], logger: quiet });
+  // 默认名字表包含 images（安装版/绿色版真实图片缓存可能落在数据目录根）
+  assert.equal(fs.readFileSync(path.join(target, "images", "cache.png"), "utf8"), "cached");
+});
+
 test("all source candidates are processed without deleting the source", (t) => {
   const { root, source, target } = fixture(t);
   const second = path.join(root, "older-user-data");

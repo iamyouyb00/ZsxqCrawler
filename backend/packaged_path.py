@@ -36,6 +36,27 @@ def get_project_root() -> str:
         return os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 
 
+# 开发模式下与安装版共用的 userData 目录名，与 package.json 的 name 保持一致。
+_DESKTOP_APP_DIRNAME = "zsxq-crawler-desktop"
+
+
+def _desktop_user_data_dir() -> str:
+    """推算 Electron userData 目录，供开发/直接运行后端时复用同一份数据。"""
+    if sys.platform == "win32":
+        roaming = os.getenv("APPDATA") or os.path.join(
+            os.path.expanduser("~"), "AppData", "Roaming"
+        )
+        return os.path.join(roaming, _DESKTOP_APP_DIRNAME)
+    if sys.platform == "darwin":
+        return os.path.join(
+            os.path.expanduser("~"), "Library", "Application Support", _DESKTOP_APP_DIRNAME
+        )
+    return os.path.join(
+        os.getenv("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"),
+        _DESKTOP_APP_DIRNAME,
+    )
+
+
 def get_data_dir() -> str:
     """
     获取用户数据目录（数据库、配置、日志、下载文件）
@@ -43,16 +64,24 @@ def get_data_dir() -> str:
     优先级：
     1. 环境变量 ZSXQ_DATA_DIR（由 Electron 主进程注入）
        - 绿色便携版：便携版 exe 所在目录
-       - 安装版：exe 所在安装目录（不可写时回退到系统 userData 目录）
+       - 安装版：Electron userData 目录
     2. 打包环境：可执行文件所在目录
-    3. 开发环境：项目根目录
+    3. 开发/直接运行：Electron userData 目录（与安装版同一份数据）
+
+    开发模式曾回退到项目根目录，导致 `npm run dev`、直接跑 backend 脚本与安装版
+    各自维护一份互不包含的库（话题、已入库图片、图片入库进度都会分裂）。
+    这里统一指向 userData，使所有入口读写同一份数据。
     """
     env_dir = (os.getenv("ZSXQ_DATA_DIR") or "").strip()
     if env_dir:
         env_dir = os.path.abspath(os.path.expanduser(env_dir))
         os.makedirs(env_dir, exist_ok=True)
         return env_dir
-    return get_project_root()
+    if is_packaged():
+        return get_project_root()
+    fallback = _desktop_user_data_dir()
+    os.makedirs(fallback, exist_ok=True)
+    return fallback
 
 
 def get_resource_path(relative_path: str) -> str:

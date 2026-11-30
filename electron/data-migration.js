@@ -44,6 +44,11 @@ function assertInside(root, candidate) {
  * overwritten: choosing a winner without opening/checkpointing both databases can
  * silently lose committed WAL data. Ordinary files are replaced only when the
  * source is strictly newer and at least as large, after backing up the target.
+ *
+ * `sources` entries are either a directory path (uses the shared `names`) or
+ * `{ path, names }` to override the item list for that source only — the repo
+ * root points at a checkout, where e.g. `images/` holds documentation screenshots
+ * rather than user data.
  */
 function migrateData({
   target,
@@ -227,18 +232,22 @@ function migrateData({
   };
 
   const uniqueSources = [];
-  for (const source of sources) {
-    const resolved = path.resolve(source);
-    if (resolved === targetRoot || uniqueSources.includes(resolved)) continue;
+  for (const entry of sources) {
+    const source = typeof entry === "string" ? entry : entry && entry.path;
+    const resolved = path.resolve(source || "");
+    if (!source || resolved === targetRoot || uniqueSources.includes(resolved)) continue;
     if (!exists(resolved, fsImpl) || !fsImpl.lstatSync(resolved).isDirectory()) continue;
-    uniqueSources.push(resolved);
+    uniqueSources.push({
+      path: resolved,
+      names: typeof entry === "string" || !entry.names ? names : entry.names,
+    });
   }
 
   try {
     for (let index = 0; index < uniqueSources.length; index += 1) {
-      const source = uniqueSources[index];
+      const { path: source, names: sourceNames } = uniqueSources[index];
       const sourceKey = String(index);
-      for (const name of names) {
+      for (const name of sourceNames) {
         const sourcePath = path.join(source, name);
         if (!exists(sourcePath, fsImpl)) continue;
         migratePath(sourcePath, path.join(targetRoot, name), sourceKey, name);

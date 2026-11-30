@@ -74,6 +74,7 @@ D:\Tools\ZsxqCrawler\
 
 - 安装版 / 绿色版：`exe 所在目录\output\databases\`
 - 安装目录不可写回退时：`%APPDATA%\zsxq-crawler-desktop\output\databases\`
+- 开发模式（`npm run dev`）：与安装版共用 `%APPDATA%\zsxq-crawler-desktop\output\databases\`
 
 该目录按社群 ID 分文件夹存放 `zsxq_topics_<id>.db`、`zsxq_files_<id>.db`、`zsxq_columns_<id>.db` 等。菜单中的 Help → About 也会显示当前数据目录与数据库目录路径。
 

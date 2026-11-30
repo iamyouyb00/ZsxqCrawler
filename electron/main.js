@@ -4,7 +4,7 @@ const { spawn, spawnSync } = require("child_process");
 const path = require("path");
 const fs = require("fs");
 const http = require("http");
-const { migrateData } = require("./data-migration");
+const { migrateData, DATA_NAMES } = require("./data-migration");
 const {
   getContentSecurityPolicy, getInlineScriptHashes, getTrustedOrigin, getGroupDownloadsDir,
   isAllowedNavigationRoute, isSafeExternalUrl, isValidGroupId,
@@ -62,14 +62,16 @@ function isTrustedIpcEvent(event) {
 
 /**
  * 数据目录：
- * - 开发环境：仓库根目录
+ * - 开发环境：与安装版共用 userData，避免同一份数据被拆成仓库根目录和 userData 两份
  * - 绿色便携版：portable exe 同级目录
  * - 安装版：Electron userData，避免写入 Program Files 或安装目录
+ *
+ * 开发模式历史上写仓库根目录，导致 `npm run dev` 和安装版各自维护一份互不包含的库
+ * （话题、已入库图片、图片入库进度都分裂）。这里让开发模式也落到 userData，
+ * 两种启动方式读写同一份数据；仓库根目录的旧数据由 `migrateLegacyData()` 并入
+ * （见该函数：开发模式把仓库根目录作为最后一个候选，并按逐项规则只补缺）。
  */
 function getDataDir() {
-  if (isDev()) {
-    return path.join(__dirname, "..");
-  }
   if (process.env.PORTABLE_EXECUTABLE_DIR) {
     return process.env.PORTABLE_EXECUTABLE_DIR;
   }
@@ -82,10 +84,20 @@ function getDataDir() {
 
 /** 逐项迁移全部候选旧目录；任何目标标记文件都不会阻止其余数据迁移。 */
 function migrateLegacyData() {
-  if (isDev()) return;
   const target = getDataDir();
   const candidates = [app.getPath("userData"), path.dirname(app.getPath("exe"))];
-  const result = migrateData({ target, sources: candidates });
+  // 开发模式此前的数据落在仓库根目录（旧 getDataDir 的返回值）。不并入的话，
+  // 升级到「开发与安装版共用 userData」后 `npm run dev` 看起来就像数据丢失。
+  // 候选按优先级排列：userData / exe 目录里已有的数据优先，仓库根目录只补缺。
+  //
+  // 仓库根目录里的 `images/` 是版本库中的文档截图，不是用户数据
+  // （真实图片缓存在 `output/databases/<群ID>/images/`），必须排除，
+  // 否则会把仓库截图塞进 userData。
+  const repoDataNames = DATA_NAMES.filter((name) => name !== "images");
+  const sources = isDev()
+    ? [...candidates, { path: path.join(__dirname, ".."), names: repoDataNames }]
+    : candidates;
+  const result = migrateData({ target, sources });
   console.log(`历史数据逐项迁移完成: ${JSON.stringify(result)}；旧目录均已保留`);
 }
 
