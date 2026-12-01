@@ -28,7 +28,9 @@ REM    python 3.9+,  pip,  hatchling + project deps (in venv or wheelhouse)
 REM    frontend\package-lock.json + populated npm cache  OR  SKIP_NPM_CI=1
 REM    root package-lock.json      + populated npm cache  OR  SKIP_NPM_CI=1
 REM    node_modules\app-builder-lib\templates\nsis\include  (for patch-nsis)
-REM    %ELECTRON_DIST_DIR%\electron.exe (+ resources + locales + *.dll)
+REM    %ELECTRON_DIST_DIR%\electron.exe (+ resources + locales + *.dll), or a
+REM      local electron-v*-win32-x64.zip in %LOCALAPPDATA%\electron\Cache that
+REM      scripts\prepare-electron-dist.ps1 extracts automatically
 REM    electron-builder cache: nsis, nsis-3.0.4.1, nsis-resources-3.4.1,
 REM                            winCodeSign, 7zip, downloads
 REM    OFFLINE_DIR\wheels pip wheelhouse (only if SKIP_PIP_INSTALL=0)
@@ -319,11 +321,15 @@ if "%SKIP_NSIS_PATCH%"=="0" (
     if errorlevel 1 goto :error
 )
 
+REM electron-builder must never touch the network here. Without electronDist it
+REM validates its download cache over HTTP (SHASUMS256.txt) and, on an offline
+REM machine, blocks for the full 600s request timeout before failing. Stage the
+REM runtime from an already-downloaded zip instead, and fail fast if that is
+REM impossible (see AGENTS.md 1.5.1).
 if exist "%ELECTRON_DIST_DIR%\electron.exe" goto :eb_with_dist
-echo electronDist not staged; using LOCAL electron caches only, no network
-call npx.cmd --no-install electron-builder --win --x64 --config.npmRebuild=false --publish=never
-if errorlevel 1 goto :error
-goto :eb_done
+echo electronDist missing; staging from the local Electron cache (no network)
+call powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\prepare-electron-dist.ps1" -Destination "%ELECTRON_DIST_DIR%"
+if errorlevel 1 goto :electron_dist_missing
 :eb_with_dist
 echo electron-builder offline electronDist=%ELECTRON_DIST_DIR% ...
 call npx.cmd --no-install electron-builder --win --x64 ^
@@ -331,6 +337,15 @@ call npx.cmd --no-install electron-builder --win --x64 ^
     --config.npmRebuild=false ^
     --publish=never
 if errorlevel 1 goto :error
+goto :eb_done
+
+:electron_dist_missing
+echo.
+echo [ERROR] Local Electron runtime is not staged: %ELECTRON_DIST_DIR%
+echo         Run scripts\prepare-offline-cache.bat on a networked machine first,
+echo         or set ELECTRON_DIST_DIR to an extracted electron-v*-win32-x64 runtime.
+goto :error
+
 :eb_done
 
 echo.

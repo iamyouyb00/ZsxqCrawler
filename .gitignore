@@ -72,3 +72,8 @@ backend/dist/
 backend/build/
 dist/
 release/
+
+# ===== 离线构建缓存（体积大，不入库） =====
+.offline/
+build-output.txt
+prepare-output.txt

@@ -105,15 +105,19 @@ if exist "%SYSTEM_EBUILDER%" (
     xcopy "%SYSTEM_EBUILDER%" "%ELECTRON_BUILDER_CACHE_DIR%" /E /I /Y 2>nul | find /i "file" && echo "Cache copied" || echo "Using existing structure"
 )
 
-REM ---------- 4. Prepare Electron Dist (optional, for electronDist usage) ----------
+REM ---------- 4. Prepare Electron Dist (required for a true offline package) ----------
 echo.
 echo [4/6] Preparing Electron Dist directory...
-mkdir "%ELECTRON_DIST_DIR%"
+mkdir "%ELECTRON_DIST_DIR%" 2>nul
 echo Electron Dist: %ELECTRON_DIST_DIR%
-echo If you have a pre-extracted electron-v45.5.0-win32-x64.zip, copy it here:
-echo   xcopy /E "path\to\electron-v45.5.0-win32-x64.zip\*" "%ELECTRON_DIST_DIR%\"
-echo.
-echo If not, the offline build will use %LOCALAPPDATA%\electron\Cache instead.
+REM electron-builder validates its cache over HTTP unless electronDist is set.
+REM Extracting the already-cached zip here is what makes the later build offline.
+call powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\prepare-electron-dist.ps1" -Destination "%ELECTRON_DIST_DIR%"
+if errorlevel 1 (
+    echo [WARN] Electron runtime was not staged.
+    echo        scripts\build-offline.bat will fail fast until a local
+    echo        electron-v45.5.0-win32-x64.zip exists in %LOCALAPPDATA%\electron\Cache.
+)
 
 REM ---------- 5. Prepare FFmpeg (optional) ----------
 echo.

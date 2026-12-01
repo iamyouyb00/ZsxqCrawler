@@ -108,6 +108,14 @@
   - **`npm run build:win`（`scripts\build.bat`）失败**：该脚本第 3 步 `npm ci` 需要联网。
     无网/弱网环境请改用 `scripts\build-offline.bat`；或设 `SKIP_NPM_CI=1` 复用已有
     `node_modules`。失败时脚本会打印提示指向离线脚本。
+  - **离线打包卡住约 10 分钟后报 `Timeout awaiting 'request' for 600000ms`**：
+    `electronDist` 未 staging 时，electron-builder 会先联网校验下载缓存
+    （取 `SHASUMS256.txt`），禁网环境下一直等到 600s 请求超时才失败，看起来像「卡住」。
+    现在 `scripts\build-offline.bat` 在打包前调用
+    `scripts\prepare-electron-dist.ps1`，从 `%LOCALAPPDATA%\electron\Cache` 里
+    已有的 `electron-v*-win32-x64.zip` 解出 `%ELECTRON_DIST_DIR%`（校验 sha256，
+    版本不符自动重解）；本地没有 zip 时立即报错退出，绝不再回退到联网分支。
+    `prepare-offline-cache.bat` 的第 4 步也会真正执行 staging，而不是只打印提示。
   - **端口/进程冲突**：`%TEMP%\zsxq_e2e*` 下的 E2E 测试应用会拉起
     `zsxq-backend.exe` 并占用后端端口。打包前用
     `taskkill /F /T /PID <父进程PID>` 清理整棵进程树。
