@@ -83,6 +83,7 @@ from . import account_info_db as account_info_module
 from . import image_cache_manager as image_cache_module
 from .image_cache_manager import get_image_cache_manager
 from . import image_blob_store as image_blob_module
+from . import image_request_pool as image_request_pool
 from . import image_backfill_progress as image_backfill_progress
 # 使用SQL账号管理器
 from .accounts_sql_manager import get_accounts_sql_manager
@@ -7157,17 +7158,30 @@ def _backfill_blob_from_url(url: str, group_id: str, raw: bytes, content_type: s
 
 def _load_proxy_image_sync(url: str, group_id: Optional[str]) -> Tuple[bytes, str, str]:
     image_cache_module.validate_image_url(url)  # 缓存命中前也必须校验，不能成为任意文件读取入口
+    # 同一张坏图不要在每次渲染时重新排队等超时：短时间内直接快速失败。
+    failure_key = image_request_pool.proxy_failure_key(group_id, url)
+    cached_error = image_request_pool.proxy_failure_message(failure_key)
+    if cached_error:
+        raise HTTPException(status_code=404, detail=cached_error)
     cache_manager = get_image_cache_manager(group_id)
     if cache_manager.is_cached(url):
         cached_path = cache_manager.get_cached_path(url)
         if cached_path and cached_path.exists():
             content_type = mimetypes.guess_type(str(cached_path))[0] or "image/jpeg"
+            image_request_pool.forget_proxy_failure(failure_key)
             return cached_path.read_bytes(), content_type, "HIT"
-    success, cached_path, error = cache_manager.download_and_cache(url, group_id=group_id)
+    success, cached_path, error = cache_manager.download_and_cache(
+        url,
+        timeout=image_request_pool.IMAGE_PROXY_DOWNLOAD_TIMEOUT,
+        group_id=group_id,
+    )
     if success and cached_path and cached_path.exists():
         content_type = mimetypes.guess_type(str(cached_path))[0] or "image/jpeg"
+        image_request_pool.forget_proxy_failure(failure_key)
         return cached_path.read_bytes(), content_type, "MISS"
-    raise HTTPException(status_code=404, detail=f"图片加载失败: {error}")
+    message = f"图片加载失败: {error}"
+    image_request_pool.remember_proxy_failure(failure_key, message)
+    raise HTTPException(status_code=404, detail=message)
 
 
 @app.get("/api/proxy-image")
@@ -7176,7 +7190,14 @@ async def proxy_image(url: str, group_id: str = None):
     try:
         if group_id is not None:
             validate_group_id(group_id)
-        content, content_type, cache_status = await asyncio.to_thread(_load_proxy_image_sync, url, group_id)
+        # 走独立执行器：远程图片下载很慢，绝不能占满 sync 端点共用的默认线程池，
+        # 否则同页的本地 BLOB 图片会排队到「迟迟不加载」。
+        content, content_type, cache_status = await asyncio.get_running_loop().run_in_executor(
+            image_request_pool.get_proxy_executor(),
+            _load_proxy_image_sync,
+            url,
+            group_id,
+        )
         return Response(
             content=content,
             media_type=content_type,

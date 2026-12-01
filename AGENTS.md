@@ -122,6 +122,22 @@
   - Python：`PYTHONIOENCODING=utf-8`
 - **已验证**：`scripts/build-offline.bat` 为 ASCII-only + CRLF，0 non-ASCII 字符，通过 `.gitattributes` 校验。
 
+### 1.6 图片墙显示：抖动与「本地图迟迟不加载」
+
+这两类现象都出在前端并发与后端线程池，不在入库链路，排查时不要先去查 `pending`。
+
+| 现象 | 真实机制 | 修复位置 |
+|------|----------|----------|
+| 图片反复闪烁/抖动 | 失败一次就切换来源（local→network）并替换 DOM 元素，重新发起请求；修复入口插在文档流里，出现/消失改变高度 | `ImageGallery.tsx`：来源只由 props 决定、`<img>` 常驻、失败就地重试、修复入口改浮层 |
+| 显示「本地」但迟迟不加载 | 浏览器对同一 origin 只开 6 条连接；网络图走 `/api/proxy-image` 每次要等远端（最长 20s）。一个群 8000 张图只有几百张入库，翻到图片多的一页时 6 条连接全被代理请求占满，本地 BLOB 排在队尾 | 前端 `image-load-queue.ts` 本地/网络分流限流（本地 4 + 网络 2，合计不超过同源 6）；后端 `image_request_pool.py` 让代理下载走独立执行器，不占默认 40 线程池 |
+
+关键约束：
+
+- 代理下载**必须**用 `image_request_pool.get_proxy_executor()`，不能再用 `asyncio.to_thread`
+  （默认线程池被占满会让同进程所有同步端点排队）。
+- 失败负缓存 TTL 60s，只挡「反复重试等超时」，下载成功会清掉。
+- 图片并发名额在 `onLoad/onError` 后必须立即 `release()`，否则 6 个名额会被已加载的图长期占死。
+
 ### 1.4 关键常量（`backend/main.py`）
 
 | 常量 | 值 | 含义 |
@@ -169,6 +185,9 @@
 | `backend/zsxq_database.py` | `import_topic_data(topic_data, atomic=)`（SAVEPOINT 原子入库） |
 | `backend/zsxq_interactive_crawler.py` | `store_batch_data` 原子导入并统计 `errors` |
 | `backend/crawl_pacing.py` | 采集节奏与 `auto_save_images` 默认值/严格布尔解析 |
+| `backend/image_request_pool.py` | 代理下载独立执行器与失败负缓存（避免占满通用线程池） |
+| `frontend/src/components/ImageGallery.tsx` | 图片墙：视口内加载、本地/网络分流限流、失败就地重试、修复入口 |
+| `frontend/src/lib/image-load-queue.ts` | 图片加载闸门：本地优先、网络限流，保证本地 BLOB 不被排队 |
 | `scripts/diag_image_progress.py` | 进度/签名/失败分布诊断（真实 schema：`blob_skip_at`/`blob_fail_count`/`original_url`） |
 | `scripts/probe_pending_cursor.py` | 待入库游标不重不漏验证 |
 | `scripts/probe_image_fetch.py` | 真实可下载且非占位图验证 |

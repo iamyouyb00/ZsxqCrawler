@@ -45,6 +45,7 @@ MODULES: dict[str, dict] = {
             "test_image_failure_counting.py",
             "test_image_transient_failure.py",
             "test_image_save_policy.py",
+            "test_image_proxy_pool.py",
             "test_topic_import_atomicity.py",
         ],
         "hint": "失败时先看第 4 节专项验证：pending 口径、游标、Cookie 预检",
