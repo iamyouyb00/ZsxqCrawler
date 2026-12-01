@@ -85,6 +85,13 @@ test("production CSP hashes inline Next.js scripts without unsafe-inline/unsafe-
   assert.equal(scriptDirective.includes("unsafe-inline"), false);
   assert.equal(scriptDirective.includes("unsafe-eval"), false);
   assert.ok(csp.includes("connect-src 'self' http://127.0.0.1:8208"));
+  // 图片走后端端口（与前端静态服务不同源），必须显式放行，否则整页图片被 CSP 拦掉。
+  const imgDirective = csp.split(";").find((item) => item.trim().startsWith("img-src"));
+  assert.ok(imgDirective.includes("http://127.0.0.1:8208"), imgDirective);
+  assert.ok(imgDirective.includes("http://localhost:8208"), imgDirective);
   assert.equal(csp.includes("http://127.0.0.1:*"), false);
-  assert.match(getContentSecurityPolicy({ dev: true }), /unsafe-eval/);
+  const devCsp = getContentSecurityPolicy({ dev: true });
+  assert.match(devCsp, /unsafe-eval/);
+  assert.match(devCsp.split(";").find((item) => item.trim().startsWith("img-src")), /http:\/\/127\.0\.0\.1:\*/);
+  assert.match(getContentSecurityPolicy({ backendPort: 9123 }).split(";").find((item) => item.trim().startsWith("img-src")), /http:\/\/127\.0\.0\.1:9123/);
 });

@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import AutoLaunchCard from '@/components/AutoLaunchCard';
 import ProductShell from '@/components/ProductShell';
 import { apiClient, LicenseStatus } from '@/lib/api';
 
@@ -63,11 +64,43 @@ export default function LicensePage() {
 
   const copyMachineCode = async () => {
     if (!status?.machine_code) return;
+    const text = status.machine_code;
+    // 桌面端优先走主进程剪贴板：打包环境里 navigator.clipboard 常被权限策略拒掉。
+    const electronApi = (window as any).electron;
+    if (typeof electronApi?.copyText === 'function') {
+      try {
+        const ok = await electronApi.copyText(text);
+        if (ok !== false) {
+          toast.success('机器码已复制');
+          return;
+        }
+      } catch {
+        // 落到浏览器剪贴板再试一次
+      }
+    }
     try {
-      await navigator.clipboard.writeText(status.machine_code);
+      await navigator.clipboard.writeText(text);
       toast.success('机器码已复制');
     } catch {
-      toast.error('复制失败，请手动选择机器码');
+      try {
+        // 最后的兜底：临时 textarea + execCommand，仍然失败时提示手动选择
+        const area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.opacity = '0';
+        document.body.appendChild(area);
+        area.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(area);
+        if (ok) {
+          toast.success('机器码已复制');
+          return;
+        }
+      } catch {
+        // 忽略，统一走下面的失败提示
+      }
+      toast.error('复制失败，请手动选中机器码后 Ctrl+C');
     }
   };
 
@@ -153,6 +186,15 @@ export default function LicensePage() {
                     />
                   </div>
                   <Button onClick={() => void activate()} disabled={saving}>激活</Button>
+                  <div className="space-y-1 rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground">
+                    <div className="font-medium text-foreground">激活码怎么来</div>
+                    <ol className="list-decimal space-y-0.5 pl-4">
+                      <li>点右侧「复制机器码」，把机器码发给销售方或客服；</li>
+                      <li>对方按机器码签发激活码（形如 PRO-XXXX-XXXX-XXXX），通常一机一码、不通用；</li>
+                      <li>把激活码填进上方输入框点「激活」，成功后授权信息落在本机，离线也能用。</li>
+                    </ol>
+                    <div>重装系统或换机器后机器码会变，需要重新申请。</div>
+                  </div>
                 </div>
               )}
             </CardContent>
@@ -161,7 +203,7 @@ export default function LicensePage() {
           <Card>
             <CardHeader>
               <CardTitle>机器码</CardTitle>
-              <CardDescription>离线激活时请提供该机器码。</CardDescription>
+              <CardDescription>复制后发给销售方换取激活码；离线激活同样用它。</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="rounded-lg border bg-muted/30 p-3 font-mono text-sm break-all">
@@ -175,6 +217,8 @@ export default function LicensePage() {
               </Button>
             </CardContent>
           </Card>
+
+          <AutoLaunchCard className="md:col-span-2" />
 
           <Card className="md:col-span-2">
             <CardHeader><CardTitle>功能范围</CardTitle></CardHeader>
@@ -191,9 +235,9 @@ export default function LicensePage() {
           <Card className="md:col-span-2">
             <CardHeader><CardTitle>关于</CardTitle></CardHeader>
             <CardContent className="grid gap-3 text-sm text-muted-foreground md:grid-cols-3">
-              <div>产品名称：知识星球数据采集器商业版</div>
+              <div>产品名称：知识星球数据采集器</div>
               <div>版本：v1.0.0</div>
-              <div>技术支持：请在正式版中替换为客服邮箱/网站</div>
+              <div>授权与支持：激活码由销售方按机器码签发，凭机器码联系客服即可</div>
             </CardContent>
           </Card>
         </div>

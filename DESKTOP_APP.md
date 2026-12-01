@@ -78,7 +78,9 @@ D:\Tools\ZsxqCrawler\
 
 该目录按社群 ID 分文件夹存放 `zsxq_topics_<id>.db`、`zsxq_files_<id>.db`、`zsxq_columns_<id>.db` 等。菜单中的 Help → About 也会显示当前数据目录与数据库目录路径。
 
-**开机自启**：在原生菜单 `File → Auto Start at Login` 勾选后，Windows/macOS 登录系统时自动启动应用；再次取消勾选即关闭。Linux 不支持此选项。
+**开机自启**：在原生菜单 `File → Auto Start at Login` 或界面「授权与关于 → 系统集成」卡片勾选后，Windows/macOS 登录系统时自动启动应用；再次取消即关闭。Linux 不支持此选项。
+
+两个入口共用同一份状态（`electron/auto-launch.js`）：用户意图存在 `<userData>/desktop-preferences.json` 的 `autoLaunch` 字段，系统注册项只是执行结果；每次启动按偏好把注册项重新对齐到**当前运行的程序**（portable 包注册 `PORTABLE_EXECUTABLE_FILE`），因此换版本、换目录不会出现「菜单勾着但系统里指向旧 exe」。开发模式与 `%TEMP%` 下的临时副本不写注册表，开关会置灰并给出原因。
 
 ### 4. 系统托盘
 

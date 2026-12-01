@@ -13,12 +13,14 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
-import { FolderOpen, Loader2, Settings } from 'lucide-react';
+import { FolderOpen, Loader2, Wrench } from 'lucide-react';
 import { apiClient, AppConfigUpdate, CrawlerRuntimeSettings } from '@/lib/api';
 import { toast } from 'sonner';
 
-interface SystemSettingsDialogProps {
+interface DebugSettingsDialogProps {
   onSaved?: () => void | Promise<void>;
+  /** 触发器文案；调试测试页用默认值，社群详情等入口可覆盖。 */
+  triggerLabel?: string;
 }
 
 const DEFAULT_RUNTIME_SETTINGS: CrawlerRuntimeSettings = {
@@ -29,7 +31,7 @@ const DEFAULT_RUNTIME_SETTINGS: CrawlerRuntimeSettings = {
   debug_mode: false,
 };
 
-export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogProps) {
+export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调试设置' }: DebugSettingsDialogProps) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -39,8 +41,6 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
   const [downloadDir, setDownloadDir] = useState('downloads');
   const [databasePath, setDatabasePath] = useState('');
   const [runtime, setRuntime] = useState<CrawlerRuntimeSettings>(DEFAULT_RUNTIME_SETTINGS);
-  const [autoLaunch, setAutoLaunch] = useState(false);
-  const [hasAutoLaunchApi, setHasAutoLaunchApi] = useState(false);
   const [hasOpenFolderApi, setHasOpenFolderApi] = useState(false);
 
   useEffect(() => {
@@ -70,22 +70,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
         }
 
         const electronApi = (window as any).electron;
-        const canAutoLaunch = typeof electronApi?.getAutoLaunch === 'function';
-        const canOpenFolder = typeof electronApi?.openLocalDatabaseFolder === 'function';
-        if (!cancelled) {
-          setHasAutoLaunchApi(canAutoLaunch);
-          setHasOpenFolderApi(canOpenFolder);
-        }
-        if (canAutoLaunch) {
-          try {
-            const enabled = Boolean(await electronApi.getAutoLaunch());
-            if (!cancelled) setAutoLaunch(enabled);
-          } catch {
-            // 桌面能力不可用时保持默认状态，不阻塞配置编辑。
-          }
-        }
+        if (!cancelled) setHasOpenFolderApi(typeof electronApi?.openLocalDatabaseFolder === 'function');
       } catch (error) {
-        toast.error(`加载系统设置失败: ${error instanceof Error ? error.message : '未知错误'}`);
+        toast.error(`加载调试设置失败: ${error instanceof Error ? error.message : '未知错误'}`);
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -130,20 +117,11 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
         toast.warning(`配置已保存，但运行时设置未生效：${error instanceof Error ? error.message : '爬虫尚未初始化'}`);
       }
 
-      const electronApi = (window as any).electron;
-      if (hasAutoLaunchApi && typeof electronApi?.setAutoLaunch === 'function') {
-        try {
-          await electronApi.setAutoLaunch(autoLaunch);
-        } catch (error) {
-          toast.warning(`开机自启设置失败：${error instanceof Error ? error.message : '未知错误'}`);
-        }
-      }
-
-      toast.success('系统设置已保存');
+      toast.success('调试设置已保存');
       setOpen(false);
       await onSaved?.();
     } catch (error) {
-      toast.error(`保存系统设置失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      toast.error(`保存调试设置失败: ${error instanceof Error ? error.message : '未知错误'}`);
     } finally {
       setSaving(false);
     }
@@ -152,16 +130,16 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
   return (
     <>
       <Button variant="outline" onClick={() => setOpen(true)} className="flex items-center gap-2">
-        <Settings className="h-4 w-4" />
-        系统设置
+        <Wrench className="h-4 w-4" />
+        {triggerLabel}
       </Button>
 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-[640px]">
           <DialogHeader>
-            <DialogTitle>系统设置</DialogTitle>
+            <DialogTitle>调试测试设置</DialogTitle>
             <DialogDescription>
-              编辑连接、目录与运行参数；Cookie 留空表示不修改，数据库路径留空表示恢复自动管理。
+              直接编辑连接、目录与运行参数，属于排查与调试用途；Cookie 留空表示不修改，数据库路径留空表示恢复自动管理。
             </DialogDescription>
           </DialogHeader>
 
@@ -178,9 +156,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                   <p className="text-xs text-muted-foreground">这些字段会合并写入 config.toml，不会覆盖其它配置。</p>
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="settings-cookie">知识星球 Cookie</Label>
+                  <Label htmlFor="debug-cookie">知识星球 Cookie</Label>
                   <Textarea
-                    id="settings-cookie"
+                    id="debug-cookie"
                     value={cookie}
                     onChange={(e) => setCookie(e.target.value)}
                     placeholder={cookieHint}
@@ -190,18 +168,18 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="settings-group-id">命令行群组 ID（可选）</Label>
+                    <Label htmlFor="debug-group-id">命令行群组 ID（可选）</Label>
                     <Input
-                      id="settings-group-id"
+                      id="debug-group-id"
                       value={groupId}
                       onChange={(e) => setGroupId(e.target.value)}
                       placeholder="仅命令行交互模式使用"
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="settings-download-dir">下载目录</Label>
+                    <Label htmlFor="debug-download-dir">下载目录</Label>
                     <Input
-                      id="settings-download-dir"
+                      id="debug-download-dir"
                       value={downloadDir}
                       onChange={(e) => setDownloadDir(e.target.value)}
                       placeholder="downloads"
@@ -209,9 +187,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="settings-database-path">自定义数据库路径（可选）</Label>
+                  <Label htmlFor="debug-database-path">自定义数据库路径（可选）</Label>
                   <Input
-                    id="settings-database-path"
+                    id="debug-database-path"
                     value={databasePath}
                     onChange={(e) => setDatabasePath(e.target.value)}
                     placeholder="留空则由程序自动管理数据库目录"
@@ -222,13 +200,15 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
               <section className="space-y-4">
                 <div>
                   <h3 className="text-sm font-semibold">爬虫运行参数</h3>
-                  <p className="text-xs text-muted-foreground">修改后的运行参数会立即应用到已初始化的爬虫实例。</p>
+                  <p className="text-xs text-muted-foreground">
+                    这里是进程内立即生效的底层参数；采集节奏（请求间隔、长休眠、每批页数）在「采集中心 → 采集设置」统一调整。
+                  </p>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="settings-min-delay">最小请求延迟（秒）</Label>
+                    <Label htmlFor="debug-min-delay">最小请求延迟（秒）</Label>
                     <Input
-                      id="settings-min-delay"
+                      id="debug-min-delay"
                       type="number"
                       min={0.5}
                       max={10}
@@ -238,9 +218,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="settings-max-delay">最大请求延迟（秒）</Label>
+                    <Label htmlFor="debug-max-delay">最大请求延迟（秒）</Label>
                     <Input
-                      id="settings-max-delay"
+                      id="debug-max-delay"
                       type="number"
                       min={1}
                       max={20}
@@ -250,9 +230,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="settings-long-interval">长休眠间隔（请求数）</Label>
+                    <Label htmlFor="debug-long-interval">长休眠间隔（请求数）</Label>
                     <Input
-                      id="settings-long-interval"
+                      id="debug-long-interval"
                       type="number"
                       min={5}
                       max={100}
@@ -261,9 +241,9 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor="settings-timestamp-offset">时间校正（毫秒）</Label>
+                    <Label htmlFor="debug-timestamp-offset">时间校正（毫秒）</Label>
                     <Input
-                      id="settings-timestamp-offset"
+                      id="debug-timestamp-offset"
                       type="number"
                       min={0}
                       max={1000}
@@ -283,29 +263,16 @@ export default function SystemSettingsDialog({ onSaved }: SystemSettingsDialogPr
                 </label>
               </section>
 
-              {(hasAutoLaunchApi || hasOpenFolderApi) && (
+              {hasOpenFolderApi && (
                 <section className="space-y-3">
                   <div>
-                    <h3 className="text-sm font-semibold">桌面集成</h3>
+                    <h3 className="text-sm font-semibold">维护</h3>
                     <p className="text-xs text-muted-foreground">仅在桌面客户端中显示。</p>
                   </div>
-                  {hasAutoLaunchApi && (
-                    <label className="flex cursor-pointer items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={autoLaunch}
-                        onChange={(e) => setAutoLaunch(e.target.checked)}
-                        className="h-4 w-4 accent-emerald-600"
-                      />
-                      开机自动启动
-                    </label>
-                  )}
-                  {hasOpenFolderApi && (
-                    <Button type="button" variant="outline" onClick={() => void handleOpenFolder()} className="flex items-center gap-2">
-                      <FolderOpen className="h-4 w-4" />
-                      打开本地数据库目录
-                    </Button>
-                  )}
+                  <Button type="button" variant="outline" onClick={() => void handleOpenFolder()} className="flex items-center gap-2">
+                    <FolderOpen className="h-4 w-4" />
+                    打开本地数据库目录
+                  </Button>
                 </section>
               )}
             </div>

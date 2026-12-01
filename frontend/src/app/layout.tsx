@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "知识星球数据采集器 · 商业版控制台",
+  title: "知识星球数据采集器 · 控制台",
   description: "社群数据采集、知识资产管理与导出工作台",
 };
 

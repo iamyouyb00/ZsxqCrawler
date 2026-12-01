@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld("electron", {
   },
   selectDirectory: () => ipcRenderer.invoke("select-directory"),
   selectImportFile: () => ipcRenderer.invoke("select-import-file"),
+  copyText: (text) => ipcRenderer.invoke("copy-text", typeof text === "string" ? text : String(text ?? "")),
   onNavigate: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = (_event, route) => {

@@ -65,7 +65,7 @@ class ZSXQInteractiveCrawler:
         self.base_url = "https://api.zsxq.com"
         self.api_endpoint = f"/v2/groups/{group_id}/topics"
 
-        # 反检测配置：默认值取自 config.toml 的 [crawl]，与「系统设置 → 采集设置」一致
+        # 反检测配置：默认值取自 config.toml 的 [crawl]，与「采集中心 → 采集设置」一致
         self.request_count = 0
         self.page_count = 0  # 成功处理的页面数
         self.last_request_time = 0
@@ -655,7 +655,7 @@ class ZSXQInteractiveCrawler:
                     if response.status_code in (401, 403):
                         # 认证失败属于永久性错误，重试无意义，立即标记并中止任务
                         reason = (
-                            "Cookie 已过期或无效（HTTP 401），请在系统设置中更新 Cookie"
+                            "Cookie 已过期或无效（HTTP 401），请在账号中心中更新 Cookie"
                             if response.status_code == 401
                             else "访问被拒绝（HTTP 403），Cookie 可能已失效"
                         )

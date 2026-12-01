@@ -406,7 +406,7 @@ function GroupDetailPageContent() {
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number>(60);
   const [useRandomInterval, setUseRandomInterval] = useState<boolean>(true);
 
-  // 把后端保存的下载节奏同步到页面状态，使「系统设置 → 下载」对任务生效
+  // 把后端保存的下载节奏同步到页面状态，使「采集中心 → 下载设置」对任务生效
   useEffect(() => {
     let cancelled = false;
     apiClient.getDownloaderSettings()

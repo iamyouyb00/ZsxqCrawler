@@ -74,11 +74,16 @@ function getContentSecurityPolicy({ dev = false, inlineScripts = [], backendPort
   const connectSrc = dev
     ? "'self' http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:*"
     : `'self' http://127.0.0.1:${backendPort}`;
+  // 图片（本地 BLOB 与远端代理）都由后端端口提供，和前端静态服务不同源。
+  // 只写 'self' 会让 <img> 请求被 CSP 直接拦掉：接口能通，图片全空白。
+  const imgSrc = dev
+    ? "'self' data: blob: https: http://127.0.0.1:* http://localhost:*"
+    : `'self' data: blob: https: http://127.0.0.1:${backendPort} http://localhost:${backendPort}`;
   return [
     "default-src 'self'",
     scriptSrc,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: https:",
+    `img-src ${imgSrc}`,
     "font-src 'self' data:",
     `connect-src ${connectSrc}`,
     "frame-ancestors 'none'",

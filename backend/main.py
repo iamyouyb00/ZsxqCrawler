@@ -4335,7 +4335,7 @@ def run_scheduled_cycle_task(task_id: str, group_ids: List[str], run_crawl: bool
                     # 定时任务触发时强制刷新账号检测，避免使用启动时 DNS 故障留下的失效 Cookie 映射
                     cookie = get_cookie_for_group(group_id, force_refresh=True)
                     if not cookie or cookie == "your_cookie_here":
-                        raise ValueError("未找到可用 Cookie，请在系统设置或账号管理中更新")
+                        raise ValueError("未找到可用 Cookie，请在账号中心或调试测试页更新")
                     path_manager = get_db_path_manager()
                     db_path = path_manager.get_topics_db_path(group_id)
                     crawler = ZSXQInteractiveCrawler(

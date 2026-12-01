@@ -138,6 +138,7 @@
 |------|----------|----------|
 | 图片反复闪烁/抖动 | 失败一次就切换来源（local→network）并替换 DOM 元素，重新发起请求；修复入口插在文档流里，出现/消失改变高度 | `ImageGallery.tsx`：来源只由 props 决定、`<img>` 常驻、失败就地重试、修复入口改浮层 |
 | 显示「本地」但迟迟不加载 | 浏览器对同一 origin 只开 6 条连接；网络图走 `/api/proxy-image` 每次要等远端（最长 20s）。一个群 8000 张图只有几百张入库，翻到图片多的一页时 6 条连接全被代理请求占满，本地 BLOB 排在队尾 | 前端 `image-load-queue.ts` 本地/网络分流限流（本地 4 + 网络 2，合计不超过同源 6）；后端 `image_request_pool.py` 让代理下载走独立执行器，不占默认 40 线程池 |
+| **安装版整页图片全白**（开发模式正常） | 打包后前端由静态服务在随机端口提供，图片全部来自 `http://127.0.0.1:<backendPort>`，与页面**不同源**。CSP 的 `img-src` 若只写 `'self'`，浏览器会在发起请求前就拦掉所有 `<img>`：接口正常、控制台报 `violates ... img-src`、后端日志里**收不到任何图片请求** | `electron/security.js` 的 `getContentSecurityPolicy()`：`img-src` 必须显式带上 `http://127.0.0.1:<backendPort>`（dev 用 `http://127.0.0.1:*`）；回归用例在 `electron/security.test.js` |
 
 关键约束：
 
@@ -158,6 +159,19 @@
 | `GLOBAL_API_MAX_RETRIES` | 10 | 1059/临时故障单次刷新内的最大重试次数 |
 | `TRANSIENT_HTTP_STATUS` | `{408, 425, 429}` | 判为临时故障的 HTTP 状态 |
 | `TOPIC_GONE_ERROR_CODES` | `(1007, 1011)` | 判为内容级不可恢复的业务码 |
+
+### 1.7 界面信息架构（改名前请先读）
+
+侧栏顺序：概览 / 社群管理 / 采集中心 / 数据中心 / 账号中心 / **调试测试（`/settings`）** / 授权与关于 / 使用手册。
+
+- **采集与下载节奏在采集中心**：`CollectionPacingCards` 是 `CrawlSettingsDialog`、`DownloadSettingsDialog` 的唯一挂载点；
+  这两个弹窗的 `DialogContent` 必须保留 `max-h-[calc(100dvh-2rem)]` + `grid-rows-[auto_minmax(0,1fr)_auto]` + 中段
+  `min-h-0 overflow-y-auto`，否则窗口不够高时「保存」按钮会跑到屏幕外（基础类是 grid，不要改成 flex 行）。
+- **开机自启只有一条状态链**：`electron/auto-launch.js`（偏好存 `<userData>/desktop-preferences.json`，启动时 `sync()`
+  把注册项对齐到当前 exe）。UI 入口是「授权与关于 → 系统集成」的 `AutoLaunchCard`，与原生菜单
+  `File → Auto Start at Login` 共用同一状态；不要把它再加回设置弹窗，也不要直接读写 `getLoginItemSettings()` 判断状态
+  （按 exe 路径匹配，换目录必失真）。
+- **调试测试页只放技术项**：Cookie / 命令行群组 ID / 库路径 / 底层延迟（`DebugSettingsDialog`）、数据目录、MCP 提示词。
 
 ---
 

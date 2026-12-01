@@ -179,7 +179,8 @@ export default function CrawlSettingsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      {/* 弹窗按视口限高：头尾固定、中段滚动，窗口再矮也能点到「保存设置」 */}
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle>采集频率设置</DialogTitle>
           <DialogDescription>
@@ -187,7 +188,7 @@ export default function CrawlSettingsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
+        <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain py-4 pr-1">
           <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200 p-3">
             <input
               type="checkbox"

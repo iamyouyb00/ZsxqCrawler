@@ -7,7 +7,7 @@ function Card({ className, ...props }: React.ComponentProps<"div">) {
     <div
       data-slot="card"
       className={cn(
-        // 商业版：白色表面、细边框与统一圆角
+        // 白色表面、细边框与统一圆角
         "bg-card text-card-foreground flex flex-col gap-4 rounded-xl border border-border py-4",
         className
       )}

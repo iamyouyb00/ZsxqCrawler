@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地授权状态管理，供商业版 UI 与后端接口使用。"""
+"""本地授权状态管理，供界面与后端接口使用。"""
 
 from datetime import datetime, timedelta, timezone
 import hashlib

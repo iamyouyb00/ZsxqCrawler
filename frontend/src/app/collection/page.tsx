@@ -7,6 +7,7 @@ import { ArrowRight, CalendarClock, History, Loader2, RefreshCw, Timer } from 'l
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import CollectionPacingCards from '@/components/CollectionPacingCards';
 import ProductShell from '@/components/ProductShell';
 import SchedulePanel from '@/components/SchedulePanel';
 import TaskPanel from '@/components/TaskPanel';
@@ -169,6 +170,16 @@ export default function CollectionPage() {
             </CardContent>
           </Card>
         </div>
+
+        <section className="space-y-3">
+          <div>
+            <h2 className="text-sm font-semibold">采集与下载节奏</h2>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              话题、评论、文件与图片请求的间隔、长休眠、每批页数，以及采集时是否保存图片。
+            </p>
+          </div>
+          <CollectionPacingCards />
+        </section>
       </div>
 
       <Dialog open={scheduleOpen} onOpenChange={setScheduleOpen}>

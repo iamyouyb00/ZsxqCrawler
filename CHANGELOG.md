@@ -17,8 +17,16 @@
 
 ### 变更
 - 开发模式与安装版共用同一份数据目录：`backend/packaged_path.py` 的 `get_data_dir()` 在未收到 `ZSXQ_DATA_DIR` 时回落到 Electron `userData`（Windows 为 `%APPDATA%\zsxq-crawler-desktop`），`electron/main.js` 的 `getDataDir()` 去掉开发模式的仓库根目录分支。此前 `npm run dev`、直接运行后端脚本与安装版各自维护一份互不包含的库，话题、已入库图片与图片入库进度都会分裂。现在三类入口读写同一批库；`npm run dev` 首次启动还会把仓库根目录的旧数据逐项并入 userData——`migrateData` 新增按来源覆盖迁移项列表的能力，仓库根目录排除版本库自带的 `images/` 文档截图，同名 SQLite 仍不会被覆盖，旧目录一律保留。另新增 `tests/conftest.py`，在导入被测模块前把数据目录固定到临时目录，避免 pytest 打开并改写真实 userData（`ensure_ca_bundle()` 会覆盖其中的 `output/cacert.pem`）
+- 去掉「商业版」品牌词：侧栏副标题、页脚、窗口标题、原生「关于」窗口、用户协议、授权页与文档统一为「知识星球数据采集器」，界面不再出现「商业版 / 商业版控制台」；授权与合规文件里的产品名同步替换
+- 「系统设置」页更名为「调试测试」并重新分工：采集设置、下载设置移入「采集中心」的「采集与下载节奏」区（与创建采集任务的入口放在一起，`CollectionPacingCards`）；开机自启移入「授权与关于」的「系统集成」卡片（勾选即生效，不再依赖设置弹窗保存）；调试测试页只保留连接与运行参数、数据目录、开发者工具三项，并在页首提示新位置。侧栏、顶栏按钮、使用手册与文档同步更新
 
 ### 修复
+- 安装版整页图片全白（开发模式正常）：打包版前端由 `startStaticServer()` 在随机端口提供，而图片全部来自 `http://127.0.0.1:<backendPort>`，属**不同源**；`electron/security.js` 的 CSP 只写了 `img-src 'self' data: blob: https:`，浏览器在发起请求前就拦掉所有 `<img>`——接口全 200、控制台报 `violates ... img-src`、后端日志收不到任何图片请求。现在 `img-src` 显式带上后端源（生产 `http://127.0.0.1:<backendPort>` / `http://localhost:<backendPort>`，开发 `http://127.0.0.1:*`），`electron/security.test.js` 补断言；已用同款 CSP 探针页复现前后差异（`naturalWidth` 0 → 1080）
+- 开机自启「菜单勾着但设置里没勾、开机也不启动」：状态原先寄生在「当前 exe 路径对应的系统注册项」上，`getLoginItemSettings()` 按路径匹配，复制/换版本/换目录必失配；注册项一旦指向临时副本，重启后那条路径就不是用户实际使用的程序。新增 `electron/auto-launch.js` 作为唯一状态机：用户意图持久化到 `<userData>/desktop-preferences.json` 的 `autoLaunch`，每次启动 `sync()` 把系统启动项**重新对齐到当前 exe**（portable 用 `PORTABLE_EXECUTABLE_FILE`，避免注册临时解包副本），开发模式与 `%TEMP%` 下的临时副本一律拒写并返回原因；菜单项、IPC 与界面共用同一份 `{supported, reason, enabled, path}` 状态，菜单在不可用环境置灰。回归测试见 `electron/auto-launch.test.js`（6 项）
+- 采集/下载设置弹窗高度超出窗口，「保存」按钮点不到：`CrawlSettingsDialog`、`DownloadSettingsDialog` 的 `DialogContent` 加 `max-h-[calc(100dvh-2rem)]` 并改成 `grid-rows-[auto_minmax(0,1fr)_auto]`（基础类是 grid，不能用 flex 行），中段内容 `min-h-0 overflow-y-auto`，窗口 718×763 下弹窗上下各留 16px、页脚按钮完整可见
+- 开机自启在临时目录里被误判成「不可用」：装到 `%TEMP%` 下的副本（E2E 安装、解包目录）现在可以正常勾选，只在卡片上标注「目录被清理后会失效，建议安装到固定目录」；`ephemeral` 从 `reason` 降级为 `warning`，dev 模式与非 Windows/macOS 仍然禁用
+- 机器码复制失败：打包环境的 `navigator.clipboard` 常被权限策略拒绝（页面由随机端口静态服务提供）。新增 `copy-text` IPC（主进程 `clipboard.writeText` 并读回校验），前端按「主进程 → 浏览器剪贴板 → `execCommand`」三级回退，全部失败才提示手动 Ctrl+C
+- 「激活码从哪来」在产品里没有说明：授权页补「激活码怎么来」三步（复制机器码 → 发给销售方按机器码签发 → 填激活码激活），机器码卡片说明改为「复制后发给销售方换取激活码」，并提示换机器/重装系统后机器码会变
 - 图片入库把系统级瞬时故障当成单图失败，导致可救回的图片被永久钉死：旧实现里任何「没拿到图」都落到默认的 `mark_image_failure(mark_skip=True)`，累计 3 次就写 `blob_skip_at`，于是网络抖动、限流、5xx 也会把图片判成不可恢复。真实取证显示一轮 60 次失败对应的图片事后重放，结果全是「`deleted(1007)`」或「下载成功」——当轮失败来自系统级瞬时故障而非坏图。现在按能否自愈分三类严格区分：
   1. **内容级不可恢复**（`1007` 话题已删、`1011` 作者被拉黑、刷新成功但详情里已无此图）：立即 `mark_images_unrecoverable()` 写 `blob_skip_at`；
   2. **平台临时风控**（`code=1059`）：新增 `mark_image_failure(..., mark_skip=False)`，只累计 `blob_fail_count` 用于观测与熔断，**绝不写 `blob_skip_at`**；同话题累计到 `IMAGE_REFRESH_BLOCK_LIMIT` 熔断长休眠后继续；

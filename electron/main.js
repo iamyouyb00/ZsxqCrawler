@@ -1,4 +1,4 @@
-const { app, BrowserWindow, dialog, ipcMain, Menu, shell, Tray } = require("electron");
+const { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, shell, Tray } = require("electron");
 const crypto = require("crypto");
 const { spawn, spawnSync } = require("child_process");
 const path = require("path");
@@ -9,6 +9,7 @@ const {
   getContentSecurityPolicy, getInlineScriptHashes, getTrustedOrigin, getGroupDownloadsDir,
   isAllowedNavigationRoute, isSafeExternalUrl, isValidGroupId,
 } = require("./security");
+const { createAutoLaunch } = require("./auto-launch");
 
 // 每次应用启动生成独立凭据，只通过 preload 注入受信任页面并传给本地后端。
 const backendToken = crypto.randomBytes(32).toString("hex");
@@ -33,6 +34,16 @@ const BACKEND_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 function isDev() {
   return !app.isPackaged;
+}
+
+let autoLaunchHandle = null;
+
+/** 懒加载：app.getPath("userData") 需要在 app 初始化之后取，懒加载同时保证只有一个实例。 */
+function autoLaunch() {
+  if (!autoLaunchHandle) {
+    autoLaunchHandle = createAutoLaunch({ app, isDev: isDev() });
+  }
+  return autoLaunchHandle;
 }
 
 /** 精确匹配当前渲染器 origin，不信任其他本机端口或路径。 */
@@ -181,9 +192,11 @@ function buildApplicationMenu() {
           ? [{
               type: "checkbox",
               label: "Auto Start at Login",
-              checked: app.getLoginItemSettings().openAtLogin,
+              enabled: autoLaunch().status().supported,
+              checked: autoLaunch().status().enabled,
               click: (item) => {
-                app.setLoginItemSettings({ openAtLogin: item.checked });
+                autoLaunch().apply(item.checked);
+                // 重建成注册项里的真实状态，避免勾选态和系统状态不一致
                 buildApplicationMenu();
               },
             }]
@@ -234,7 +247,7 @@ function buildApplicationMenu() {
             const choice = dialog.showMessageBoxSync(mainWindow, {
               type: "info",
               title: "关于",
-              message: "知识星球数据采集器 · 商业版控制台",
+              message: "知识星球数据采集器",
               detail: [
                 `版本：${app.getVersion()}`,
                 `授权：本地授权模式（可在「授权与关于」页查看）`,
@@ -837,6 +850,8 @@ if (!gotSingleInstanceLock) {
       return;
     }
     try {
+      // 先按偏好把开机自启注册项对齐到当前 exe，再构建菜单，菜单勾选态才准。
+      autoLaunch().sync();
       buildApplicationMenu();
       createTray();
       migrateLegacyData();
@@ -900,17 +915,23 @@ handleTrustedIpc("get-data-dir", () => getDataDir());
 handleTrustedIpc("open-local-database-folder", () => openLocalDatabaseFolder());
 handleTrustedIpc("open-group-download-folder", (_event, groupId) => openGroupDownloadFolder(groupId));
 
+// 页面里的 navigator.clipboard 在打包环境常因权限策略被拒，复制走主进程的剪贴板。
+handleTrustedIpc("copy-text", (_event, text) => {
+  const value = typeof text === "string" ? text : String(text ?? "");
+  if (!value) return false;
+  clipboard.writeText(value);
+  return clipboard.readText() === value;
+});
+
 handleTrustedIpc("get-auto-launch", () => {
-  if (process.platform !== "win32" && process.platform !== "darwin") return false;
-  return app.getLoginItemSettings().openAtLogin;
+  return autoLaunch().status();
 });
 
 handleTrustedIpc("set-auto-launch", (_event, enabled) => {
-  if (typeof enabled !== "boolean") return false;
-  if (process.platform !== "win32" && process.platform !== "darwin") return false;
-  app.setLoginItemSettings({ openAtLogin: !!enabled });
+  if (typeof enabled !== "boolean") return autoLaunch().status();
+  const status = autoLaunch().apply(enabled);
   buildApplicationMenu();
-  return app.getLoginItemSettings().openAtLogin;
+  return status;
 });
 
 handleTrustedIpc("select-import-file", async () => {

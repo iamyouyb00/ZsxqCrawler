@@ -150,7 +150,7 @@ class ZSXQFileDownloader:
             long_sleep_interval_min/max: 随机长休眠范围（秒）
 
         未显式传入的节奏参数会回落到 config.toml 的 [crawl] 段，
-        这样「系统设置 → 下载设置」对后台下载任务真正生效，且重启后不丢失。
+        这样「采集中心 → 下载设置」对后台下载任务真正生效，且重启后不丢失。
         """
         self.cookie = self.clean_cookie(cookie)
         self.group_id = group_id

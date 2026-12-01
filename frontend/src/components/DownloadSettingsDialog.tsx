@@ -179,7 +179,8 @@ export default function DownloadSettingsDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-[500px]">
+      {/* 与采集设置一致：视口限高，头尾固定、中段滚动 */}
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-[500px]">
         <DialogHeader>
           <DialogTitle>下载频率设置</DialogTitle>
           <DialogDescription>
@@ -187,7 +188,7 @@ export default function DownloadSettingsDialog({
           </DialogDescription>
         </DialogHeader>
 
-        <div className="space-y-4 py-4">
+        <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain py-4 pr-1">
           {/* 间隔模式选择 */}
           <div className="space-y-2">
             <Label>间隔模式</Label>
@@ -433,19 +434,20 @@ export default function DownloadSettingsDialog({
           </div>
         </div>
 
-        {saveError && (
-          <p role="alert" className="text-sm text-destructive">{saveError}</p>
-        )}
-
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={handleCancel} disabled={saving}>
-            取消
-          </Button>
-          <Button type="button" onClick={() => void handleSave()} disabled={saving}>
-            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-            保存设置
-          </Button>
-        </DialogFooter>
+        <div className="space-y-2">
+          {saveError && (
+            <p role="alert" className="text-sm text-destructive">{saveError}</p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={handleCancel} disabled={saving}>
+              取消
+            </Button>
+            <Button type="button" onClick={() => void handleSave()} disabled={saving}>
+              {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+              保存设置
+            </Button>
+          </DialogFooter>
+        </div>
       </DialogContent>
     </Dialog>
   );

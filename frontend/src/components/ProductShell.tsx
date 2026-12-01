@@ -36,7 +36,7 @@ const NAV_ITEMS = [
   { href: '/collection', label: '采集中心', icon: Activity },
   { href: '/data', label: '数据中心', icon: Database },
   { href: '/accounts', label: '账号中心', icon: ShieldCheck },
-  { href: '/settings', label: '系统设置', icon: Settings },
+  { href: '/settings', label: '调试测试', icon: Settings },
   { href: '/license', label: '授权与关于', icon: KeyRound },
   { href: '/manual', label: '使用手册', icon: BookOpen },
 ];
@@ -160,7 +160,7 @@ export default function ProductShell({ title, description, actions, children }: 
             {!collapsed && (
               <span className="min-w-0">
                 <span className="block truncate text-sm font-semibold">知识星球数据采集器</span>
-                <span className="block truncate text-[11px] text-muted-foreground">商业版控制台</span>
+                <span className="block truncate text-[11px] text-muted-foreground">控制台</span>
               </span>
             )}
           </Link>
@@ -242,7 +242,7 @@ export default function ProductShell({ title, description, actions, children }: 
                 <img src="/zsxq-logo.svg" alt="Logo" className="h-9 w-9 shrink-0 rounded-lg" />
                 <span className="min-w-0">
                   <span className="block truncate text-sm font-semibold">知识星球数据采集器</span>
-                  <span className="block truncate text-[11px] text-muted-foreground">商业版控制台</span>
+                  <span className="block truncate text-[11px] text-muted-foreground">控制台</span>
                 </span>
               </Link>
               <Button
@@ -318,7 +318,7 @@ export default function ProductShell({ title, description, actions, children }: 
                 </Badge>
               </Link>
               <Link href="/settings">
-                <Button variant="outline" size="sm">设置</Button>
+                <Button variant="outline" size="sm" title="调试测试">调试</Button>
               </Link>
             </div>
           </div>
@@ -339,7 +339,7 @@ export default function ProductShell({ title, description, actions, children }: 
         <main className="min-h-0 min-w-0 flex-1 overflow-y-auto p-4 md:p-6">{children}</main>
 
         <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-4 py-2 text-xs text-muted-foreground md:px-6">
-          <span>知识星球数据采集器 · 商业版</span>
+          <span>知识星球数据采集器</span>
           <span className="flex items-center gap-4">
             <Link href="/manual" className="hover:text-foreground hover:underline">使用手册</Link>
             <Link href="/terms" className="hover:text-foreground hover:underline">用户协议</Link>

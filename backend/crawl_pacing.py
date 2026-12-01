@@ -3,7 +3,7 @@
 """统一的爬取节奏配置。
 
 所有会发请求的任务（话题采集、评论补抓、文件收集、图片入库）都从这里取间隔，
-数据来源是 config.toml 的 [crawl] 段，与「系统设置 → 采集设置」面板一致：
+数据来源是 config.toml 的 [crawl] 段，与「采集中心 → 采集设置」面板一致：
 
     [crawl]
     crawl_interval_min = 2.0      # 每次请求后的随机等待下限（秒）
@@ -34,7 +34,7 @@ CRAWL_SETTING_DEFAULTS: Dict[str, Any] = {
     # 手动/定时采集是否自动把图片写入数据库；默认按需保存。
     "auto_save_images": False,
     # 文件下载节奏：此前只存在于内存单例里，重启即丢且对 Web 下载任务无效。
-    # 统一放进 [crawl]，让「系统设置 → 下载设置」真正作用于后台下载任务。
+    # 统一放进 [crawl]，让「采集中心 → 下载设置」真正作用于后台下载任务。
     "download_interval_min": 15.0,
     "download_interval_max": 30.0,
     "download_files_per_batch": 10,
