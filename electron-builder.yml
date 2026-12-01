@@ -52,7 +52,11 @@ win:
 nsis:
   oneClick: false
   include: installer.nsh
-  perMachine: false
+  # 装给所有用户：默认目录 %PROGRAMFILES%\知识星球数据采集器（C:\Program Files\...），
+  # 安装/升级时需要管理员授权（UAC）。若只要当前用户，单次构建可覆盖：
+  #   npx --no-install electron-builder --win --x64 --config.nsis.perMachine=false
+  perMachine: true
+  allowElevation: true
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true

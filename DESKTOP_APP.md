@@ -18,19 +18,18 @@ ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无�
 ### 1. 安装版（Windows）
 
 1. 双击 `ZsxqCrawler-Setup-x.x.x.exe`
-2. 选择安装目录，完成安装
+2. 默认装到 `C:\Program Files\知识星球数据采集器`（安装给所有用户，需要管理员授权；向导里可改目录）
 3. 从桌面快捷方式或开始菜单启动
 4. 首次启动会自动启动内置后端服务，并打开主窗口
 
-数据默认保存在**安装目录**（与绿色版一致，便于查找和整体迁移）：
+数据**不随安装目录走**，始终保存在用户数据目录 `%APPDATA%\zsxq-crawler-desktop\`：
 
 ```
-<安装目录>\                       # 默认为 C:\Users\<用户名>\AppData\Local\Programs\zsxq-crawler-desktop\
-├── ZsxqCrawler.exe
-├── resources\                  # 程序资源（勿修改）
+%APPDATA%\zsxq-crawler-desktop\
 ├── config.toml                 # 账号与采集参数配置（自动生成）
 ├── schedule.toml               # 定时采集+下载配置（在「定时采集」中保存后生成）
 ├── schedule_runs.json          # 定时采集次数与最近一周的采集日志（自动生成）
+├── desktop-preferences.json    # 桌面偏好（开机自启等）
 └── output\
     ├── databases\              # SQLite 数据库
     ├── logs\                   # 日志（含 imports\ 导入报告）
@@ -42,9 +41,9 @@ ZsxqCrawler 桌面应用版基于 Electron + PyInstaller 打包。安装后无�
 
 > `config.toml` 与 `schedule.toml` 相互独立：前者由「账号管理 / 采集下载设置」写入，后者只由「定时采集」写入，不会被对方覆盖。
 
-> **升级请注意**：数据现在跟随安装目录，**卸载或覆盖安装目录会删除数据**。升级前请先备份 `config.toml`、`schedule.toml` 和 `output\` 目录，或使用应用内「导出」功能保存数据包。
+> 装到 `C:\Program Files` **不会**让程序往受保护目录写数据；换安装目录、覆盖升级都不影响上面这份数据。卸载默认保留该目录（`deleteAppDataOnUninstall: false`）。
 
-> 若安装目录不可写（如装到 `C:\Program Files` 且无管理员权限），应用会自动回退到系统用户数据目录 `%APPDATA%\zsxq-crawler-desktop\`。首次以新版本启动时，若检测到旧目录中有数据而安装目录为空，会自动**复制**一份到安装目录（旧目录保留作为备份）。
+> **升级请注意**：旧版本曾把数据放在安装目录（如 `%LOCALAPPDATA%\Programs\zsxq-crawler-desktop\`）。新版本首次启动时 `migrateLegacyData()` 会把旧目录数据逐项复制到 `%APPDATA%\zsxq-crawler-desktop\`，旧目录保留作备份；升级前仍建议导出一次数据包。
 
 ### 2. 绿色免安装版（Windows）
 
