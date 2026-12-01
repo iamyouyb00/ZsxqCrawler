@@ -101,6 +101,16 @@
   - `electronDist` 必须包含完整 electron 运行时，而不仅仅是 `electron.exe`
   - `pip --no-index` 需 wheelhouse 完整（`hatchling`、`pyinstaller` 等）；默认 `SKIP_PIP_INSTALL=1` 最省
   - `npm.cmd ci --offline` 要求 `npm_config_cache` 已被 `prepare-offline-cache.bat` 填充，否则明确失败而非下载
+  - **打包报 `EPERM`/`EBUSY`/`Cannot delete`**：已安装版或 `dist\win-unpacked` 里的
+    `electron.exe` / `zsxq-backend.exe` 正在运行，Windows 锁住了文件。先彻底退出应用
+    （含托盘、残留 `zsxq-backend.exe`），再重新打包。`build-offline.bat` 现在会在
+    `[4/4]` 前预检这两个文件，被占用时直接给出明确错误而不是让 electron-builder 抛异常。
+  - **`npm run build:win`（`scripts\build.bat`）失败**：该脚本第 3 步 `npm ci` 需要联网。
+    无网/弱网环境请改用 `scripts\build-offline.bat`；或设 `SKIP_NPM_CI=1` 复用已有
+    `node_modules`。失败时脚本会打印提示指向离线脚本。
+  - **端口/进程冲突**：`%TEMP%\zsxq_e2e*` 下的 E2E 测试应用会拉起
+    `zsxq-backend.exe` 并占用后端端口。打包前用
+    `taskkill /F /T /PID <父进程PID>` 清理整棵进程树。
 
 #### 1.5.2 编码规范（Windows cmd + Python）
 

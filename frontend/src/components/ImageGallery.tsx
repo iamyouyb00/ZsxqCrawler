@@ -1,7 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import { ImageOff } from 'lucide-react';
+import { ImageOff, RotateCcw, Wrench } from 'lucide-react';
+import { toast } from 'sonner';
 import Lightbox from 'yet-another-react-lightbox';
 import Zoom from 'yet-another-react-lightbox/plugins/zoom';
 import Fullscreen from 'yet-another-react-lightbox/plugins/fullscreen';
@@ -16,7 +17,8 @@ interface ImageVariant {
 
 interface ImageData {
   image_id?: string | number;
-  source?: 'local' | 'network' | 'unavailable';
+  /** 来源：'local' | 'network' | 'unavailable' 或 'account|local' 混合来源 */
+  source?: 'local' | 'network' | 'unavailable' | 'account|local';
   original?: ImageVariant;
   large?: ImageVariant;
   thumbnail?: ImageVariant;
@@ -34,29 +36,43 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
   const [currentImageIndex, setCurrentImageIndex] = useState(0);
   const [blobFailed, setBlobFailed] = useState<Set<string>>(new Set());
   const [networkFailed, setNetworkFailed] = useState<Set<string>>(new Set());
+  /** 每次手动重试递增，参与 img key 以强制重建元素、绕过失败缓存 */
+  const [refreshKey, setRefreshKey] = useState(0);
+  const [repairing, setRepairing] = useState(false);
 
   if (!images || images.length === 0) return null;
 
   const imageKey = (image: ImageData, index = 0) => String(image.image_id ?? `index-${index}`);
+  /** 提取来源前缀，兼容 'account|local' 这种混合来源 */
+  const sourcePrefix = (src: string | undefined) => (src ? src.split('|')[0] : '');
   const remoteUrlFor = (image: ImageData) => image.large?.url || image.original?.url || image.thumbnail?.url || '';
   const failureKeyFor = (image: ImageData, index = 0) => (
-    `${imageKey(image, index)}:${image.source ?? 'unknown'}:${remoteUrlFor(image)}`
+    `${imageKey(image, index)}:${sourcePrefix(image.source)}:${remoteUrlFor(image)}`
   );
   const blobUrlFor = (image: ImageData, index = 0) => {
-    // 后端已明确来源时，网络图片不再先请求一次必然 404 的本地接口。
-    if (image.source === 'network' || image.source === 'unavailable') return '';
+    // 确定实际来源（兼容 'account|local' 等混合标记）
+    const actualSource = sourcePrefix(image.source);
+    // 只有当来源明确为 'local' 时，才请求本地 BLOB URL
+    if (actualSource !== 'local') return '';
     if (!groupId || image.image_id === undefined || image.image_id === null || image.image_id === '') return '';
     if (blobFailed.has(failureKeyFor(image, index))) return '';
     return apiClient.getDbImageUrl(groupId, image.image_id);
   };
   const displayUrlFor = (image: ImageData, index = 0) => blobUrlFor(image, index) || remoteUrlFor(image);
+  /** 判断显示来源：优先检查 actualSource，其次检查 blobUrl 是否可用 */
   const displaySourceFor = (image: ImageData, index = 0): 'local' | 'network' | 'unavailable' => {
-    if (image.source === 'unavailable') return 'unavailable';
+    const actualSource = sourcePrefix(image.source);
+    // 1. 来源直接标记为 'local' 或 'account|local' → 视为本地
+    if (actualSource === 'local') return 'local';
+    // 2. 有效的本地 BLOB URL → 显示为 local
     if (blobUrlFor(image, index)) return 'local';
+    // 3. 回退：有远程 URL 且未在网络失败集合中 → 显示为 network
     const remoteUrl = remoteUrlFor(image);
-    if (!remoteUrl || networkFailed.has(failureKeyFor(image, index))) return 'unavailable';
-    return 'network';
+    if (remoteUrl && !networkFailed.has(failureKeyFor(image, index))) return 'network';
+    // 4. 否则 → 显示为 unavailable
+    return 'unavailable';
   };
+  /** 只保留那些有可显示来源的图片 */
   const displayableImages = images
     .map((image, index) => ({ image, index }))
     .filter(({ image, index }) => displaySourceFor(image, index) !== 'unavailable');
@@ -83,6 +99,31 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
     }
   };
 
+  /** 前端重试：清空失败缓存并强制重建 img 元素（修复瞬时网络失败/失败缓存误判） */
+  const reloadImages = () => {
+    setBlobFailed(new Set());
+    setNetworkFailed(new Set());
+    setRefreshKey((prev) => prev + 1);
+  };
+
+  /** 后端修复：清零 blob_skip_at 并重新排队入库（修复误标跳过/未入库的图片） */
+  const repairImages = async () => {
+    if (!groupId || repairing) return;
+    setRepairing(true);
+    try {
+      const result = await apiClient.retrySkippedImages(groupId);
+      toast.success(result.message || `已重置跳过标记，正在重新入库`);
+      // 后端会异步入库，先清前端失败缓存，稍后刷新页面即可看到本地图片
+      reloadImages();
+    } catch (error: any) {
+      toast.error(error?.message || '启动图片修复失败');
+    } finally {
+      setRepairing(false);
+    }
+  };
+
+  const hasUnavailable = images.some((image, index) => displaySourceFor(image, index) === 'unavailable');
+
   return (
     <div className={`space-y-2 w-full max-w-full overflow-hidden ${className}`}>
       <div className="flex gap-2 overflow-x-auto pb-2 w-full">
@@ -94,6 +135,7 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
             <div key={key} className={`relative flex-shrink-0 ${getSizeClasses()}`}>
               {source !== 'unavailable' && displayUrl ? (
                 <img
+                  key={`${key}-${refreshKey}`}
                   src={source === 'local' ? displayUrl : apiClient.getProxyImageUrl(displayUrl, groupId)}
                   alt={`话题图片 ${index + 1}`}
                   className="w-full h-full rounded-lg border border-gray-200 cursor-pointer hover:opacity-90 transition-opacity object-cover"
@@ -102,7 +144,9 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
                   onClick={() => handleThumbnailClick(image, index)}
                   onError={() => {
                     const failureKey = failureKeyFor(image, index);
-                    if (source === 'local') {
+                    // 根据当前来源类型记录失败键
+                    const actualSource = sourcePrefix(image.source);
+                    if (actualSource === 'local') {
                       setBlobFailed((prev) => new Set(prev).add(failureKey));
                     } else {
                       setNetworkFailed((prev) => new Set(prev).add(failureKey));
@@ -133,6 +177,31 @@ const ImageGallery: React.FC<ImageGalleryProps> = ({ images, className = '', siz
           );
         })}
       </div>
+
+      {/* 出现不可用图片时提供人为修复入口 */}
+      {hasUnavailable && (
+        <div className="flex items-center gap-3">
+          <button
+            onClick={reloadImages}
+            className="text-sm text-blue-600 cursor-pointer flex items-center gap-1 hover:text-blue-700"
+            title="清空前端失败缓存并重新请求图片"
+          >
+            <RotateCcw className="w-4 h-4" />
+            重新加载
+          </button>
+          {groupId && (
+            <button
+              onClick={() => void repairImages()}
+              disabled={repairing}
+              className="text-sm text-orange-600 cursor-pointer flex items-center gap-1 hover:text-orange-700 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="清零该群组图片的跳过标记并重新入库"
+            >
+              <Wrench className="w-4 h-4" />
+              {repairing ? '修复中…' : '修复图片'}
+            </button>
+          )}
+        </div>
+      )}
 
       <Lightbox
         open={lightboxOpen}

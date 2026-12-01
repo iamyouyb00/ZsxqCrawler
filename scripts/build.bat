@@ -25,8 +25,12 @@ if errorlevel 1 goto :error
 REM 3. 安装 Electron 依赖
 echo.
 echo [3/4] 安装 Electron 依赖...
-call npm.cmd ci
-if errorlevel 1 goto :error
+if "%SKIP_NPM_CI%"=="1" (
+  echo SKIP_NPM_CI=1, reusing existing node_modules
+) else (
+  call npm.cmd ci --prefer-offline
+  if errorlevel 1 goto :error
+)
 
 REM 4. Verify and package Electron app (NSIS + portable)
 echo.
@@ -41,7 +45,7 @@ node scripts\patch-nsis.js
 if errorlevel 1 goto :error
 node scripts\patch-nsis.js --check
 if errorlevel 1 goto :error
-call npx --no-install electron-builder --win --x64
+call npx --no-install electron-builder --win --x64 --publish=never
 if errorlevel 1 goto :error
 
 echo.
@@ -55,5 +59,6 @@ exit /b 0
 
 :error
 echo.
+echo [HINT] No network or npm ci failed? Use scripts\build-offline.bat (100%% offline).
 echo [错误] 打包失败，请查看上方日志。
 exit /b 1

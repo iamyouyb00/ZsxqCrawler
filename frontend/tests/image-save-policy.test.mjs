@@ -80,10 +80,31 @@ test('图片来源变化后重新加载本地图片，失败缓存不跨来源�
     'utf8',
   );
 
-  assert.match(source, /image\.source === 'network' \|\| image\.source === 'unavailable'/);
-  assert.match(source, /const failureKeyFor =[\s\S]*?image\.source[\s\S]*?remoteUrlFor\(image\)/);
+  // 兼容 'account|local' 等混合来源：先取前缀再判定，只有 local 才走 BLOB 接口
+  assert.match(source, /const sourcePrefix = \(src: string \| undefined\)/);
+  assert.match(source, /const actualSource = sourcePrefix\(image\.source\)/);
+  assert.match(source, /if \(actualSource !== 'local'\) return '';/);
+  assert.match(source, /const failureKeyFor =[\s\S]*?sourcePrefix\(image\.source\)[\s\S]*?remoteUrlFor\(image\)/);
   assert.match(source, /blobFailed\.has\(failureKeyFor\(image, index\)\)/);
   assert.match(source, /networkFailed\.has\(failureKeyFor\(image, index\)\)/);
   assert.doesNotMatch(source, /blobFailed\.has\(imageKey\(image, index\)\)/);
   assert.doesNotMatch(source, /networkFailed\.has\(imageKey\(image, index\)\)/);
+});
+
+test('图片墙提供人为修复入口并真正调用后端重试接口', () => {
+  const source = readFileSync(
+    new URL('../src/components/ImageGallery.tsx', import.meta.url),
+    'utf8',
+  );
+
+  // 前端重试：清空失败缓存并递增 refreshKey，img 以 refreshKey 参与 key 强制重建
+  assert.match(source, /setBlobFailed\(new Set\(\)\)/);
+  assert.match(source, /setNetworkFailed\(new Set\(\)\)/);
+  assert.match(source, /setRefreshKey\(\(prev\) => prev \+ 1\)/);
+  assert.match(source, /key=\{`\$\{key\}-\$\{refreshKey\}`\}/);
+
+  // 后端修复：调用 retry-skipped 清零 blob_skip_at 并重新排队入库
+  assert.match(source, /apiClient\.retrySkippedImages\(groupId\)/);
+  assert.match(source, /修复图片/);
+  assert.match(source, /重新加载/);
 });

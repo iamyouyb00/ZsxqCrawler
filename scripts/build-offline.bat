@@ -108,6 +108,42 @@ echo [ERROR] %~1
 endlocal
 exit /b 1
 
+REM Fail fast when a packaged exe is locked by a running app. Without this,
+REM electron-builder dies later with an opaque EPERM/EBUSY while overwriting
+REM dist\win-unpacked, which is the most common "packaging failed" cause.
+:check_locked
+if not exist "%~1" exit /b 0
+powershell -NoProfile -Command "try { $f=[System.IO.File]::Open('%~f1',[System.IO.FileMode]::Open,[System.IO.FileAccess]::ReadWrite,[System.IO.FileShare]::None); $f.Close(); exit 0 } catch { exit 1 }" >nul 2>&1
+if errorlevel 1 (
+    echo [ERROR] file is locked by a running process: %~1
+    echo         Close the installed app / dist\win-unpacked processes, then retry.
+    exit /b 1
+)
+exit /b 0
+
+REM Remove the previous unpacked output before electron-builder runs. A fresh
+REM 250MB exe is often scanned by antivirus / Everything / SearchIndexer, so the
+REM delete can fail for tens of seconds. electron-builder does not retry: it
+REM aborts with "EBUSY: resource busy or locked, rmdir ...". Retry here instead.
+:clean_unpacked
+set "UNPACKED=dist\win-unpacked"
+set "CLEAN_TRIES=0"
+:clean_unpacked_loop
+if not exist "%UNPACKED%" exit /b 0
+rmdir /s /q "%UNPACKED%" 2>nul
+if not exist "%UNPACKED%" exit /b 0
+set /a CLEAN_TRIES+=1
+if %CLEAN_TRIES% geq 6 (
+    echo [ERROR] cannot remove %UNPACKED%: still locked after 6 attempts ^(~60s^).
+    echo         Likely a running app, antivirus scan, Everything/SearchIndexer,
+    echo         or an Explorer window inside dist\win-unpacked.
+    echo         Close them, or add this project folder to the AV exclusions.
+    exit /b 1
+)
+echo [WARN] %UNPACKED% is locked, retrying in 10s ^(%CLEAN_TRIES%/6^)...
+ping -n 11 127.0.0.1 >nul
+goto :clean_unpacked_loop
+
 :main
 
 echo.
@@ -253,6 +289,18 @@ REM  [4/4] Package Electron  (offline electron-builder)
 REM =============================================================
 echo.
 echo [4/4] Package Electron (offline)
+
+REM Refuse to start packaging when a previous app/backend is still running from
+REM dist\win-unpacked: Windows locks the exe and electron-builder cannot replace it.
+call :check_locked "dist\win-unpacked\electron.exe"
+if errorlevel 1 goto :error
+call :check_locked "dist\win-unpacked\resources\backend\zsxq-backend.exe"
+if errorlevel 1 goto :error
+
+REM Remove stale unpacked output first, retrying while antivirus / indexers
+REM release their scan handles. electron-builder aborts on EBUSY otherwise.
+call :clean_unpacked
+if errorlevel 1 goto :error
 
 call npm.cmd run verify
 if errorlevel 1 goto :error
