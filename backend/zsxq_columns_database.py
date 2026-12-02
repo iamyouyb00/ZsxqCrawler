@@ -726,31 +726,12 @@ class ZSXQColumnsDatabase:
         ))
     
     def _insert_video(self, topic_id: int, video_data: Dict[str, Any]):
-        """插入视频信息"""
-        if not video_data or not video_data.get('video_id'):
-            return
-        
-        cover = video_data.get('cover', {})
-        
-        video_id = video_data.get('video_id')
-        cover_url = cover.get('url')
-        # INSERT OR IGNORE 保留已下载状态/本地路径/封面缓存，仅刷新元数据列
-        self.cursor.execute('''
-            INSERT OR IGNORE INTO videos 
-            (video_id, topic_id, size, duration, cover_url, cover_width, cover_height)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        ''', (
-            video_id, topic_id, video_data.get('size'), video_data.get('duration'),
-            cover_url, cover.get('width'), cover.get('height')
-        ))
-        self.cursor.execute('''
-            UPDATE videos SET
-                topic_id=?, size=?, duration=?, cover_url=?, cover_width=?, cover_height=?
-            WHERE video_id=?
-        ''', (
-            topic_id, video_data.get('size'), video_data.get('duration'),
-            cover_url, cover.get('width'), cover.get('height'), video_id
-        ))
+        """视频信息不再入库（产品决定：视频只保留封面文件缓存）。
+
+        历史版本的 videos 表仍保留在库里以兼容旧数据读取，
+        但新采集/导入一律不写入；封面 URL 仍在 topic 原始 JSON 中。
+        """
+        return
     
     def _insert_comment(self, topic_id: int, comment_data: Dict[str, Any]):
         """插入评论信息"""

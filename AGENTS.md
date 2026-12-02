@@ -191,6 +191,21 @@
 
 ---
 
+## 1.8 视频不下载、不入库（v1.0.0 起的硬约定）
+
+- 采集流程**不再调用** `_download_column_video()`，也不再请求 m3u8 / 调用 ffmpeg；
+  `downloadVideos` 请求字段仅为兼容旧前端保留，后端赋值处已删除，传什么都无效。
+- `zsxq_columns_database._insert_video()` 已改成 no-op：采集、导入都不会再写 `videos` 表。
+  封面仍按图片缓存（`image_cache_manager.download_and_cache`）落到 images 目录，但不写库。
+- `videos` 表**保留**在 schema 里只读：旧库的历史行还能被 `get_topic_videos()` 读出，
+  前端视频区块与 `getLocalVideoUrl` 仍在（数据存在才显示），不要再往表里写。
+- 历史数据清理用 `scripts/purge_videos.py`：默认只读预览，`--apply` 才删 `videos` 行与
+  `column_videos/`；判定口径与代码一致（只处理纯数字群目录）。
+- 回归用例 `tests/test_columns_video_policy.py`（3 项）锁住「不写 videos / 图片仍入库 /
+  旧行仍可读」。改了采集详情入库逻辑要先跑它。
+
+---
+
 ## 2. 改动与验证惯例
 
 1. **先跑模块测试再跑全量**：

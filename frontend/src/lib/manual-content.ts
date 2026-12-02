@@ -126,7 +126,8 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
               ['话题库 / 文件库 / 专栏库', 'output/databases/<群组ID>/zsxq_*.db'],
               ['图片二进制（BLOB）', '直接存在上述三库内'],
               ['下载的文件', 'output/databases/<群组ID>/downloads/'],
-              ['专栏视频与附件', 'output/databases/<群组ID>/column_videos、column_downloads/'],
+              ['专栏附件', 'output/databases/<群组ID>/column_downloads/'],
+              ['专栏视频（仅历史版本）', 'column_videos/ 与库内 videos 表不再产生；可用 scripts/purge_videos.py 清理'],
               ['业务日志', 'output/logs/YYYY/MM/DD/app.log、debug.log、error.log'],
               ['单任务日志', 'output/logs/YYYY/MM/DD/tasks/<task_id>.log'],
               ['应用配置', 'config.toml（含 Cookie 与采集节奏）'],
@@ -855,7 +856,7 @@ export const MANUAL_CHAPTERS: ManualChapter[] = [
             headers: ['现象', '处理建议'],
             rows: [
               ['文件全部失败', '检查 Cookie 是否失效、网络是否可访问 file.zsxq.com'],
-              ['视频下载失败', '专栏视频依赖 ffmpeg；未安装时会保存 m3u8 链接供手动下载'],
+              ['视频看不到 / 不下载', '视频自 v1.0.0 起不下载、不入库，仅缓存封面，因此不需要 ffmpeg；历史视频文件可用 scripts/purge_videos.py 清理'],
               ['页面点不动、长时间转圈', '看侧边栏「服务状态」是否异常；异常时重启应用'],
               ['磁盘占用过大', '清理不需要社群的本地数据，或清空图片缓存（不影响已入库 BLOB）'],
               ['导入后数据没变化', '查看「导入报告」，确认策略是否为「跳过」'],

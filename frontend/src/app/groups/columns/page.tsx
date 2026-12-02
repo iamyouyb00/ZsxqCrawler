@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { 
   ArrowLeft, BookOpen, FileText, Download, RefreshCw, 
   File, FileImage, Clock, Heart, MessageCircle,
-  Users, FolderOpen, Play, Settings, Trash2, Loader2, Star
+  Users, FolderOpen, Settings, Trash2, Loader2, Star
 } from 'lucide-react';
 import { apiClient, ColumnInfo, ColumnTopic, ColumnTopicDetail, ColumnsStats, ColumnsFetchSettings } from '@/lib/api';
 import { toast } from 'sonner';
@@ -57,7 +57,6 @@ function ColumnsPageContent() {
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState(60);
   const [itemsPerBatch, setItemsPerBatch] = useState(10);
   const [downloadFiles, setDownloadFiles] = useState(true);
-  const [downloadVideos, setDownloadVideos] = useState(true);
   const [downloadImages, setDownloadImages] = useState(true);
   const [incrementalMode, setIncrementalMode] = useState(true);  // 默认开启增量模式
   
@@ -463,7 +462,6 @@ function ColumnsPageContent() {
         longSleepIntervalMax,
         itemsPerBatch,
         downloadFiles,
-        downloadVideos,
         downloadImages,
         cacheImages: downloadImages,
         incrementalMode,
@@ -536,18 +534,6 @@ function ColumnsPageContent() {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   };
 
-  // 格式化视频时长
-  const formatDuration = (seconds?: number): string => {
-    if (!seconds) return '未知';
-    const hours = Math.floor(seconds / 3600);
-    const minutes = Math.floor((seconds % 3600) / 60);
-    const secs = seconds % 60;
-    if (hours > 0) {
-      return `${hours}:${minutes.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
-    }
-    return `${minutes}:${secs.toString().padStart(2, '0')}`;
-  };
-
   // 格式化时间
   const formatTime = (time?: string): string => {
     if (!time) return '';
@@ -602,8 +588,6 @@ function ColumnsPageContent() {
         <span className="text-green-600 font-medium">{stats.details_count} 文章</span>
         <span className="text-gray-300">|</span>
         <span className="text-purple-600 font-medium">{stats.files_downloaded}/{stats.files_count} 文件</span>
-        <span className="text-gray-300">|</span>
-        <span className="text-rose-600 font-medium">{stats.videos_downloaded}/{stats.videos_count} 视频</span>
         <span className="text-gray-300">|</span>
         <span className="text-orange-600 font-medium">{stats.images_count} 图片</span>
       </div>
@@ -883,97 +867,6 @@ function ColumnsPageContent() {
             </div>
           )}
 
-          {/* 视频列表 */}
-          {selectedTopic.videos && selectedTopic.videos.length > 0 && (
-            <div className="mb-6">
-              <h3 className="text-lg font-semibold text-gray-800 mb-3 flex items-center gap-2">
-                <Play className="h-5 w-5" />
-                视频 ({selectedTopic.videos.length})
-              </h3>
-              <div className="space-y-3">
-                {selectedTopic.videos.map((video) => (
-                  <div
-                    key={video.video_id}
-                    className={`rounded-lg border overflow-hidden ${
-                      video.download_status === 'completed'
-                        ? 'border-green-200 bg-green-50'
-                        : 'border-gray-200 bg-gray-50'
-                    }`}
-                  >
-                    {/* 视频播放器或封面 */}
-                    <div className="relative aspect-video bg-black">
-                      {video.download_status === 'completed' && video.local_path ? (
-                        // 已下载：显示视频播放器
-                        <video
-                          controls
-                          className="w-full h-full"
-                          poster={video.cover?.local_path 
-                            ? apiClient.getLocalImageUrl(groupId, video.cover.local_path)
-                            : video.cover?.url 
-                              ? apiClient.getProxyImageUrl(video.cover.url, groupId)
-                              : undefined
-                          }
-                        >
-                          <source 
-                            src={apiClient.getLocalVideoUrl(groupId, `video_${video.video_id}.mp4`)} 
-                            type="video/mp4" 
-                          />
-                          Your browser does not support the video tag.
-                        </video>
-                      ) : (
-                        // 未下载：显示封面和状态
-                        <>
-                          {video.cover?.url && (
-                            <img
-                              src={video.cover.local_path 
-                                ? apiClient.getLocalImageUrl(groupId, video.cover.local_path)
-                                : apiClient.getProxyImageUrl(video.cover.url, groupId)
-                              }
-                              alt="视频封面"
-                              className="w-full h-full object-contain"
-                            />
-                          )}
-                          <div className="absolute inset-0 flex items-center justify-center">
-                            <div className="text-center">
-                              <div className="w-16 h-16 mx-auto rounded-full bg-black/50 flex items-center justify-center mb-2">
-                                <Play className="h-8 w-8 text-white/50 ml-1" fill="white" fillOpacity={0.5} />
-                              </div>
-                              <span className="text-white/80 text-sm bg-black/50 px-3 py-1 rounded">
-                                {video.download_status === 'pending' && '等待下载'}
-                                {video.download_status === 'pending_manual' && '需手动下载'}
-                                {video.download_status === 'failed' && '下载失败'}
-                                {video.download_status === 'downloading' && '下载中...'}
-                                {!video.download_status && '未下载'}
-                              </span>
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                    <div className="p-3">
-                      <div className="flex items-center gap-4 text-sm text-gray-600">
-                        <span>大小: {formatFileSize(video.size)}</span>
-                        <span>时长: {formatDuration(video.duration)}</span>
-                        <span className={
-                          video.download_status === 'completed' ? 'text-green-600' :
-                          video.download_status === 'pending_manual' ? 'text-yellow-600' :
-                          video.download_status === 'failed' ? 'text-red-600' :
-                          'text-gray-500'
-                        }>
-                          {video.download_status === 'completed' && '✓ 已下载，可播放'}
-                          {video.download_status === 'pending' && '待下载'}
-                          {video.download_status === 'pending_manual' && '需手动下载'}
-                          {video.download_status === 'failed' && '下载失败'}
-                          {video.download_status === 'downloading' && '下载中...'}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
           {/* 评论列表 */}
           {(selectedTopic.comments && selectedTopic.comments.length > 0) || selectedTopic.comments_count > 0 ? (
             <div>
@@ -1193,7 +1086,6 @@ function ColumnsPageContent() {
                         <li>• {stats?.topics_count || 0} 篇文章列表</li>
                         <li>• {stats?.details_count || 0} 篇文章详情</li>
                         <li>• {stats?.files_count || 0} 个文件记录</li>
-                        <li>• {stats?.videos_count || 0} 个视频记录</li>
                         <li>• {stats?.images_count || 0} 张图片记录</li>
                       </ul>
                       <div className="mt-3 text-red-500 font-medium">
@@ -1393,16 +1285,6 @@ function ColumnsPageContent() {
                       <label className="flex items-center gap-2 cursor-pointer">
                         <input
                           type="checkbox"
-                          checked={downloadVideos}
-                          onChange={(e) => setDownloadVideos(e.target.checked)}
-                          className="w-4 h-4 rounded border-input accent-primary"
-                        />
-                        <span className="text-sm">下载视频</span>
-                        <span className="text-xs text-muted-foreground">(需ffmpeg)</span>
-                      </label>
-                      <label className="flex items-center gap-2 cursor-pointer">
-                        <input
-                          type="checkbox"
                           checked={downloadImages}
                           onChange={(e) => setDownloadImages(e.target.checked)}
                           className="w-4 h-4 rounded border-input accent-primary"
@@ -1425,7 +1307,7 @@ function ColumnsPageContent() {
                     <div>
                       <span className="text-sm font-medium text-foreground">增量采集模式</span>
                       <p className="text-xs text-muted-foreground mt-0.5">
-                        开启后刷新已采集文章的内容（正文/评论/统计），并跳过已下载的文件与视频（推荐）
+                        开启后刷新已采集文章的内容（正文/评论/统计），并跳过已下载的文件（推荐）
                       </p>
                     </div>
                   </label>

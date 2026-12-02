@@ -678,7 +678,7 @@ class ColumnsSettingsRequest(BaseModel):
     longSleepIntervalMax: Optional[float] = Field(default=60.0, ge=10.0, le=600.0, description="长休眠间隔最大值(秒)")
     itemsPerBatch: Optional[int] = Field(default=10, ge=3, le=50, description="每批次处理数量")
     downloadFiles: Optional[bool] = Field(default=True, description="是否下载文件")
-    downloadVideos: Optional[bool] = Field(default=True, description="是否下载视频(需要ffmpeg)")
+    downloadVideos: Optional[bool] = Field(default=False, description="已停用：视频不下载、不入库，仅缓存封面")
     downloadImages: Optional[bool] = Field(default=None, description="是否下载图片")
     cacheImages: Optional[bool] = Field(default=None, description="兼容旧字段，语义同 downloadImages")
     incrementalMode: Optional[bool] = Field(default=False, description="增量模式：跳过已存在的文章详情")
@@ -10730,7 +10730,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         long_sleep_max = settings.longSleepIntervalMax or 60.0
         items_per_batch = settings.itemsPerBatch or 10
         download_files = settings.downloadFiles if settings.downloadFiles is not None else True
-        download_videos = settings.downloadVideos if settings.downloadVideos is not None else True
+        # 视频自 v1.0.0 起不下载、不再写入 videos 表；downloadVideos 入参保留仅为兼容旧前端。
         if settings.downloadImages is not None:
             download_images = settings.downloadImages
         elif settings.cacheImages is not None:
@@ -10748,9 +10748,9 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, f"   😴 长休眠间隔: {long_sleep_min}~{long_sleep_max} 秒")
         add_task_log(task_id, f"   📦 批次大小: {items_per_batch} 个请求")
         add_task_log(task_id, f"   📥 下载文件: {'是' if download_files else '否'}")
-        add_task_log(task_id, f"   🎬 下载视频: {'是' if download_videos else '否'}")
+        add_task_log(task_id, "   🎬 视频: 不下载、不入库（仅缓存封面）")
         add_task_log(task_id, f"   🖼️ 下载图片: {'是' if download_images else '否'}")
-        add_task_log(task_id, f"   🔄 增量模式: {'是（刷新已存在内容，跳过已下载文件/视频）' if incremental_mode else '否（全量采集）'}")
+        add_task_log(task_id, f"   🔄 增量模式: {'是（刷新已存在内容，跳过已下载文件）' if incremental_mode else '否（全量采集）'}")
         add_task_log(task_id, "=" * 50)
         
         cookie = get_cookie_for_group(group_id)
@@ -11126,7 +11126,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             cache_manager = get_image_cache_manager(group_id)
                             success, cover_local, error_msg = cache_manager.download_and_cache(cover_url)
                             if success and cover_local:
-                                db.update_video_cover_path(video_id, str(cover_local))
+                                # 视频不再入 videos 表，封面仅作为文件缓存保留
                                 add_task_log(task_id, "      ✅ 视频封面缓存成功")
                             elif error_msg:
                                 log_warning(f"视频封面缓存失败: video_id={video_id}, url={cover_url}, error={error_msg}")
@@ -11135,32 +11135,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             log_exception(f"视频封面缓存失败: video_id={video_id}, url={cover_url}")
                             add_task_log(task_id, f"      ⚠️ 视频封面缓存失败: {ve}")
                     
-                    # 下载视频（单独控制）
-                    if download_videos:
-                        if request_count > 0 and request_count % items_per_batch == 0:
-                            sleep_time = random.uniform(long_sleep_min, long_sleep_max)
-                            add_task_log(task_id, f"      😴 已完成 {request_count} 次请求，休眠 {sleep_time:.1f} 秒...")
-                            await asyncio.sleep(sleep_time)
-                        
-                        delay = random.uniform(crawl_interval_min, crawl_interval_max)
-                        await asyncio.sleep(delay)
-                        
-                        try:
-                            result = await _download_column_video(
-                                group_id, video_id, video_size, video_duration,
-                                topic_id, db, headers, task_id
-                            )
-                            if result == "downloaded":
-                                videos_count += 1
-                                request_count += 1
-                            elif result == "skipped":
-                                videos_skipped += 1
-                            # "skipped" 时日志已在函数内输出
-                        except Exception as ve:
-                            log_exception(f"视频下载失败: video_id={video_id}, topic_id={topic_id}, size={video_size}")
-                            add_task_log(task_id, f"      ⚠️ 视频下载失败: {ve}")
-                    else:
-                        add_task_log(task_id, "      ⏭️ 跳过视频下载（已禁用）")
+                    # 视频自 v1.0.0 起不下载、不入库：只缓存封面，不请求 m3u8、不调 ffmpeg
+                    add_task_log(task_id, "      ⏭️ 视频不下载（仅保留封面缓存）")
                 
                 # 更新进度
                 update_task(task_id, "running", f"进度: {details_count} 篇文章, {files_count} 个文件, {videos_count} 个视频, {images_count} 张图片")
@@ -11372,6 +11348,9 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
 async def _download_column_video(group_id: str, video_id: int, video_size: int, video_duration: int,
                                  topic_id: int, db: ZSXQColumnsDatabase, headers: dict, task_id: str = None) -> str:
     """下载专栏视频（m3u8格式）
+
+    已停用：v1.0.0 起视频不下载、不入库，采集流程不再调用本函数；
+    保留实现仅用于手工排查，不要在新流程里重新启用。
     
     Returns:
         str: "downloaded" 表示新下载, "skipped" 表示已存在跳过, 或抛出异常
