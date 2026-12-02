@@ -7139,7 +7139,10 @@ def _backfill_blob_from_url(url: str, group_id: str, raw: bytes, content_type: s
                 continue
             conn = None
             try:
-                conn = sqlite3.connect(db_path, check_same_thread=False)
+                conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+                # WAL + busy_timeout：图片批量写入不应把页面读请求冻住，
+                # 也不该因为一次锁冲突就把「已判定不可恢复」的标记丢掉
+                image_blob_module.tune_sqlite_conn(conn)
                 image_blob_module.migrate_images_columns(conn)
                 ids = image_blob_module.find_image_ids_by_url(conn, url)
                 if ids:
@@ -7847,11 +7850,15 @@ def run_image_backfill_task(
         skipped_at = datetime.now().isoformat(timespec="seconds")
 
         def mark_unrecoverable(image_id: int = 0, topic_id: str = "") -> int:
-            """话题级标记与关闭删除共用锁，避免关闭后又被写回失败状态。"""
+            """话题级标记与关闭删除共用锁，避免关闭后又被写回失败状态。
+
+            返回三态与 `mark_images_unrecoverable` 一致：行数 / 0 / SKIP_MARK_FAILED。
+            话题保存已被取消时按失败返回，避免调用方把"没写进去"记成"已跳过"。
+            """
             if topic_key:
                 with _topic_image_lock(topic_key):
                     if _topic_image_save_cancelled(topic_key, topic_generation):
-                        return 0
+                        return image_blob_module.SKIP_MARK_FAILED
                     return image_blob_module.mark_images_unrecoverable(
                         conn, skipped_at, image_id=image_id, topic_id=topic_id
                     )
@@ -7914,7 +7921,10 @@ def run_image_backfill_task(
                 continue
             conn = None
             try:
-                conn = sqlite3.connect(db_path, check_same_thread=False)
+                conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+                # WAL + busy_timeout：图片批量写入不应把页面读请求冻住，
+                # 也不该因为一次锁冲突就把「已判定不可恢复」的标记丢掉
+                image_blob_module.tune_sqlite_conn(conn)
                 image_blob_module.migrate_images_columns(conn)
                 # 按话题创建时间倒序（新话题优先）取待入库，游标为 (create_time, image_id)；
                 # 即使某批图片持续失败也不会被反复选中，遍历完即结束并释放群锁。
@@ -7991,21 +8001,44 @@ def run_image_backfill_task(
                             blocked_topic_ids.clear()
                         elif refresh_status == "deleted":
                             # 话题已删除：图片永久不可用，标记后跳过（不计失败、不触发熔断）
-                            if image_topic_id:
-                                marked_unrecoverable += mark_unrecoverable(topic_id=image_topic_id)
+                            mark_result = (
+                                mark_unrecoverable(topic_id=image_topic_id)
+                                if image_topic_id
+                                else mark_unrecoverable(image_id=image_id)
+                            )
+                            if mark_result == image_blob_module.SKIP_MARK_FAILED:
+                                # 标记没落库就不能算"已跳过"：否则日志虚报跳过，图片仍留在
+                                # 待入库里，下一轮会把已确认的死链再请求一遍。
+                                failed += 1
+                                consecutive_failures += 1
+                                add_task_log(
+                                    task_id,
+                                    f"⚠️ 话题 {image_topic_id or image_id} 的跳过标记写库失败"
+                                    f"（数据库被占用），图片保留待入库，稍后重试",
+                                )
                             else:
-                                marked_unrecoverable += mark_unrecoverable(image_id=image_id)
-                            deleted_skipped += 1
-                            consecutive_failures = 0
-                            blocked_streak = 0
-                            blocked_topic_ids.clear()
+                                marked_unrecoverable += mark_result
+                                deleted_skipped += 1
+                                consecutive_failures = 0
+                                blocked_streak = 0
+                                blocked_topic_ids.clear()
                         elif refresh_status == "" and not fresh_url:
                             # 话题还在但详情里已经没有这张图片：永久缺失，同样标记后跳过
-                            marked_unrecoverable += mark_unrecoverable(image_id=image_id)
-                            missing_skipped += 1
-                            consecutive_failures = 0
-                            blocked_streak = 0
-                            blocked_topic_ids.clear()
+                            mark_result = mark_unrecoverable(image_id=image_id)
+                            if mark_result == image_blob_module.SKIP_MARK_FAILED:
+                                failed += 1
+                                consecutive_failures += 1
+                                add_task_log(
+                                    task_id,
+                                    f"⚠️ 图片 {image_id} 的跳过标记写库失败"
+                                    f"（数据库被占用），图片保留待入库，稍后重试",
+                                )
+                            else:
+                                marked_unrecoverable += mark_result
+                                missing_skipped += 1
+                                consecutive_failures = 0
+                                blocked_streak = 0
+                                blocked_topic_ids.clear()
                         else:
                             failed += 1
                             if refresh_status in ("rate_limited", "transient"):

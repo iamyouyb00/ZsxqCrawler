@@ -29,6 +29,11 @@ COMPRESS_THRESHOLD = 3 * 1024 * 1024
 # 默认回滚日志会在写大 BLOB 时独占锁，把话题详情等读请求冻结数秒到十几秒。
 SQLITE_BUSY_TIMEOUT_MS = 5000
 
+# mark_images_unrecoverable 的失败哨兵：区别于「写成功但 0 行受影响」。
+# 同进程内第二个写连接持锁时 SQLite 会**立即**返回 database is locked（不等
+# busy_timeout，避免自死锁），所以必须由调用方重试，不能假装标记成功。
+SKIP_MARK_FAILED = -1
+
 
 def tune_sqlite_conn(conn: sqlite3.Connection, busy_timeout_ms: int = SQLITE_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
     """开启 WAL 与 busy_timeout；失败（如库被长期锁住）时保持原状不中断调用方。"""
@@ -763,27 +768,38 @@ def mark_images_unrecoverable(
 
     传 topic_id 时批量标记该话题下所有待入库图片（话题已删除场景），
     传 image_id 时只标记单张（话题仍在但图片已不存在）。
-    返回受影响行数；标记失败（列不存在等）返回 0，由调用方继续按原有逻辑处理。
+
+    返回三态，调用方必须区分：
+    - `>= 0`：写库成功，值即受影响行数（0 表示本来就没有待入库的行，属正常）
+    - `SKIP_MARK_FAILED`(-1)：**写库失败**（多为 database is locked、列缺失）。
+      此时标记**没有落库**，图片仍留在待入库集合里，调用方不能把它算成"已跳过"，
+      否则日志会虚报跳过、下一轮还会重新请求这些死链。
     """
     if not skipped_at or (not image_id and not topic_id):
         return 0
-    try:
-        if topic_id:
-            cursor = conn.execute(
-                f"UPDATE {table} SET blob_skip_at=? "
-                f"WHERE topic_id=? AND image_data IS NULL",
-                (skipped_at, topic_id),
-            )
-        else:
-            cursor = conn.execute(
-                f"UPDATE {table} SET blob_skip_at=? "
-                f"WHERE image_id=? AND image_data IS NULL",
-                (skipped_at, image_id),
-            )
-        conn.commit()
-        return cursor.rowcount or 0
-    except sqlite3.Error:
-        return 0
+    sql = (
+        f"UPDATE {table} SET blob_skip_at=? WHERE topic_id=? AND image_data IS NULL"
+        if topic_id
+        else f"UPDATE {table} SET blob_skip_at=? WHERE image_id=? AND image_data IS NULL"
+    )
+    arg = topic_id if topic_id else image_id
+    # 同进程抢写锁时 SQLite 立即报 locked，busy_timeout 不生效，这里做有界重试：
+    # 一次锁冲突不该让整组图片只停留在"日志说跳过、库里没标记"的假成功状态。
+    for attempt, delay in enumerate((0.0, 0.2, 0.5, 1.0)):
+        try:
+            cursor = conn.execute(sql, (skipped_at, arg))
+            conn.commit()
+            return cursor.rowcount or 0
+        except sqlite3.Error:
+            if delay:
+                time.sleep(delay)
+            if attempt == 3:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                return SKIP_MARK_FAILED
+    return SKIP_MARK_FAILED
 
 
 def mark_image_failure(

@@ -58,6 +58,12 @@
   不能入库。正确链路：发现过期 → 刷新话题详情拿新签名 → 再下载。
 - **`fetch_url()` 吞异常返回 `None`**：这是"没入库却看不出原因"的观测缺口，
   排查时要靠 `backend/image_blob_store.py` 的 `blob_fail_count` 与临时诊断脚本还原。
+- **跳过标记可能写不进去**：`mark_images_unrecoverable()` 返回三态——`>=0` 成功（行数）、
+  `SKIP_MARK_FAILED(-1)` 写库失败。同进程第二个写连接持锁时 SQLite **立即**返回
+  `database is locked`（不等 busy_timeout，避免自死锁），函数内部做了有界重试仍可能失败。
+  调用方**只有成功才能计 skipped**，否则日志会虚报（曾出现「日志跳过 324 / 库里 169 行」），
+  而且那些图仍留在 pending，下一轮会把确认的死链再请求一遍。回归测试
+  `tests/test_image_skip_mark_persistence.py`。
 - **话题批量入库必须原子**：`import_topic_data(..., atomic=True)`（SAVEPOINT/ROLLBACK），
   否则失败会留下半成品话题并虚报成功；`store_batch_data` 已按此实现并把失败计入 `stats['errors']`。
 - **长任务不要挂在后端进程里**：后端 uvicorn 曾被外部终止（无崩溃栈），全量图片入库要用

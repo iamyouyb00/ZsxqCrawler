@@ -25,7 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from backend.image_blob_store import (
     fetch_url, looks_like_image, list_pending_images_recent,
     mark_image_failure, mark_images_unrecoverable, migrate_images_columns,
-    update_image_url, backfill_from_bytes,
+    update_image_url, backfill_from_bytes, tune_sqlite_conn, SKIP_MARK_FAILED,
 )
 from backend.main import (
     IMAGE_FAIL_MARK_LIMIT, IMAGE_REFRESH_BLOCK_LIMIT, IMAGE_BACKFILL_MAX_COOLDOWNS,
@@ -106,7 +106,8 @@ def main():
             break
         if not db_path or not os.path.isfile(db_path):
             continue
-        conn = sqlite3.connect(db_path, check_same_thread=False)
+        conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        tune_sqlite_conn(conn)
         migrate_images_columns(conn)
         topic_cache = {}
         after_ct, after_iid = "", 0
@@ -156,18 +157,30 @@ def main():
                     consecutive_failures = 0
                     blocked_topic_ids.clear()
                 elif refresh_status == "deleted":
-                    if topic_id:
+                    res = (
                         mark_images_unrecoverable(conn, skipped_at, topic_id=topic_id)
+                        if topic_id
+                        else mark_images_unrecoverable(conn, skipped_at, image_id=image_id)
+                    )
+                    if res == SKIP_MARK_FAILED:
+                        total_failed += 1
+                        consecutive_failures += 1
+                        log("⚠️ 话题 %s 跳过标记写库失败（库被占用），图片保留待入库"
+                            % (topic_id or image_id))
                     else:
-                        mark_images_unrecoverable(conn, skipped_at, image_id=image_id)
-                    total_deleted += 1
-                    consecutive_failures = 0
-                    blocked_topic_ids.clear()
+                        total_deleted += 1
+                        consecutive_failures = 0
+                        blocked_topic_ids.clear()
                 elif refresh_status == "" and not fresh_url:
-                    mark_images_unrecoverable(conn, skipped_at, image_id=image_id)
-                    total_missing += 1
-                    consecutive_failures = 0
-                    blocked_topic_ids.clear()
+                    res = mark_images_unrecoverable(conn, skipped_at, image_id=image_id)
+                    if res == SKIP_MARK_FAILED:
+                        total_failed += 1
+                        consecutive_failures += 1
+                        log("⚠️ 图片 %s 跳过标记写库失败（库被占用），保留待入库" % image_id)
+                    else:
+                        total_missing += 1
+                        consecutive_failures = 0
+                        blocked_topic_ids.clear()
                 else:
                     total_failed += 1
                     if refresh_status in ("rate_limited", "transient"):

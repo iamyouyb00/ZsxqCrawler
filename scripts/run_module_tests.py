@@ -45,6 +45,7 @@ MODULES: dict[str, dict] = {
             "test_image_failure_counting.py",
             "test_image_transient_failure.py",
             "test_image_save_policy.py",
+            "test_image_skip_mark_persistence.py",
             "test_image_proxy_pool.py",
             "test_topic_import_atomicity.py",
         ],
