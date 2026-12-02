@@ -19,6 +19,16 @@
 - 只读探针 `scripts/probe_skipped_topics.py`：验证被 `blob_skip_at` 跳过的图片到底是"平台侧真的取不到"还是被误杀。逐张核对四件事——话题详情里是否仍返回该 `image_id`、库里存的 URL 直连是否还能拿到真图、是否只是 1734 字节防盗链占位图、话题详情是否明确返回 1007/1011；先请求一个已知正常的对照话题确认 Cookie 有效再开始判定，避免把风控当成图片结论。全程 `mode=ro` 打开数据库，不写任何业务表。实测群 `15284248885222` 的 8 张被跳过图：3 个话题返回 1007 确属删除，另 2 个话题本身仍可访问但 `image_id` 已不在详情里、旧签名 URL 只剩占位图——印证"话题可访问 ≠ 这张图还在"。`docs/维护手册.md` §8.1 新增诊断工具表登记该脚本与其他四个只读探针
 
 ### 变更
+- 手动「停止」图片入库后不再自动续跑：此前停止只结束本轮，`image_backfill_progress` 仍留
+  `state=running`，而启动钩子 `resume_incomplete_image_backfills()` 只认 running，于是
+  关掉软件再打开会自己接着拉那几千张图（用户视角是"我没点它怎么自己在跑"）。现在区分两种
+  结束方式：`POST /api/tasks/{id}/stop` 对 `image_backfill` 任务写新状态 `state=stopped`
+  （`mark_image_backfill_stopped()`，并在任务日志提示"下次启动不会自动续跑"）；崩溃、关窗、
+  达上限、Cookie 失效仍是 `running`，下次启动照旧自动续跑。`update_progress()` 的 UPSERT
+  用 `CASE` 保证收尾批次写的 `running` 不会把 `stopped` 顶掉；用户再点「图片入库」时
+  `mark_running()` 把状态改回 running 并重新计数。回归测试见
+  `tests/test_image_backfill_progress.py`（新增 4 项：stopped 不进续跑、update_progress 不覆盖
+  stopped、mark_running 清除 stopped、stop 接口只处理图片任务）
 - 安装包改为 per-machine：`electron-builder.yml` 的 `nsis.perMachine` 由 `false` 改为 `true`，默认安装目录从 `%LOCALAPPDATA%\Programs\知识星球数据采集器` 变为 `C:\Program Files\知识星球数据采集器`（x64 下由 `$PROGRAMFILES64` 解析，见 `app-builder-lib/templates/nsis/multiUser.nsh`），安装/升级走 UAC 管理员授权，卸载项写 `HKLM`；`assets/installer.nsh` 用 `SHELL_CONTEXT` + `INSTALL_REGISTRY_KEY` 读路径，per-machine 下自动对上无需改动。用户数据仍在 `%APPDATA%\zsxq-crawler-desktop`，不随安装目录变化；只想给当前用户装时用 `--config.nsis.perMachine=false` 单次覆盖，不改配置。`DESKTOP_APP.md` 安装版一节同步改正此前「数据跟随安装目录 / 装到 Program Files 会自动回退」的过时描述
 - 开发模式与安装版共用同一份数据目录：`backend/packaged_path.py` 的 `get_data_dir()` 在未收到 `ZSXQ_DATA_DIR` 时回落到 Electron `userData`（Windows 为 `%APPDATA%\zsxq-crawler-desktop`），`electron/main.js` 的 `getDataDir()` 去掉开发模式的仓库根目录分支。此前 `npm run dev`、直接运行后端脚本与安装版各自维护一份互不包含的库，话题、已入库图片与图片入库进度都会分裂。现在三类入口读写同一批库；`npm run dev` 首次启动还会把仓库根目录的旧数据逐项并入 userData——`migrateData` 新增按来源覆盖迁移项列表的能力，仓库根目录排除版本库自带的 `images/` 文档截图，同名 SQLite 仍不会被覆盖，旧目录一律保留。另新增 `tests/conftest.py`，在导入被测模块前把数据目录固定到临时目录，避免 pytest 打开并改写真实 userData（`ensure_ca_bundle()` 会覆盖其中的 `output/cacert.pem`）
 - 去掉「商业版」品牌词：侧栏副标题、页脚、窗口标题、原生「关于」窗口、用户协议、授权页与文档统一为「知识星球数据采集器」，界面不再出现「商业版 / 商业版控制台」；授权与合规文件里的产品名同步替换

@@ -117,6 +117,66 @@ def test_clear_removes_record(progress_store):
     assert progress_store.get_progress("666") is None
 
 
+def test_mark_stopped_excluded_from_resume(progress_store, backend_main, monkeypatch):
+    """用户手动停止的群不应在下次启动时被自动续跑。"""
+    progress_store.mark_running("909", pending=500)
+    assert progress_store.mark_stopped("909") is True
+    assert progress_store.get_progress("909")["state"] == "stopped"
+
+    groups = {item["group_id"] for item in progress_store.list_incomplete_groups()}
+    assert "909" not in groups
+
+    started = []
+    monkeypatch.setattr(
+        backend_main, "trigger_auto_image_backfill",
+        lambda group_id, **kw: started.append(group_id) or "task_x",
+    )
+    backend_main.resume_incomplete_image_backfills()
+    assert "909" not in started
+
+
+def test_update_progress_does_not_overwrite_stopped(progress_store):
+    """停止后，正在收尾的任务还会写一次 running 进度，不能把 stopped 顶掉。"""
+    progress_store.mark_running("910", pending=100)
+    progress_store.mark_stopped("910")
+    progress_store.update_progress("910", processed=10, stored=1, failed=0, pending=90)
+
+    record = progress_store.get_progress("910")
+    assert record["state"] == "stopped"
+    assert record["processed"] == 10  # 计数仍要更新，便于界面显示
+    assert record["pending"] == 90
+
+
+def test_mark_running_clears_stopped(progress_store):
+    """用户再次点「图片入库」时，mark_running 必须把 stopped 改回 running。"""
+    progress_store.mark_running("911", pending=10)
+    progress_store.mark_stopped("911")
+    progress_store.mark_running("911", pending=10)
+
+    assert progress_store.get_progress("911")["state"] == "running"
+
+
+def test_stop_api_helper_marks_only_image_tasks(progress_store, backend_main):
+    backend_main.current_tasks["task_api_stop"] = {
+        "type": "image_backfill", "group_id": "912", "status": "stopping",
+    }
+    backend_main.current_tasks["task_other_stop"] = {
+        "type": "crawl_historical", "group_id": "913", "status": "stopping",
+    }
+    try:
+        progress_store.mark_running("912", pending=5)
+        assert backend_main.mark_image_backfill_stopped("task_api_stop") == "912"
+        assert progress_store.get_progress("912")["state"] == "stopped"
+
+        assert backend_main.mark_image_backfill_stopped("task_other_stop") is None
+        assert backend_main.mark_image_backfill_stopped("task_missing") is None
+    finally:
+        backend_main.current_tasks.pop("task_api_stop", None)
+        backend_main.current_tasks.pop("task_other_stop", None)
+        backend_main.task_logs.pop("task_api_stop", None)
+
+
+
 def test_resume_enqueues_incomplete_groups(backend_main, progress_store, monkeypatch):
     """启动续跑应把 state=running 的群重新入队，已完成的群不重复入队。"""
     import backend.image_backfill_progress as store

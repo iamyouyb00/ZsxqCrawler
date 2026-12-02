@@ -64,6 +64,13 @@
   调用方**只有成功才能计 skipped**，否则日志会虚报（曾出现「日志跳过 324 / 库里 169 行」），
   而且那些图仍留在 pending，下一轮会把确认的死链再请求一遍。回归测试
   `tests/test_image_skip_mark_persistence.py`。
+- **手动停止 ≠ 中断**：`image_backfill_progress` 的 `state=stopped` 表示用户点了「停止」，
+  启动续跑（`list_incomplete_groups()` 只认 `running`）不会捞它；崩溃/关窗/达上限仍留
+  `running`，下次启动自动续跑。写入口只有 `POST /api/tasks/{id}/stop` →
+  `mark_image_backfill_stopped()`，不要在任务线程里自己判。收尾批次还会写一次
+  `update_progress`，其 UPSERT 用 `CASE` 保证 `stopped` 不被 `running` 顶掉；用户再点
+  「图片入库」时 `mark_running()` 会改回 `running` 并重新计数。回归测试
+  `tests/test_image_backfill_progress.py`（`test_mark_stopped_excluded_from_resume` 等 4 项）。
 - **话题批量入库必须原子**：`import_topic_data(..., atomic=True)`（SAVEPOINT/ROLLBACK），
   否则失败会留下半成品话题并虚报成功；`store_batch_data` 已按此实现并把失败计入 `stats['errors']`。
 - **长任务不要挂在后端进程里**：后端 uvicorn 曾被外部终止（无崩溃栈），全量图片入库要用

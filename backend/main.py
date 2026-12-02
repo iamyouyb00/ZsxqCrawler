@@ -4036,10 +4036,32 @@ def get_task(task_id: str):
             task["params"] = params_record.get("params") or {}
     return task
 
+def mark_image_backfill_stopped(task_id: str) -> Optional[str]:
+    """用户主动停止图片入库时写 stopped，返回群组 ID（非图片任务返回 None）。
+
+    和异常中断区分开：崩溃/关窗保留 running，下次启动自动续跑；用户点了「停止」
+    就该真的停下来，否则下次开软件又自己继续请求那几千张图。
+    """
+    task = current_tasks.get(task_id) or {}
+    if task.get("type") != "image_backfill":
+        return None
+    group_id = str(task.get("group_id") or "")
+    if not group_id.isdigit():
+        return None
+    if image_backfill_progress.mark_stopped(group_id):
+        add_task_log(
+            task_id,
+            "⏹️ 已记录为手动停止：下次启动不会自动续跑，需要时再点一次「图片入库」",
+        )
+        return group_id
+    return None
+
+
 @app.post("/api/tasks/{task_id}/stop")
 def stop_task_api(task_id: str):
     """停止任务"""
     if stop_task(task_id):
+        mark_image_backfill_stopped(task_id)
         return {"message": "任务停止请求已发送", "task_id": task_id}
     else:
         raise HTTPException(status_code=404, detail="任务不存在或无法停止")

@@ -49,6 +49,9 @@ CREATE TABLE IF NOT EXISTS image_backfill_progress (
 STATE_RUNNING = "running"
 STATE_INTERRUPTED = "interrupted"
 STATE_COMPLETED = "completed"
+# 用户主动点「停止」：与异常中断区分开。运行中崩溃/关窗保留 running（下次自动续跑），
+# 手动停止写 stopped，启动续跑不会再把它捞起来，必须用户再点一次入库才恢复。
+STATE_STOPPED = "stopped"
 
 
 def _connect() -> sqlite3.Connection:
@@ -125,7 +128,14 @@ def update_progress(
                     (group_id, state, processed, stored, failed, pending, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(group_id) DO UPDATE SET
-                    state=excluded.state, processed=excluded.processed,
+                    -- 用户手动停止后，正在收尾的任务仍会写一次 running 进度；
+                    -- 用 stopped 覆盖它，否则下次启动又会被自动续跑。
+                    state=CASE
+                        WHEN image_backfill_progress.state = 'stopped'
+                             AND excluded.state = 'running' THEN 'stopped'
+                        ELSE excluded.state
+                    END,
+                    processed=excluded.processed,
                     stored=excluded.stored, failed=excluded.failed,
                     pending=excluded.pending, updated_at=excluded.updated_at
                 """,
@@ -155,6 +165,42 @@ def mark_completed(
 ) -> bool:
     """任务正常结束：pending 应为 0，表示该群已无待入库图片。"""
     return update_progress(group_id, processed, stored, failed, pending, STATE_COMPLETED)
+
+
+def mark_stopped(group_id: str, pending: Optional[int] = None) -> bool:
+    """用户主动停止：写 stopped，启动续跑不会再自动捞起这个群。
+
+    只改 state（可选顺带把 pending 刷新成最新值），不重置已有计数——用户下次
+    手动点「图片入库」时 `mark_running()` 会把状态改回 running 并重新计数。
+    """
+    if not group_id:
+        return False
+    conn = None
+    try:
+        conn = _connect()
+        with _lock:
+            _ensure_schema(conn)
+            if pending is None:
+                conn.execute(
+                    "UPDATE image_backfill_progress SET state=?, updated_at=? WHERE group_id=?",
+                    (STATE_STOPPED, _now(), str(group_id)),
+                )
+            else:
+                conn.execute(
+                    "UPDATE image_backfill_progress SET state=?, pending=?, updated_at=? "
+                    "WHERE group_id=?",
+                    (STATE_STOPPED, int(pending or 0), _now(), str(group_id)),
+                )
+            conn.commit()
+        return True
+    except Exception:
+        return False
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def get_progress(group_id: str) -> Optional[Dict[str, Any]]:
