@@ -150,3 +150,32 @@ def test_catch_up_flag_is_persisted_in_toml(data_dir):
 
     loaded = schedule_manager.load_schedule_settings()
     assert loaded.catch_up_missed_windows is False
+
+def test_window_ended_while_busy_is_caught_up_after_task_finishes(data_dir, monkeypatch):
+    """窗口内一直被活跃任务占用、到点结束也没跑成：任务释放后应继续补跑，而不是等重启。"""
+    calls = []
+    state = {"busy": True}
+
+    def trigger(settings, key, session_key=""):
+        calls.append(key)
+        return "已有活跃任务（task_2_1796190421）" if state["busy"] else ""
+
+    settings = _settings([("15:00", "17:00")])
+    manager = ScheduleManager(trigger=trigger)
+    manager._settings = settings
+    manager._random_delay = lambda: timedelta(0)
+
+    # 17:02 时段已结束，启动补跑被占用
+    _run(manager, monkeypatch, datetime(2026, 11, 29, 17, 2))
+    assert calls == ["15:00-17:00"]
+    assert manager.status().catch_up_pending is True
+
+    # 重试间隔内不重复触发
+    _run(manager, monkeypatch, datetime(2026, 11, 29, 17, 2, 20))
+    assert len(calls) == 1
+
+    # 任务结束，过了补跑重试间隔后自动补上
+    state["busy"] = False
+    _run(manager, monkeypatch, datetime(2026, 11, 29, 17, 8))
+    assert calls[-1] == "15:00-17:00"
+    assert manager.status().catch_up_windows

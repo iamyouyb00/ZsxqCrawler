@@ -20,6 +20,9 @@ MAX_RUN_LOGS = 100
 LOG_RETENTION_DAYS = 7
 # 被活跃任务占用等“跳过”场景的重试间隔（秒）：短间隔重试，避免长任务吃掉整段窗口
 SKIP_RETRY_SECONDS = 120
+# 时段已结束但一次都没跑成时的补跑重试间隔（秒）：图片入库等长任务可能横跨整个时段，
+# 任务释放后应立即补跑，而不是等到下次启动
+CATCH_UP_RETRY_SECONDS = 300
 # 失败记录最多保留的日志行数，避免反复失败把记录文件撑大
 FAILURE_LOG_LINES = 20
 
@@ -342,6 +345,8 @@ class ScheduleManager:
         self._runs_date = datetime.now().date()
         # 启动补跑只做一次：进程生命周期内不再重复补
         self._catch_up_done = False
+        # 下一次允许尝试补跑的时间；None 表示本次评估即可检查
+        self._catch_up_next_at: Optional[datetime] = None
 
     def settings(self) -> ScheduleSettings:
         with self._lock:
@@ -589,13 +594,26 @@ class ScheduleManager:
                 }
                 # 跨天后重新允许一次补跑，覆盖“应用连续运行但某时段整天未触发”
                 self._catch_up_done = False
+                self._catch_up_next_at = None
                 self._status.catch_up_windows = []
                 self._persist_history_locked()
 
-        # 启动补跑：进程启动时（以及跨天后）把“今天已整体过去、且从未执行过”的
-        # 时段补跑一次。否则应用在 21:02 启动、而窗口是 08:00-09:00 时，
-        # 会整天一次都不采集。
-        await self._catch_up_missed(settings, now)
+        # 补跑已整体过去、且从未执行过的时段：
+        # - 启动时（以及跨天后）立刻补一次，避免应用在时段外启动导致整天不采集；
+        # - 时段内被长任务（如图片入库）占用、到点结束仍没跑成时，任务释放后按
+        #   CATCH_UP_RETRY_SECONDS 继续重试，不再等到下次启动。
+        if settings.catch_up_missed_windows:
+            with self._lock:
+                catch_up_due = self._catch_up_next_at is None or now >= self._catch_up_next_at
+            if catch_up_due:
+                catch_up_status = await self._catch_up_missed(settings, now)
+                with self._lock:
+                    if catch_up_status == "skipped":
+                        self._catch_up_next_at = now + timedelta(seconds=CATCH_UP_RETRY_SECONDS)
+                    elif catch_up_status == "none":
+                        self._catch_up_next_at = None
+                    else:
+                        self._catch_up_next_at = now + timedelta(seconds=CATCH_UP_RETRY_SECONDS)
 
         window = self._current_window(now)
         if not window:
@@ -663,64 +681,59 @@ class ScheduleManager:
                     self._next_run_by_window.pop(session_key, None)
                     self._status.next_run_at = None
 
-    async def _catch_up_missed(self, settings: ScheduleSettings, now: datetime) -> None:
+    async def _catch_up_missed(self, settings: ScheduleSettings, now: datetime) -> str:
         """补跑今天已彻底过去、且尚未执行过的时段。
 
-        只在进程生命周期内做一次（``_catch_up_done``），避免每 20 秒评估时重复补跑；
-        跨天后会重新允许补跑，覆盖“应用跨天持续运行但某时段整天没触发”的情况。
+        返回 started / skipped / none，由调用方决定下一次检查时间：
+        - started：本次起了一次补跑（其余错过的时段留到下一轮）；
+        - skipped：被活跃任务占用或无可用群组，稍后按 CATCH_UP_RETRY_SECONDS 重试；
+        - none：当前没有需要补跑的时段。
+
         每个时段实例是否已执行由 ``_fired_sessions``（进程内）与
         ``_skipped_sessions``（用户手动停止）共同判断。
         """
         if not settings.catch_up_missed_windows:
-            return
+            return "none"
+
         with self._lock:
-            if self._catch_up_done:
-                return
-            self._catch_up_done = True
             self._status.catch_up_pending = False
 
         missed = self._missed_sessions(settings, now)
         if not missed:
-            return
+            return "none"
 
         # 逐个补跑：同一时刻只补一个时段，避免同时起多个采集任务争抢群锁。
-        # 若已有活跃任务，本次补跑放弃（由该时段后续的常规调度兜底）。
         for window, session_key, begin, finish in missed:
             with self._lock:
                 if self._is_session_recorded_locked(session_key):
                     continue
             label = f"{window.start}-{window.end}"
-            self._log(
-                f"⏰ 补跑错过的时段：{label}（原定 {begin.strftime('%H:%M')} 已结束），现在补采一次"
-            )
             status = await self._fire(settings, label, now, session_key)
-            with self._lock:
-                if status == "started":
-                    self._fired_sessions.add(session_key)
-                    self._status.catch_up_windows.append(
-                        f"{label}@{begin.date().isoformat()}"
-                    )
-                    self._status.last_message = f"已补跑错过的时段 {label}"
-                elif status == "skipped":
-                    # 有活跃任务/无可用群组：不标记已执行，留待下次评估重试
-                    self._status.catch_up_pending = True
-                else:
-                    # 触发异常：同样不标记，交给后续重试
-                    self._status.catch_up_pending = True
             if status == "started":
-                # 一次补跑就够了，其余错过的时段在下一轮评估里继续补
-                break
-
-        if self._status.catch_up_windows:
-            with self._lock:
-                self._append_log_locked(
-                    RunLog(
-                        at=now.isoformat(timespec="seconds"),
-                        window="启动补跑",
-                        result="已补跑错过的时段：" + "、".join(self._status.catch_up_windows),
+                entry = f"{label}@{begin.date().isoformat()}"
+                with self._lock:
+                    self._fired_sessions.add(session_key)
+                    if entry not in self._status.catch_up_windows:
+                        self._status.catch_up_windows.append(entry)
+                    self._status.last_message = f"已补跑错过的时段 {label}"
+                    self._append_log_locked(
+                        RunLog(
+                            at=now.isoformat(timespec="seconds"),
+                            window="补跑",
+                            result="已补跑错过的时段：" + "、".join(self._status.catch_up_windows),
+                        )
                     )
+                    self._persist_history_locked()
+                self._log(
+                    f"⏰ 补跑错过的时段：{label}（原定 {begin.strftime('%H:%M')} 已结束），现在补采一次"
                 )
-                self._persist_history_locked()
+                return "started"
+            with self._lock:
+                # 有活跃任务/无可用群组/触发异常：不标记已执行，交给调用方稍后重试
+                self._status.catch_up_pending = True
+            return "skipped"
+
+        return "none"
 
     async def _fire(
         self,

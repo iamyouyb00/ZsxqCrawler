@@ -266,6 +266,13 @@ function GroupDetailPageContent() {
   const [localFavoriteCount, setLocalFavoriteCount] = useState(0);
   const [favoritePlatformCount, setFavoritePlatformCount] = useState(0);
   const [favoriteLastSync, setFavoriteLastSync] = useState<string | null>(null);
+  // snapshot of the browse state before entering the favorite-only view
+  const favoriteViewRestoreRef = useRef<{
+    page: number;
+    selectedTag: number | null;
+    digest: boolean;
+    search: string;
+  } | null>(null);
   const [favoriteSyncing, setFavoriteSyncing] = useState(false);
   const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const [selectedTopics, setSelectedTopics] = useState<Set<string>>(new Set());
@@ -827,15 +834,35 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   };
 
   const toggleLocalFavoriteFilter = () => {
-    // 与标签、精华筛选互斥
     if (!localFavoriteFilter) {
+      // entering: remember page/tag/digest/search so exiting can restore them
+      favoriteViewRestoreRef.current = {
+        page: currentPage,
+        selectedTag,
+        digest: digestFilter,
+        search: searchTerm,
+      };
+      // 与标签、精华筛选互斥
       setSelectedTag(null);
       setDigestFilter(false);
       // 首次进入收藏视图时自动同步一次平台收藏，保证看到的是合集
       if (!favoriteLastSync) void handleSyncPlatformFavorites();
+      setLocalFavoriteFilter(true);
+      setCurrentPage(1);
+      return;
     }
-    setLocalFavoriteFilter(!localFavoriteFilter);
-    setCurrentPage(1);
+    // exiting: restore the view the user came from
+    const restore = favoriteViewRestoreRef.current;
+    favoriteViewRestoreRef.current = null;
+    setLocalFavoriteFilter(false);
+    if (restore) {
+      setSelectedTag(restore.selectedTag);
+      setDigestFilter(restore.digest);
+      setSearchTerm(restore.search);
+      setCurrentPage(Math.max(1, restore.page));
+    } else {
+      setCurrentPage(1);
+    }
   };
 
   const toggleDigestFilter = () => {
