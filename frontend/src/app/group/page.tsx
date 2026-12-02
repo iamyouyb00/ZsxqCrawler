@@ -462,6 +462,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   const imageBlobTotal = blobStats
     ? Object.values(blobStats).reduce((total, stats) => total + (stats.total || 0), 0)
     : 0;
+  // 「已入库」只数真图 BLOB：total 还包含只有链接、尚未入库的图，混用会让人以为全都存下来了
+  const imageBlobStored = blobStats
+    ? Object.values(blobStats).reduce((total, stats) => total + (stats.stored || 0), 0)
+    : 0;
   const imageCacheFiles = Number(cacheInfo?.file_count ?? cacheInfo?.total_files ?? 0);
   const imageCacheSizeMb = Number(
     cacheInfo?.total_size_mb
@@ -3911,8 +3915,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           <div className="mt-0.5 text-[10px] leading-4 text-slate-400">仅加速，不计入入库</div>
                         </div>
                         <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">入库记录</div>
-                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">{imageBlobTotal}</div>
+                          <div className="text-[11px] text-slate-500">已入库</div>
+                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">
+                            {imageBlobStored} 张
+                          </div>
+                          <div className="mt-0.5 text-[10px] leading-4 text-slate-400">共 {imageBlobTotal} 张，其余为链接</div>
                         </div>
                       </div>
                       <div className="space-y-2">
@@ -3935,7 +3942,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                             <AlertDialogHeader>
                               <AlertDialogTitle>清理当前群组的图片缓存？</AlertDialogTitle>
                               <AlertDialogDescription>
-                                仅删除当前群组的图片磁盘缓存，数据库中的话题与已入库图片不受影响。缓存清理后，再次浏览图片时会重新下载。此操作不可撤销，不影响其他群组。
+                                只删除该群的图片文件缓存（浏览加速用），数据库里的话题与已入库图片不受影响：已入库的图仍直接读本地，未入库的图下次浏览会重新下载。缓存随时可以重建，不影响其他群组。
                               </AlertDialogDescription>
                             </AlertDialogHeader>
                             <AlertDialogFooter>
@@ -3963,7 +3970,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                             <AlertDialogHeader>
                               <AlertDialogTitle>重置当前群组的文件数据库？</AlertDialogTitle>
                               <AlertDialogDescription>
-                                将删除当前群组的文件索引和下载状态，并清理对应图片缓存；已下载到磁盘的文件会保留，但下次需要重新索引。此操作不可撤销，不影响其他群组。运行中的任务会阻止重置。
+                                将删除该群的文件索引与下载状态，并清空该群的图片文件缓存（其他群组不受影响）；已下载到磁盘的文件会保留，但下次需要重新索引。此操作不可撤销，运行中的任务会阻止重置。
                               </AlertDialogDescription>
                             </AlertDialogHeader>
                             <AlertDialogFooter>
@@ -3977,7 +3984,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
 
                     <section className="rounded-lg border border-red-200 bg-red-50/50 p-3">
                       <h3 className="text-sm font-semibold text-red-900">数据管理</h3>
-                      <p className="mt-1 text-xs leading-5 text-red-700/80">重置话题库不会删除已下载文件，但会移除本地浏览、收藏与导出基础数据。</p>
+                      <p className="mt-1 text-xs leading-5 text-red-700/80">
+                        重置话题库会删除整个话题数据库——包括已入库的图片 BLOB（本地图片一并消失，需重新采集或补入库），
+                        并清空该群图片缓存；已下载到磁盘的文件不受影响。
+                      </p>
                       <AlertDialog>
                         <AlertDialogTrigger asChild>
                           <Button variant="outline" size="sm" className="mt-3 w-full border-red-200 bg-white text-red-600 hover:bg-red-50 hover:text-red-700" disabled={taskActionDisabled}>
@@ -3988,7 +3998,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           <AlertDialogHeader>
                             <AlertDialogTitle>重置当前群组的话题数据库？</AlertDialogTitle>
                             <AlertDialogDescription>
-                                将删除当前群组的话题、评论、标签、本地收藏及对应图片缓存；已下载文件会保留。此操作不可撤销，不影响其他群组。运行中的任务会阻止重置。
+                                将删除该群的话题数据库：话题、评论、标签、本地收藏，以及已入库的图片 BLOB（本地图片全部消失，需重新采集或补入库）；同时清空该群的图片文件缓存。已下载到磁盘的文件不受影响。此操作不可撤销，不影响其他群组，运行中的任务会阻止重置。
                               </AlertDialogDescription>
                             </AlertDialogHeader>
                             <AlertDialogFooter>
