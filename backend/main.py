@@ -8183,6 +8183,13 @@ def run_image_backfill_task(
         pending_after = _count_pending_images(db_paths, topic_id=topic_id)
         completeness_note = f"，剩余待入库 {pending_after} 张" if pending_after else "，已全部入库"
 
+        # 群级任务留下剩余时，明确告诉用户下一步在哪继续（自动入库单次最多 300 张）
+        continue_note = (
+            f"，剩余 {pending_after} 张，可在「资源管理」继续入库"
+            if topic_id is None and pending_after > 0
+            else ""
+        )
+
         if cookie_invalid_reason:
             # 运行中途登录态过期：保留 state=running 等用户重新登录后由启动续跑接着入库，
             # 但任务状态标成 failed 并明确提示，避免界面显示成"正常的本轮结束"。
@@ -8207,7 +8214,7 @@ def run_image_backfill_task(
                 task_id,
                 f"⏸️ {stop_reason}（已处理 {processed}，入库 {stored}，失败 {failed}"
                 f"{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}"
-                f"{completeness_note}）",
+                f"{completeness_note}{continue_note}）",
             )
             if topic_id is None:
                 image_backfill_progress.update_progress(
@@ -8221,7 +8228,8 @@ def run_image_backfill_task(
             add_task_log(
                 task_id,
                 f"⏸️ 本轮结束，仍有 {pending_after} 张待入库（已处理 {processed}，入库 {stored}，"
-                f"失败 {failed}{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}）",
+                f"失败 {failed}{deleted_note}{missing_note}{marked_note}{refresh_note}{limit_note}"
+                f"{continue_note}）",
             )
             if topic_id is None:
                 image_backfill_progress.update_progress(
@@ -8747,7 +8755,7 @@ _CRAWL_SETTING_LABELS = {
     "long_sleep_interval_max": "最大长休眠（秒）",
     "pages_per_batch": "每批页数",
     "light_sync_days": "轻量同步天数",
-    "auto_save_images": "采集时保存图片",
+    "auto_save_images": "采集完成后自动入库图片（单次最多 300 张）",
 }
 
 

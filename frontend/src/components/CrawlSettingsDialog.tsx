@@ -197,9 +197,9 @@ export default function CrawlSettingsDialog({
               className="mt-1 h-4 w-4 accent-blue-600"
             />
             <span className="space-y-1">
-              <span className="block text-sm font-medium">采集时保存图片</span>
+              <span className="block text-sm font-medium">采集完成后自动入库图片（单次最多 300 张）</span>
               <span className="block text-xs leading-5 text-slate-500">
-                手动与定时采集共用此设置。关闭时只保存话题和图片链接，浏览网络图片不会写入数据库；可在话题旁单独保存。
+                手动与定时采集共用此设置。开启后采集结束会自动创建图片入库任务，单次最多 300 张，剩余可在「资源管理」继续；关闭时只保存话题和图片链接，浏览网络图片不会写入数据库，仍可在话题旁单独保存。
               </span>
             </span>
           </label>

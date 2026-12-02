@@ -463,6 +463,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     ? Object.values(blobStats).reduce((total, stats) => total + (stats.total || 0), 0)
     : 0;
   const imageCacheFiles = Number(cacheInfo?.file_count ?? cacheInfo?.total_files ?? 0);
+  const imageCacheSizeMb = Number(
+    cacheInfo?.total_size_mb
+      ?? (Number(cacheInfo?.total_size ?? 0) / (1024 * 1024)),
+  ).toFixed(1);
   const allCrawlDialogDescription = hasLocalTopics
     ? '当前群组已有本地话题数据，将从数据库中最老话题时间继续向更早历史爬取，直到没有更多数据。'
     : '当前群组暂无本地话题数据，将从最新话题开始持续向历史爬取，直到没有更多数据。首次采集推荐使用此模式。';
@@ -2236,10 +2240,10 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
             ? '已保存'
             : '保存图片';
     const imageSaveTitle = topic.image_save_partial
-      ? `已保存 ${topic.image_local_count ?? 0} 张，网络 ${topic.image_network_count ?? 0} 张；关闭将删除已保存图片`
+      ? `已保存 ${topic.image_local_count ?? 0} 张，网络 ${topic.image_network_count ?? 0} 张；关闭将删除已保存图片。仅对该话题生效，不受全局开关影响`
       : imageSaveEnabled
-        ? '关闭保存并删除该话题已保存的本地图片'
-        : '后台保存该话题的全部图片到本地数据库';
+        ? '关闭保存并删除该话题已保存的本地图片（仅对该话题生效，不受全局开关影响）'
+        : '后台保存该话题的全部图片到本地数据库：仅对该话题生效，不受全局开关影响';
 
     return (
       <div ref={cardRef} className="w-full max-w-full overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm transition-colors hover:border-slate-300" style={{width: '100%', maxWidth: '100%', boxSizing: 'border-box'}}>
@@ -3900,8 +3904,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                       </div>
                       <div className="mb-3 grid grid-cols-2 gap-2">
                         <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
-                          <div className="text-[11px] text-slate-500">缓存文件</div>
-                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">{imageCacheFiles}</div>
+                          <div className="text-[11px] text-slate-500">网络缓存</div>
+                          <div className="mt-0.5 text-base font-semibold tabular-nums text-slate-900">
+                            {imageCacheFiles} 张 / {imageCacheSizeMb} MB
+                          </div>
+                          <div className="mt-0.5 text-[10px] leading-4 text-slate-400">仅加速，不计入入库</div>
                         </div>
                         <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-3 py-2">
                           <div className="text-[11px] text-slate-500">入库记录</div>

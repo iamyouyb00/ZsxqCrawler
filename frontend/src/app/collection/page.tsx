@@ -175,7 +175,7 @@ export default function CollectionPage() {
           <div>
             <h2 className="text-sm font-semibold">采集与下载节奏</h2>
             <p className="mt-0.5 text-xs text-muted-foreground">
-              话题、评论、文件与图片请求的间隔、长休眠、每批页数，以及采集时是否保存图片。
+              话题、评论、文件与图片请求的间隔、长休眠、每批页数，以及采集完成后是否自动入库图片（单次最多 300 张）。
             </p>
           </div>
           <CollectionPacingCards />
