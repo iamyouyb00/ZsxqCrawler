@@ -6926,6 +6926,9 @@ def sync_platform_favorites(group_id: int):
         items: List[Dict[str, Any]] = []
         begin_time = ""
         seen_topic_ids = set()
+        # 翻页是否「正常收敛」：拿到不足一页或空页才算完整列表。
+        # 被 1059 打断、整页重复、达到翻页上限都属于不完整，此时不能拿它覆盖缓存。
+        fetch_complete = False
         # 分页拉取：接口用 begin_time 向后翻页，直到返回不足一页或重复
         for _ in range(MAX_FAVORITE_PAGES):
             params: Dict[str, Any] = {"count": FAVORITE_PAGE_SIZE}
@@ -6963,6 +6966,8 @@ def sync_platform_favorites(group_id: int):
 
             favorites = ((payload.get("resp_data") or {}) if isinstance(payload.get("resp_data"), dict) else {}).get("favorites") or []
             if not favorites:
+                # 空页：平台明确表示没有更多（含"收藏已清空"），这是唯一能认定完整的空结果
+                fetch_complete = True
                 break
 
             page_new = 0
@@ -6996,7 +7001,11 @@ def sync_platform_favorites(group_id: int):
                     "favor_time": favor_time,
                 })
 
-            if len(favorites) < FAVORITE_PAGE_SIZE or page_new == 0:
+            if len(favorites) < FAVORITE_PAGE_SIZE:
+                fetch_complete = True
+                break
+            if page_new == 0:
+                # 整页都是重复 id：分页没有推进，不能据此判定平台只有这些收藏
                 break
             if not oldest_time or oldest_time == begin_time:
                 break
@@ -7004,20 +7013,29 @@ def sync_platform_favorites(group_id: int):
 
         db = _open_local_topics_db(str(group_id))
         try:
-            written = db.replace_platform_favorites(items)
+            sync_result = db.replace_platform_favorites(items, complete=fetch_complete)
             total = db.count_favorites()
             last_sync = db.get_platform_favorites_last_sync()
         finally:
             db.close()
 
         log_info(
-            f"平台收藏同步完成: group={group_id}, 写入={written}, 收藏合计={total}"
+            f"平台收藏同步完成: group={group_id}, 写入={sync_result['written']}, "
+            f"移除={sync_result['removed']}, 翻页完整={sync_result['completed']}, "
+            f"守护={sync_result['guarded']}, 收藏合计={total}"
         )
+        if not sync_result["completed"]:
+            log_warning(
+                f"平台收藏本次翻页未正常收敛（可能被风控打断），已保留原有缓存只做增量写入: "
+                f"group={group_id}"
+            )
         return {
             "success": True,
-            "synced": written,
+            "synced": sync_result["written"],
             "favorites_count": total,
             "platform_last_sync": last_sync,
+            "complete": sync_result["completed"],
+            "guarded": sync_result["guarded"],
         }
     except HTTPException:
         raise

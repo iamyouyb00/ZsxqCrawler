@@ -25,6 +25,10 @@ TOPIC_IMPORT_MAX_ATTEMPTS = 5
 TOPIC_IMPORT_BASE_DELAY = 0.2
 TOPIC_IMPORT_MAX_DELAY = 0.5
 
+# 平台收藏缓存的「骤减保护」阈值：缓存已有这么多条时，若本轮返回不足一半，
+# 视为平台限流导致的不完整回包，只增量写入、不删旧条目。
+PLATFORM_FAVORITE_SHRINK_MIN = 3
+
 
 def _is_database_lock_error(exc: BaseException) -> bool:
     if not isinstance(exc, sqlite3.OperationalError):
@@ -38,11 +42,20 @@ def _connect_readonly(db_path: str) -> sqlite3.Connection:
 
     只读连接不会执行建表/迁移，也不会持有写事务，因此不会和采集线程抢写锁。
     只设置 busy_timeout（进程内锁竞争仍会立即返回 locked，但读请求本身不进写队列）。
+
+    WAL 库在没有 ``-shm`` 时（应用刚启动、或目录只读）只读打开会直接报
+    ``unable to open database file``。这时回退到普通连接——它同样不跑 DDL、
+    只执行 SELECT，不会产生写事务，读能力不能因此丢掉。
     """
     from pathlib import Path
 
     uri = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+    except sqlite3.Error as exc:
+        print(f"只读连接打开失败，回退到普通连接（仍只执行查询）：{db_path} -> {exc}")
+        conn = sqlite3.connect(db_path, check_same_thread=False)
     try:
         conn.execute("PRAGMA busy_timeout=%d;" % SQLITE_BUSY_TIMEOUT_MS)
     except sqlite3.Error:
@@ -2094,17 +2107,31 @@ class ZSXQDatabase:
 
     # ---- 平台收藏缓存 ----
 
-    def replace_platform_favorites(self, items: List[Dict[str, Any]]) -> int:
-        """用一次完整同步结果覆盖平台收藏缓存。
+    def replace_platform_favorites(
+        self,
+        items: List[Dict[str, Any]],
+        complete: bool = True,
+    ) -> Dict[str, Any]:
+        """写入平台收藏缓存。
 
         items: [{'topic_id', 'group_id', 'favor_time'}]
-        返回写入条数。采用「先删后插」保证本地不再存在的平台收藏会被移除。
+
+        ``complete=True`` 表示本轮翻页正常收敛（拿到不足一页或空页），可以认定这是
+        平台的完整列表，因此删除本次未出现的旧条目；``complete=False``（被 1059
+        风控打断、达到翻页上限、整页重复）时只做增量 upsert，**不动**已有缓存。
+
+        额外一层「骤减保护」：即使判定为完整，如果本次条数不到已有缓存的一半且缓存
+        本身已有 3 条以上，也不删旧条目。平台在限流/风控下可能 `succeeded=true` 却
+        只回最近 1 条，硬覆盖会把用户看到的收藏从多条直接清成 1 条（2026-12-14 实测
+        出现过，见 CHANGELOG）。真的清空收藏时返回的是空列表，仍按清空处理。
+
+        返回 ``{'written', 'removed', 'completed', 'guarded'}``。
         """
+        result = {"written": 0, "removed": 0, "completed": bool(complete), "guarded": False}
         try:
             from datetime import datetime, timezone, timedelta
             beijing_tz = timezone(timedelta(hours=8))
             synced_at = datetime.now(beijing_tz).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
-            self.cursor.execute('DELETE FROM platform_favorites')
             rows = []
             for item in items or []:
                 try:
@@ -2117,6 +2144,31 @@ class ZSXQDatabase:
                 except (TypeError, ValueError):
                     group_id = None
                 rows.append((topic_id, group_id, item.get('favor_time'), synced_at))
+
+            fresh_ids = {row[0] for row in rows}
+            existing_ids = {row[0] for row in self.cursor.execute(
+                'SELECT topic_id FROM platform_favorites'
+            ).fetchall()}
+
+            should_replace = bool(complete)
+            if should_replace and fresh_ids and existing_ids:
+                if (
+                    len(existing_ids) >= PLATFORM_FAVORITE_SHRINK_MIN
+                    and len(fresh_ids) * 2 < len(existing_ids)
+                ):
+                    should_replace = False
+                    result["guarded"] = True
+                    print(
+                        f"平台收藏本轮只返回 {len(fresh_ids)} 条（已有 {len(existing_ids)} 条），"
+                        "疑似被限流截断，保留旧缓存只做增量写入"
+                    )
+
+            if should_replace:
+                self.cursor.execute('DELETE FROM platform_favorites')
+                result["removed"] = len(existing_ids - fresh_ids)
+            elif complete is False:
+                result["completed"] = False
+
             if rows:
                 self.cursor.executemany(
                     'INSERT OR REPLACE INTO platform_favorites '
@@ -2124,10 +2176,11 @@ class ZSXQDatabase:
                     rows,
                 )
             self.conn.commit()
-            return len(rows)
+            result["written"] = len(rows)
+            return result
         except Exception as e:
             print(f"写入平台收藏缓存失败: {e}")
-            return 0
+            return result
 
     def get_platform_favorite_ids(self) -> set:
         """返回平台收藏的 topic_id 集合"""

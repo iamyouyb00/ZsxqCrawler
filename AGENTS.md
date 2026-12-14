@@ -84,6 +84,11 @@
 - **写入遇锁必须有界重试**：`import_topic_data()` 与 `store_batch_data()` 的轻量同步、
   补录评论、整批 `commit` 都走 5 次尝试 / 0.2→0.4→0.5s 退避；只对 locked/busy 重试，
   其它异常立即抛出。重试前不要回滚——整批共用一个隐式事务，回滚会丢掉本批已成功的写入。
+- **平台收藏同步不能硬覆盖**：`replace_platform_favorites(items, complete=)` 只有在翻页
+  正常收敛（不足一页/空页）时才删除旧条目；被 1059 打断、整页重复、达到翻页上限都算不完整，
+  只增量 upsert。另有 `PLATFORM_FAVORITE_SHRINK_MIN=3` 骤减保护：缓存≥3 条而本轮不足一半时
+  保留旧缓存。平台会给出 `succeeded=true` 但只回 1 条的限流响应，硬覆盖会把用户收藏清空。
+  回归测试 `tests/test_favorites_sync_guard.py`。
 - Cookie 偶发 `code=401, Unauthorized` 但配置内 Cookie 仍能拉图时，优先核对账号库回退逻辑，
   不要直接判"Cookie 全失效"。
 

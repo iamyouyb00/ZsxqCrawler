@@ -105,6 +105,7 @@ MODULES: dict[str, dict] = {
             "test_topic_import_lock_retry.py",
             "test_store_batch_lock_retry.py",
             "test_readonly_page_connections.py",
+            "test_favorites_sync_guard.py",
             "test_snowflake_id_serialization.py",
             "test_favorites_union.py",
             "test_security_hardening.py",
