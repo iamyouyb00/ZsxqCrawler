@@ -115,7 +115,7 @@ export interface TaskCreateResponse {
 }
 
 export interface LicenseStatus {
-  status: 'trial' | 'active' | 'expired' | 'unlicensed';
+  status: 'trial' | 'active' | 'expired' | 'invalid' | 'unlicensed';
   edition: 'trial' | 'personal' | 'pro' | 'team';
   activated_at: string | null;
   expires_at: string | null;

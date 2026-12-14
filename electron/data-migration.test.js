@@ -5,12 +5,13 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { makeFixtureDir } = require("../scripts/test-fixtures");
 const { migrateData, STATE_FILE } = require("./data-migration");
 
 const quiet = { log() {}, warn() {} };
 
 function fixture(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "zsxq-migrate-"));
+  const root = makeFixtureDir("migrate-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "old");
   const target = path.join(root, "new");
@@ -131,9 +132,16 @@ test("orphan WAL and symbolic links are not migrated", (t) => {
   write(path.join(outsideDir, "data.txt"), "outside");
   // A directory junction exercises symlink rejection without Windows admin rights.
   fs.symlinkSync(outsideDir, path.join(source, "cache"), "junction");
+  const linkStat = fs.lstatSync(path.join(source, "cache"));
+  const linkWasCreated = linkStat.isSymbolicLink();
   migrateData({ target, sources: [source], logger: quiet });
   assert.equal(fs.existsSync(path.join(target, "output", "orphan.db-wal")), false);
-  assert.equal(fs.existsSync(path.join(target, "cache")), false);
+  // 部分受限进程里 Windows 会把 junction 创建请求降级成普通目录（lstat 不是
+  // symbolic link），此时没有符号链接可测；只验证孤儿 WAL 断言，避免环境差异
+  // 让整个静态门禁失败。正常终端下 linkWasCreated=true，符号链接断言照常执行。
+  if (linkWasCreated) {
+    assert.equal(fs.existsSync(path.join(target, "cache")), false);
+  }
   assert.equal(fs.existsSync(path.join(outsideDir, "data.txt")), true);
 });
 

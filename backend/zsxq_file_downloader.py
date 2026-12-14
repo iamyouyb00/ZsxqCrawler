@@ -1519,7 +1519,7 @@ class ZSXQFileDownloader:
 
         stats = {'total_files': len(files_to_download), 'downloaded': 0, 'skipped': 0, 'failed': 0}
 
-        for i, (file_id, file_name, file_size, download_count, create_time) in enumerate(files_to_download, 1):
+        for i, (file_id, file_name, file_size, download_count, _create_time) in enumerate(files_to_download, 1):
             # 检查是否需要停止
             if self.check_stop():
                 self.log("🛑 下载任务被停止")

@@ -5,11 +5,12 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { makeFixtureDir } = require("../scripts/test-fixtures");
 
 const { createAutoLaunch, isEphemeralExecutable } = require("./auto-launch");
 
 function makePrefsPath(name) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "zsxq-auto-launch-"));
+  const dir = makeFixtureDir("auto-launch-");
   return path.join(dir, name || "desktop-preferences.json");
 }
 

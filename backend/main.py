@@ -25,7 +25,7 @@ import json
 import re
 import requests
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse, Response, FileResponse
 from pydantic import BaseModel, Field, field_validator
@@ -85,6 +85,41 @@ from .image_cache_manager import get_image_cache_manager
 from . import image_blob_store as image_blob_module
 from . import image_request_pool as image_request_pool
 from . import image_backfill_progress as image_backfill_progress
+from . import secret_store
+from .runtime_state import (
+    MAX_RETAINED_FINISHED_TASKS,
+    RESTORED_TASK_LOG_LIMIT,
+    TASK_LOG_MEMORY_LIMIT,
+    _GROUP_EXCLUSIVE_TASK_TYPES,
+    _active_group_tasks,
+    _background_asyncio_task_ids,
+    _background_asyncio_tasks,
+    _background_threads,
+    _background_threads_lock,
+    _group_mutations_in_progress,
+    _shutdown_event,
+    _task_worker_events,
+    current_tasks,
+    export_state,
+    export_state_lock,
+    file_downloader_instances,
+    import_progress,
+    import_progress_lock,
+    sse_connections,
+    task_log_metadata,
+    task_log_offsets,
+    task_log_sequences,
+    task_logs,
+    task_pause_events,
+    task_state_lock,
+    task_stop_flags,
+)
+
+# 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
+from .runtime_state import (  # noqa: E402
+    set_export_state as _set_export_state,
+    set_import_progress as _set_import_progress,
+)
 # 使用SQL账号管理器
 from .accounts_sql_manager import get_accounts_sql_manager
 from .account_info_db import get_account_info_db
@@ -126,13 +161,7 @@ from .zsxq_markdown_exporter import (
 from .download_paths import download_path_candidates, resolve_download_path
 from .zsxq_pdf_exporter import build_topics_pdf
 from .zsxq_docx_exporter import build_topics_docx
-from .license_manager import (
-    activate_license,
-    deactivate_license,
-    get_license_status,
-    get_machine_code,
-    license_debug_info,
-)
+from .license_manager import check_feature_access
 from .schedule_manager import (
     ScheduleManager,
     ScheduleSettings,
@@ -193,6 +222,10 @@ app = FastAPI(
     version="1.0.0",
     lifespan=lifespan
 )
+
+from .license_routes import router as license_router  # noqa: E402
+
+app.include_router(license_router)
 
 # Electron 启动时通过环境变量注入随机令牌；直接运行后端未设置令牌时保持兼容。
 API_TOKEN = os.getenv("ZSXQ_API_TOKEN", "").strip()
@@ -268,91 +301,25 @@ async def log_http_requests(request: Request, call_next):
     )
     return response
 
+
+def require_export_license() -> None:
+    """导出类接口的授权闸门。
+
+    试用到期或授权无效时返回 403。是否真的拦截由
+    `license_manager.enforcement_enabled()` 决定（打包版开启、源码运行关闭），
+    这样开发与自动化测试不受授权状态影响。
+    """
+    decision = check_feature_access("export")
+    if not decision["allowed"]:
+        raise HTTPException(status_code=403, detail=decision["reason"])
+
+
 # 全局变量存储爬虫实例和任务状态
 crawler_instance: Optional[ZSXQInteractiveCrawler] = None
-current_tasks: Dict[str, Dict[str, Any]] = {}
 task_counter = 0
-task_state_lock = threading.Lock()
-task_logs: Dict[str, List[str]] = {}  # 存储任务日志
-task_log_sequences: Dict[str, int] = {}  # SSE 单调递增日志序号
-# 内存日志窗口前方被裁剪掉的条数（用于还原绝对序号）
-task_log_offsets: Dict[str, int] = {}
-# 单个任务在内存中保留的日志上限；完整日志已按任务落盘到 output/logs/tasks，
-# 内存只保留尾部窗口，避免长跑任务的列表无限增长。
-TASK_LOG_MEMORY_LIMIT = 2000
-# 任务终态后保留在 current_tasks 的数量上限（历史任务元数据来自磁盘）
-MAX_RETAINED_FINISHED_TASKS = 200
-# 从磁盘恢复的历史任务日志条数上限（与 TASK_LOG_MEMORY_LIMIT 保持一致）
-RESTORED_TASK_LOG_LIMIT = TASK_LOG_MEMORY_LIMIT
-# 从磁盘恢复的历史任务元数据（current_tasks 里没有这些任务，避免误显示为运行中）
-task_log_metadata: Dict[str, Dict[str, Any]] = {}
 
-import_progress: Dict[str, Any] = {
-    "status": "idle",
-    "percent": 0,
-    "phase": "",
-    "current": 0,
-    "total": 0,
-    "message": "",
-}
-import_progress_lock = threading.Lock()
-
-export_state: Dict[str, Any] = {
-    "status": "idle",
-    "mode": "",
-    "percent": 0,
-    "phase": "",
-    "message": "",
-    "filename": "",
-    "zip_path": None,
-    "error": None,
-}
-export_state_lock = threading.Lock()
-
-
-def _set_export_state(**kwargs: Any) -> None:
-    with export_state_lock:
-        export_state.update(kwargs)
-
-
-def _set_import_progress(
-    percent: int,
-    phase: str,
-    current: int = 0,
-    total: int = 0,
-    message: str = "",
-    status: str = "running",
-) -> None:
-    with import_progress_lock:
-        import_progress.update({
-            "status": status,
-            "percent": max(0, min(100, int(percent))),
-            "phase": phase,
-            "current": current,
-            "total": total,
-            "message": message,
-        })
-
-sse_connections: Dict[str, List] = {}  # 存储SSE连接
-task_stop_flags: Dict[str, bool] = {}  # 任务停止标志
-task_pause_events: Dict[str, threading.Event] = {}  # 任务暂停/继续事件：set=运行，clear=暂停
-file_downloader_instances: Dict[str, Any] = {}  # 存储文件下载器实例
-
-# 同一群组的采集/下载任务必须串行，避免并发写 SQLite 和重复请求。
-_GROUP_EXCLUSIVE_TASK_TYPES = {
-    "crawl_historical", "crawl_all", "crawl_incremental", "crawl_latest_until_complete",
-    "crawl_time_range", "collect_files", "download_files", "download_file", "download_single_file", "columns_fetch",
-    "digest_fetch",
-    "image_backfill", "image_repair", "topic_image_save",
-}
-_active_group_tasks: Dict[str, str] = {}
-_group_mutations_in_progress: set = set()
-_background_asyncio_tasks: set = set()
-_background_asyncio_task_ids: Dict[asyncio.Task, str] = {}
-_background_threads: set = set()
-_task_worker_events: Dict[str, threading.Event] = {}
-_background_threads_lock = threading.Lock()
-_shutdown_event = threading.Event()
+# 任务/日志/SSE 等进程内共享状态集中在 backend/runtime_state.py：
+# 新路由从这里 import，不要再往 main.py 里加模块级容器。
 
 # 定时采集+下载调度器（在 lifespan 中启动）
 _schedule_manager: Optional[ScheduleManager] = None
@@ -712,9 +679,6 @@ class AccountCreateRequest(BaseModel):
 
 class AssignGroupAccountRequest(BaseModel):
     account_id: str = Field(..., description="账号ID")
-
-class LicenseActivateRequest(BaseModel):
-    license_key: str = Field(..., min_length=8, description="激活码")
 
 class TopicsPdfExportRequest(BaseModel):
     group_id: str = Field(..., description="群组ID")
@@ -3000,7 +2964,7 @@ def get_mcp_prompt():
     }
 
 
-@app.get("/api/groups/{group_id}/export")
+@app.get("/api/groups/{group_id}/export", dependencies=[Depends(require_export_license)])
 async def export_group_folder(group_id: str):
     try:
         if not group_id.isdigit():
@@ -3038,7 +3002,7 @@ async def export_group_folder(group_id: str):
         raise HTTPException(status_code=500, detail=f"导出社群文件夹失败: {str(e)}")
 
 
-@app.get("/api/export/all")
+@app.get("/api/export/all", dependencies=[Depends(require_export_license)])
 async def export_all_output_folder():
     try:
         output_dir = _get_output_dir()
@@ -3164,7 +3128,7 @@ def _start_export_background(coroutine) -> bool:
     return False
 
 
-@app.post("/api/export/all/start")
+@app.post("/api/export/all/start", dependencies=[Depends(require_export_license)])
 def start_all_export():
     """启动后台全量导出任务，立即返回。"""
     if not _reserve_export("all_output"):
@@ -3175,7 +3139,7 @@ def start_all_export():
     return {"started": True, "status": "running"}
 
 
-@app.post("/api/export/groups/start")
+@app.post("/api/export/groups/start", dependencies=[Depends(require_export_license)])
 async def start_groups_export(request: Request):
     """启动所选社群导出任务，立即返回。"""
     try:
@@ -3216,8 +3180,8 @@ def get_all_export_progress():
     return data
 
 
-@app.get("/api/export/download")
-@app.get("/api/export/all/download")
+@app.get("/api/export/download", dependencies=[Depends(require_export_license)])
+@app.get("/api/export/all/download", dependencies=[Depends(require_export_license)])
 def download_all_export():
     with export_state_lock:
         zip_path = export_state.get("zip_path")
@@ -3390,41 +3354,6 @@ def get_import_report(report_id: str):
         raise HTTPException(status_code=500, detail=f"读取导入报告失败: {str(e)}")
 
 
-@app.get("/api/license/status")
-def api_get_license_status():
-    return get_license_status()
-
-
-@app.get("/api/license/machine-code")
-def api_get_machine_code():
-    return {"machine_code": get_machine_code()}
-
-
-@app.post("/api/license/activate")
-def api_activate_license(payload: LicenseActivateRequest):
-    try:
-        return activate_license(payload.license_key)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"激活失败: {str(exc)}")
-
-
-@app.post("/api/license/deactivate")
-def api_deactivate_license():
-    return deactivate_license()
-
-
-@app.post("/api/license/refresh")
-def api_refresh_license():
-    return get_license_status()
-
-
-@app.get("/api/license/debug")
-def api_license_debug():
-    return license_debug_info()
-
-
 @app.get("/api/config")
 def get_config():
     """获取当前配置"""
@@ -3462,7 +3391,11 @@ def update_config(config: ConfigModel):
         if config.cookie is not None:
             cookie = config.cookie.strip()
             if cookie and cookie not in ("***", "未配置", "your_cookie_here"):
-                config_content = _upsert_toml_value(config_content, "auth", "cookie", cookie)
+                # 落盘前用 DPAPI 加密：Cookie 等价于账号完全控制权，
+                # 不能以明文躺在用户目录里（见 backend/secret_store.py）。
+                config_content = _upsert_toml_value(
+                    config_content, "auth", "cookie", secret_store.seal(cookie)
+                )
 
         if config.group_id is not None:
             group_id = config.group_id.strip()
@@ -5747,7 +5680,7 @@ def fetch_home_groups(cookie: str, force_refresh: bool = False) -> List[dict]:
         if entry.get("groups") is not None and now_ts - entry.get("built_at", 0.0) < GROUPS_FETCH_CACHE_TTL_SECONDS:
             return entry["groups"]
         if entry.get("failed_at") and now_ts - entry["failed_at"] < GROUPS_FETCH_FAILURE_TTL_SECONDS:
-            raise Exception(entry.get("error") or "账号群列表获取失败")
+            raise RuntimeError(entry.get("error") or "账号群列表获取失败")
 
         try:
             groups = fetch_groups_from_api(cookie)
@@ -6427,7 +6360,7 @@ def _fetch_article_markdown(article_url: str, headers: Dict[str, str], fallback_
             response.close()
 
 
-@app.get("/api/topics/{topic_id}/{group_id}/export-md")
+@app.get("/api/topics/{topic_id}/{group_id}/export-md", dependencies=[Depends(require_export_license)])
 async def export_topic_markdown(topic_id: str, group_id: str,
                                 fetch_article: bool = True,
                                 format: str = "zip"):
@@ -6520,7 +6453,7 @@ def _resolve_pdf_topic_ids(db: ZSXQDatabase, group_id: str, payload: TopicsPdfEx
     return [str(row[0]) for row in db.conn.execute(sql, params).fetchall()]
 
 
-@app.post("/api/topics/export-pdf")
+@app.post("/api/topics/export-pdf", dependencies=[Depends(require_export_license)])
 async def export_topics_pdf(payload: TopicsPdfExportRequest):
     """将选中、最新前N个或全部话题及其回答/评论导出为 PDF 或 Word。"""
     group_id = str(payload.group_id).strip()
@@ -6639,7 +6572,7 @@ def run_pdf_export_task(task_id: str, payload_data: Dict[str, Any]) -> None:
         db.close()
 
 
-@app.post("/api/topics/export-pdf-task")
+@app.post("/api/topics/export-pdf-task", dependencies=[Depends(require_export_license)])
 def create_topics_pdf_task(payload: TopicsPdfExportRequest):
     """创建大范围 PDF/Word 导出后台任务，避免前端请求等待超时。"""
     label = "Word" if payload.format == "docx" else "PDF"
@@ -6655,7 +6588,7 @@ def create_topics_pdf_task(payload: TopicsPdfExportRequest):
     return {"task_id": task_id, "message": f"{label} 导出任务已创建", "success": True}
 
 
-@app.get("/api/pdf-exports/{task_id}/download")
+@app.get("/api/pdf-exports/{task_id}/download", dependencies=[Depends(require_export_license)])
 def download_topics_pdf(task_id: str):
     task = current_tasks.get(task_id)
     if not task:
@@ -10660,7 +10593,7 @@ def _hydrate_column_topic_detail(detail: Dict[str, Any]) -> Dict[str, Any]:
     return detail
 
 
-@app.get("/api/groups/{group_id}/columns/topics/{topic_id}/export-md")
+@app.get("/api/groups/{group_id}/columns/topics/{topic_id}/export-md", dependencies=[Depends(require_export_license)])
 def export_column_topic_markdown(group_id: str, topic_id: str, format: str = "zip"):
     """导出专栏文章为 Markdown 单文件或包含资源的 ZIP 归档。
 

@@ -44,6 +44,11 @@ LOG_RETENTION = os.getenv("ZSXQ_LOG_RETENTION", "30 days")
 LOG_COMPRESSION = os.getenv("ZSXQ_LOG_COMPRESSION", "zip")
 CAPTURE_PRINT = os.getenv("ZSXQ_CAPTURE_PRINT", "1").lower() not in {"0", "false", "no"}
 DIAGNOSE_TRACEBACK = os.getenv("ZSXQ_LOG_DIAGNOSE", "0").lower() in {"1", "true", "yes"}
+# Loguru 的 enqueue=True 走 multiprocessing 队列（Windows 上是命名管道）。
+# 命名管道在部分受限环境（沙箱、AppContainer、部分企业 EDR、只读 CI runner）
+# 会被拒绝，异常发生在 import 阶段，表现为整套测试/服务直接起不来。
+# 默认保持异步写盘；受限环境与测试用 ZSXQ_LOG_ENQUEUE=0 关掉。
+LOG_ENQUEUE = os.getenv("ZSXQ_LOG_ENQUEUE", "1").lower() not in {"0", "false", "no"}
 
 LOG_FORMAT = (
     "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <8} | "
@@ -268,7 +273,7 @@ def setup_logger():
             format=CONSOLE_FORMAT,
             level=console_level,
             colorize=True,
-            enqueue=True,
+            enqueue=LOG_ENQUEUE,
             backtrace=True,
             diagnose=DIAGNOSE_TRACEBACK,
         )
@@ -281,7 +286,7 @@ def setup_logger():
         retention=LOG_RETENTION,
         compression=LOG_COMPRESSION,
         encoding="utf-8",
-        enqueue=True,
+        enqueue=LOG_ENQUEUE,
         backtrace=True,
         diagnose=DIAGNOSE_TRACEBACK,
     )
@@ -294,7 +299,7 @@ def setup_logger():
         retention=LOG_RETENTION,
         compression=LOG_COMPRESSION,
         encoding="utf-8",
-        enqueue=True,
+        enqueue=LOG_ENQUEUE,
         backtrace=True,
         diagnose=DIAGNOSE_TRACEBACK,
     )
@@ -307,7 +312,7 @@ def setup_logger():
         retention=LOG_RETENTION,
         compression=LOG_COMPRESSION,
         encoding="utf-8",
-        enqueue=True,
+        enqueue=LOG_ENQUEUE,
         backtrace=True,
         diagnose=DIAGNOSE_TRACEBACK,
     )

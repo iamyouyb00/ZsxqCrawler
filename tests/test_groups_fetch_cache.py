@@ -72,12 +72,12 @@ def test_failure_is_negatively_cached(backend_main, monkeypatch):
 
     def failing_fetch(cookie):
         calls.append(cookie)
-        raise Exception("API返回失败: code=401, Unauthorized")
+        raise RuntimeError("API返回失败: code=401, Unauthorized")
 
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", failing_fetch)
 
     for _ in range(3):
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError):
             backend_main.fetch_home_groups("cookie-401")
 
     assert len(calls) == 1

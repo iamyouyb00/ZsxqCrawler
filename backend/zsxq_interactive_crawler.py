@@ -25,6 +25,7 @@ from .zsxq_retry import (
     retry_wait_seconds,
     should_retry_api_code,
 )
+from .secret_store import migrate_config_cookie_file, open_field as _open_secret_field
 
 # 批量写入遇到 database is locked 时的重试策略（与 import_topic_data 一致量级）：
 # 最多 5 次尝试（首次 + 4 次重试），等待 0.2s、0.4s、0.5s、0.5s。
@@ -792,7 +793,7 @@ class ZSXQInteractiveCrawler:
                         continue
 
                     synced = self._retry_on_lock(
-                        lambda: self.db.sync_existing_topic(topic_data),
+                        lambda topic_data=topic_data: self.db.sync_existing_topic(topic_data),
                         f"话题 {topic_id} 轻量同步",
                     )
                     if not synced['found']:
@@ -814,7 +815,7 @@ class ZSXQInteractiveCrawler:
                             additional_comments = self.fetch_all_comments(topic_id, comments_count)
                             if additional_comments:
                                 self._retry_on_lock(
-                                    lambda: self.db.import_additional_comments(topic_id, additional_comments),
+                                    lambda topic_id=topic_id, additional_comments=additional_comments: self.db.import_additional_comments(topic_id, additional_comments),
                                     f"话题 {topic_id} 补录评论",
                                 )
                                 self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
@@ -841,7 +842,7 @@ class ZSXQInteractiveCrawler:
                         additional_comments = self.fetch_all_comments(topic_id, comments_count)
                         if additional_comments:
                             self._retry_on_lock(
-                                lambda: self.db.import_additional_comments(topic_id, additional_comments),
+                                lambda topic_id=topic_id, additional_comments=additional_comments: self.db.import_additional_comments(topic_id, additional_comments),
                                 f"话题 {topic_id} 补录评论",
                             )
                             self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
@@ -1861,7 +1862,18 @@ def load_config():
     try:
         with open(config_file, 'rb') as f:
             config = tomllib.load(f)
-        
+
+        # 落盘的 Cookie 是 DPAPI 密文（见 backend/secret_store.py），
+        # 在这里统一解密成内存明文，调用方无需感知存储格式。
+        auth_section = config.get("auth")
+        if isinstance(auth_section, dict) and auth_section.get("cookie"):
+            auth_section["cookie"] = _open_secret_field(auth_section["cookie"])
+        # 历史配置是明文：读取时顺手就地加密，下一次启动磁盘上就是密文。
+        try:
+            migrate_config_cookie_file(config_file)
+        except Exception as exc:  # 迁移失败不能影响启动
+            log_warning(f"config.toml Cookie 加密迁移失败（不影响使用）：{exc}")
+
         log_info("✅ 已从config.toml加载配置")
         return config
     except Exception as e:

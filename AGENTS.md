@@ -170,19 +170,6 @@
 - 失败负缓存 TTL 60s，只挡「反复重试等超时」，下载成功会清掉。
 - 图片并发名额在 `onLoad/onError` 后必须立即 `release()`，否则 6 个名额会被已加载的图长期占死。
 
-### 1.4 关键常量（`backend/main.py`）
-
-| 常量 | 值 | 含义 |
-|------|----|------|
-| `IMAGE_FAIL_MARK_LIMIT` | 3 | 内容级失败达此次数才写 `blob_skip_at` |
-| `IMAGE_REFRESH_BLOCK_LIMIT` | 6 | 同轮连续多少个话题风控即熔断长休眠 |
-| `IMAGE_BACKFILL_MAX_COOLDOWNS` | 3 | 本轮最多长休眠几次，超过即停本轮 |
-| `IMAGE_BACKFILL_MAX_CONSECUTIVE_FAILURES` | 20 | 连续内容级失败熔断阈值 |
-| `IMAGE_AUTO_BACKFILL_LIMIT` | 300 | 采集后自动回填单次上限 |
-| `GLOBAL_API_MAX_RETRIES` | 10 | 1059/临时故障单次刷新内的最大重试次数 |
-| `TRANSIENT_HTTP_STATUS` | `{408, 425, 429}` | 判为临时故障的 HTTP 状态 |
-| `TOPIC_GONE_ERROR_CODES` | `(1007, 1011)` | 判为内容级不可恢复的业务码 |
-
 ### 1.7 界面信息架构（改名前请先读）
 
 侧栏顺序：概览 / 社群管理 / 采集中心 / 数据中心 / 账号中心 / **调试测试（`/settings`）** / 授权与关于 / 使用手册。
@@ -213,6 +200,36 @@
 
 ---
 
+## 1.9 授权与凭据（改这块前必读）
+
+### 授权（`backend/license_*.py`）
+
+- 激活码格式 `ZSXQ2.<payload>.<signature>`：payload 明文五段 `kid|edition|expires|machine|serial`，
+  signature 是 **RSA-2048 + PKCS#1 v1.5 + SHA-256**。客户端只有公钥（`license_keys.py`），
+  私钥在发行方机器 `secrets/license_private_key.json`（`.gitignore`，绝不入库）。
+- **不要**再引入「客户端本地自签」或对称密钥：v1 就是这么做的，任意 8 字符都能激活。
+- 激活时校验签名 + 机器绑定 + 到期日；`get_license_status()` 每次读库都会拿
+  `license_key` 原文重新验签，改 `licenses.db` 无效。旧 v1 激活码一律失效。
+- 签发：`python scripts/issue_license.py issue --edition pro --days 365 --machine <机器码>`；
+  换密钥：`genkey --kid k2` 后把公钥填进 `license_keys.py`，旧 kid 保留。
+- 功能拦截：导出类接口挂 `require_export_license` → `check_feature_access("export")`。
+  **当前默认关闭授权体系**：`ZSXQ_LICENSE_DISABLED` 默认 `1`，试用期无限长、所有功能放行；
+  要恢复正式校验，设 `ZSXQ_LICENSE_DISABLED=0`，再按需设 `ZSXQ_LICENSE_ENFORCE=1`。
+- 回归：`tests/test_license_signature.py`（含「任意字符串不能激活」「改库无效」
+  「导出接口必须挂闸门」「临时关闭时试用无限长」）。改授权必须先跑它。
+
+### 凭据（`backend/secret_store.py`）
+
+- `config.toml` 的 `[auth] cookie` 与账号库 `accounts.cookie` **落盘必须是密文**
+  （Windows DPAPI，前缀 `dpapi:v1:`）。读取路径统一 `open_field()`，写入路径统一 `seal()`。
+- 历史明文自动迁移：`load_config()` 首次读取时就地改写 config.toml；
+  `AccountsSQLManager._ensure_schema()` 启动时把账号库明文行加密。都不需要手工脚本。
+- 非 Windows 平台没有等价系统方案且离线打包不允许新依赖，那里保持明文并告警——
+  这是已知限制，不要在文档里写成「已加密」。
+- 回归：`tests/test_secret_store.py`。**不要**在日志、异常、接口回显里打印 Cookie 明文。
+
+---
+
 ## 2. 改动与验证惯例
 
 1. **先跑模块测试再跑全量**：
@@ -224,10 +241,19 @@
    ```
 2. **新增测试文件要登记两处**：`scripts/run_module_tests.py` 的模块清单、`docs/测试手册.md`
    的用例清单表；否则静态门禁/文档一致性检查会发现不了它。
-3. **真实链路验证优先于单测**：图片链路的通过标准是真实库里 `pending` 下降，
+3. **CI 是硬约束，不是建议**：`.github/workflows/ci.yml` 在 push/PR 时跑全量 pytest、ruff、
+   mypy 基线对比、前端 tsc/node --test/eslint、Electron 测试与 `static_check.py`。
+   本地能过、CI 过不了通常说明依赖没装全（尤其 `frontend/node_modules`）。
+4. **mypy 基线是棘轮**：`scripts/static_check.py` 的 `MYPY_BASELINE_ERRORS` 只允许下调；
+   新增类型错误要在当轮改掉，不能直接调高数字。
+5. **真实链路验证优先于单测**：图片链路的通过标准是真实库里 `pending` 下降，
    且 `blob_skip_at` 只来自 1007/1011/missing，不来自 1059/网络错误。
-4. 导出行为（Markdown / ZIP / PDF / DOCX）是独立回归面，**不要为了图片链路改动它们的行为**。
-5. 编码：Windows 环境下 PowerShell 读中文先设
+6. **测试临时目录不要写系统 TEMP**：受限环境（沙箱/企业策略）下 `mkdtemp` 会直接失败。
+   Python 侧用 pytest 的 `tmp_path`（`--basetemp=.pytest_tmp/base`），Node 侧用
+   `scripts/test-fixtures.js` 的 `makeFixtureDir()`，需要显式覆盖时设 `ZSXQ_TEST_TMP`。
+7. 导出行为（Markdown / ZIP / PDF / DOCX）是独立回归面，**不要为了图片链路改动它们的行为**。
+   授权闸门只决定"能否导出"，不改变导出内容。
+8. 编码：Windows 环境下 PowerShell 读中文先设
    `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`，Python 设
    `PYTHONIOENCODING=utf-8`，否则输出乱码会被误当成内容损坏。
 
@@ -264,6 +290,13 @@
 | `tests/test_image_url_fallback.py` | URL 兜底与历史补齐 |
 | `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
 | `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
+| `backend/runtime_state.py` | 进程内任务/日志/SSE 状态容器与锁；新路由从这里 import，不要再加到 `main.py` |
+| `backend/license_routes.py` | 授权域 `APIRouter`（已从 main 拆出，6 个端点） |
+| `backend/license_signing.py` | RSA-2048 PKCS#1 v1.5 签名/验签与密钥生成（纯标准库） |
+| `backend/license_keys.py` | 激活码格式、公钥表、payload 解析与完整校验 |
+| `backend/secret_store.py` | DPAPI 加解密、`config.toml` 明文迁移 |
+| `scripts/issue_license.py` | 发行方签发工具（`genkey`/`issue`/`verify`/`keys`） |
+| `.github/workflows/ci.yml` | CI 门禁：后端 pytest/ruff/mypy、前端 tsc/test/lint、Electron 测试、static_check |
 
 ---
 

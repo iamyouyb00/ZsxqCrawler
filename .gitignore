@@ -52,6 +52,10 @@ htmlcov/
 .ruff_cache/
 .mypy_cache/
 .pytest_cache/
+# pytest 的 tmp_path/basetemp 与会话临时目录（固定落在仓库内，见 pyproject.toml）
+.pytest_tmp/
+# 权限诊断脚本产出的 ACL 报告与回滚脚本
+.acl-reports/
 
 # ===== 本地工具配置（可能含明文密钥） =====
 opencode.json
@@ -63,6 +67,8 @@ config.toml
 accounts.json
 .env.local
 .env.*.local
+# 激活码签发私钥：只存在于发行方机器，绝不入库
+secrets/
 
 # ===== 桌面应用打包 =====
 node_modules/

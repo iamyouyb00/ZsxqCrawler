@@ -14,6 +14,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
 
 from .db_path_manager import get_db_path_manager
+from .secret_store import is_sealed, open_field, seal
 
 _lock = threading.RLock()  # 使用可重入锁，避免同一线程重复获取锁导致死锁
 
@@ -36,6 +37,15 @@ def _mask_cookie(cookie: str) -> str:
         return ""
     tail = cookie[-8:] if len(cookie) >= 8 else cookie
     return f"***{tail}"
+
+
+def _plain_cookie(value: Optional[str]) -> str:
+    """账号库里的 cookie 以 DPAPI 密文存放（见 backend/secret_store.py）。
+
+    读出时解密；历史明文行原样返回，首次启动时由 `_seal_legacy_cookies()`
+    就地加密，因此不需要单独的迁移步骤。
+    """
+    return open_field(value)
 
 
 class AccountsSQLManager:
@@ -98,6 +108,25 @@ class AccountsSQLManager:
                 "CREATE INDEX IF NOT EXISTS idx_group_account_map_account_id ON group_account_map(account_id)"
             )
             self.conn.commit()
+            self._seal_legacy_cookies()
+
+    def _seal_legacy_cookies(self) -> int:
+        """把历史明文 cookie 就地加密，返回本次加密的行数。
+
+        幂等：已加密的行跳过。加解密由 `secret_store` 决定是否可用；平台不支持
+        时 `seal()` 原样返回，这里不会误删数据。
+        """
+        rows = self.cursor.execute("SELECT id, cookie FROM accounts").fetchall()
+        pending = [
+            (seal(cookie), account_id)
+            for account_id, cookie in rows
+            if cookie and not is_sealed(cookie)
+        ]
+        if not pending:
+            return 0
+        self.cursor.executemany("UPDATE accounts SET cookie = ? WHERE id = ?", pending)
+        self.conn.commit()
+        return len(pending)
 
     def get_accounts(self, mask_cookie: bool = True) -> List[Dict[str, Any]]:
         """
@@ -118,7 +147,7 @@ class AccountsSQLManager:
                 acc = {
                     "id": row[0],
                     "name": row[1],
-                    "cookie": _mask_cookie(row[2]) if mask_cookie else row[2],
+                    "cookie": _mask_cookie(_plain_cookie(row[2])) if mask_cookie else _plain_cookie(row[2]),
                     "created_at": row[3],
                     "updated_at": row[4],
                 }
@@ -142,7 +171,7 @@ class AccountsSQLManager:
             return {
                 "id": row[0],
                 "name": row[1],
-                "cookie": _mask_cookie(row[2]) if mask_cookie else row[2],
+                "cookie": _mask_cookie(_plain_cookie(row[2])) if mask_cookie else _plain_cookie(row[2]),
                 "created_at": row[3],
                 "updated_at": row[4],
             }
@@ -166,7 +195,7 @@ class AccountsSQLManager:
                 (
                     account_id,
                     name or f"账号{int(time.time() * 1000) % 10000}",
-                    cookie.strip(),
+                    seal(cookie.strip()),
                     now,
                 ),
             )
@@ -205,7 +234,7 @@ class AccountsSQLManager:
             return {
                 "id": row[0],
                 "name": row[1],
-                "cookie": _mask_cookie(row[2]) if mask_cookie else row[2],
+                "cookie": _mask_cookie(_plain_cookie(row[2])) if mask_cookie else _plain_cookie(row[2]),
                 "created_at": row[3],
                 "updated_at": row[4],
             }

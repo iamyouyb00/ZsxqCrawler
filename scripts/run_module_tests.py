@@ -73,14 +73,20 @@ MODULES: dict[str, dict] = {
         "hint": "统计口径应满足 completed+failed+skipped == total",
     },
     "account": {
-        "label": "账号与群组发现",
+        "label": "账号与群组发现（含凭据加密）",
         "files": [
             "test_account_group_detect.py",
             "test_groups_fetch_cache.py",
             "test_group_list_cache.py",
             "test_local_first_groups.py",
+            "test_secret_store.py",
         ],
-        "hint": "先确认 Cookie 是否失效（401），再怀疑缓存",
+        "hint": "先确认 Cookie 是否失效（401），再怀疑缓存；凭据落盘必须是密文",
+    },
+    "license": {
+        "label": "授权与激活码",
+        "files": ["test_license_signature.py"],
+        "hint": "激活码必须验签通过；任意字符串能激活就是回归",
     },
     "schedule": {
         "label": "定时采集与配置回填",

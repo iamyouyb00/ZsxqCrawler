@@ -106,8 +106,9 @@ export default function ProductShell({ title, description, actions, children }: 
 
   const licenseLabel = license?.status === 'active'
     ? license.edition === 'team' ? '团队版' : license.edition === 'personal' ? '个人版' : '专业版'
-    : license?.status === 'expired' ? '授权已过期' : '试用版';
-  const showLicenseWarning = license?.status === 'expired'
+    : license?.status === 'expired' ? '授权已过期'
+    : license?.status === 'invalid' ? '激活码无效' : '试用版';
+  const showLicenseWarning = license?.status === 'expired' || license?.status === 'invalid'
     || (license?.status === 'trial' && license.grace_days_left <= 7);
   const statusLabel = backendOk === null ? '检测中' : backendOk ? '正常' : '异常';
 

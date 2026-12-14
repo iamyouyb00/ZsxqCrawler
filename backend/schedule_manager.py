@@ -703,7 +703,7 @@ class ScheduleManager:
             return "none"
 
         # 逐个补跑：同一时刻只补一个时段，避免同时起多个采集任务争抢群锁。
-        for window, session_key, begin, finish in missed:
+        for window, session_key, begin, _finish in missed:
             with self._lock:
                 if self._is_session_recorded_locked(session_key):
                     continue

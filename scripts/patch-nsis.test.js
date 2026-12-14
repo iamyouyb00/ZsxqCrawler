@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { makeFixtureDir } = require("./test-fixtures");
 const { patchTemplates } = require("./patch-nsis");
 
 const sourceDir = path.join(__dirname, "..", "node_modules", "app-builder-lib", "templates", "nsis", "include");
@@ -12,7 +13,7 @@ const files = ["allowOnlyOneInstallerInstance.nsh", "installUtil.nsh", "extractA
 const quiet = { log() {} };
 
 function fixture(t) {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "zsxq-nsis-"));
+  const directory = makeFixtureDir("nsis-");
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   for (const file of files) {
     let source = fs.readFileSync(path.join(sourceDir, file), "utf8");

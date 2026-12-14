@@ -23,6 +23,7 @@ const STATUS_LABELS: Record<string, string> = {
   trial: '试用中',
   active: '已激活',
   expired: '已过期',
+  invalid: '激活码无效',
   unlicensed: '未授权',
 };
 
@@ -164,6 +165,7 @@ export default function LicensePage() {
                 <div>激活时间：{formatDate(status?.activated_at)}</div>
                 <div>到期时间：{formatDate(status?.expires_at)}</div>
                 {status?.status === 'trial' && <div>试用剩余：{status.grace_days_left} 天</div>}
+                {status?.message && <div>{status.message}</div>}
               </div>
 
               {status?.status === 'active' ? (
