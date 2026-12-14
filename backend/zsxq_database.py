@@ -1,22 +1,56 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
 from .image_blob_store import migrate_images_columns, preferred_image_url, tune_sqlite_conn
 from .db_unique_index import apply_unique_index_migrations
 
+# 话题写入遇到数据库锁时的重试策略。
+# 同进程内第二个写连接持锁时 SQLite 会立即返回 database is locked（不回退到
+# busy_timeout 的等待），页面读请求、统计接口与采集线程并发时就会出现「刚拿到
+# 新话题却写不进去」。这里用指数退避重试覆盖秒级的锁竞争窗口。
+TOPIC_IMPORT_MAX_ATTEMPTS = 8
+TOPIC_IMPORT_BASE_DELAY = 0.25
+TOPIC_IMPORT_MAX_DELAY = 2.0
+
+
+def _is_database_lock_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    message = str(exc).lower()
+    return "locked" in message or "busy" in message
+
+
+# 已完成结构初始化的库（绝对路径），避免每个连接都重跑建表 DDL
+_INITIALIZED_DB_PATHS: set = set()
+_INIT_LOCK = threading.Lock()
+
 
 class ZSXQDatabase:
     """知识星球数据库管理器"""
-    
+
     def __init__(self, db_path: str = "zsxq_interactive.db"):
         self.db_path = db_path
         self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
-        self._init_database()
+        # 同一进程内同一库只初始化一次：每个 HTTP 请求都会新建 ZSXQDatabase，
+        # 而建表 DDL 即使全部 IF NOT EXISTS 也要拿 schema 写锁，在 GB 级话题库上
+        # 与采集线程抢锁，直接把新话题顶成 database is locked。
+        key = "" if db_path == ":memory:" else os.path.normcase(os.path.abspath(db_path))
+        if key and key in _INITIALIZED_DB_PATHS:
+            return
+        with _INIT_LOCK:
+            if key and key in _INITIALIZED_DB_PATHS:
+                return
+            self._init_database()
+            if key:
+                _INITIALIZED_DB_PATHS.add(key)
     
     def _init_database(self):
         """初始化数据库表结构"""
@@ -312,16 +346,43 @@ class ZSXQDatabase:
             pass
 
     def import_topic_data(self, topic_data: Dict[str, Any], atomic: bool = False) -> bool:
-        """导入话题数据到数据库。
+        """导入话题数据；遇到数据库锁竞争时按指数退避重试。
 
         ``atomic=True`` 时把整条话题的写入放进 SAVEPOINT：任何一步失败都整体回滚，
         不会留下「只写了 topics 行、没有正文/图片/评论」的半成品。批量采集应当传
         ``atomic=True``，否则一旦某一步抛错，话题会以残缺状态留在库里，而调用方
         又看不到失败（只能看到一条空话题，正文和附件全部丢失）。
 
-        默认 ``False`` 保持既有行为（尽量写入能写的内容，不中断单话题流程），
-        供单话题补采等"容忍部分失败"的场景使用。
+        数据库锁（database is locked）是并发写入的瞬时状态，不是数据问题：
+        页面读请求、统计接口与采集线程同时打开同一个库时会撞上，直接放弃会把
+        已经拿到的新话题丢掉。这里对锁错误做有上限的退避重试，其它错误仍立即失败。
         """
+        last_error: Optional[BaseException] = None
+        for attempt in range(1, TOPIC_IMPORT_MAX_ATTEMPTS + 1):
+            ok, error = self._import_topic_data_once(topic_data, atomic)
+            if ok:
+                return True
+            if error is None:
+                # 缺 topic_id 等业务性失败，重试没有意义
+                return False
+            if not _is_database_lock_error(error):
+                print(f"导入话题数据失败: {error}")
+                import traceback
+                traceback.print_exception(type(error), error, error.__traceback__)
+                return False
+            last_error = error
+            if attempt < TOPIC_IMPORT_MAX_ATTEMPTS:
+                delay = min(TOPIC_IMPORT_BASE_DELAY * (2 ** (attempt - 1)), TOPIC_IMPORT_MAX_DELAY)
+                print(
+                    f"数据库繁忙，第 {attempt}/{TOPIC_IMPORT_MAX_ATTEMPTS - 1} 次重试"
+                    f"（{delay:.2f}s 后）：{topic_data.get('topic_id')}"
+                )
+                time.sleep(delay)
+        print(f"数据库锁持续占用，导入放弃：{last_error}")
+        return False
+
+    def _import_topic_data_once(self, topic_data: Dict[str, Any], atomic: bool = False) -> tuple:
+        """单次导入尝试；返回 (是否成功, 异常对象或 None)。"""
         savepoint = "topic_import"
         use_savepoint = False
         if atomic:
@@ -337,56 +398,54 @@ class ZSXQDatabase:
         try:
             topic_id = topic_data.get('topic_id')
             group_info = topic_data.get('group', {})
-            
+
             if not topic_id:
                 if use_savepoint:
                     self.conn.execute("ROLLBACK TO %s" % savepoint)
                     self.conn.execute("RELEASE %s" % savepoint)
-                return False
-            
+                return False, None
 
-            
             # 导入群组信息
             if group_info:
                 self._upsert_group(group_info)
-            
+
             # 导入话题相关的所有用户信息
             self._import_all_users(topic_data)
-            
+
             # 导入话题信息
             self._upsert_topic(topic_data)
-            
+
             # 导入话题内容(talk)
             if 'talk' in topic_data and topic_data['talk']:
                 self._upsert_talk(topic_id, topic_data['talk'])
-            
+
             # 导入文章信息（如果话题类型是文章）
             self._import_articles(topic_id, topic_data)
-            
+
             # 导入图片信息
             self._import_images(topic_id, topic_data)
-            
+
             # 导入点赞信息
             self._import_likes(topic_id, topic_data)
-            
+
             # 导入表情点赞信息
             self._import_like_emojis(topic_id, topic_data)
-            
+
             # 导入用户表情点赞信息
             self._import_user_liked_emojis(topic_id, topic_data)
-            
+
             # 导入评论信息
             if 'show_comments' in topic_data:
                 self._import_comments(topic_id, topic_data['show_comments'])
-            
+
             # 导入问题信息
             if 'question' in topic_data and topic_data['question']:
                 self._upsert_question(topic_id, topic_data['question'])
-            
+
             # 导入回答信息
             if 'answer' in topic_data and topic_data['answer']:
                 self._upsert_answer(topic_id, topic_data['answer'])
-            
+
             # 导入标签信息
             self._import_tags(topic_id, topic_data)
 
@@ -396,8 +455,8 @@ class ZSXQDatabase:
 
             if use_savepoint:
                 self.conn.execute("RELEASE %s" % savepoint)
-            return True
-            
+            return True, None
+
         except Exception as e:
             if use_savepoint:
                 try:
@@ -405,11 +464,8 @@ class ZSXQDatabase:
                     self.conn.execute("RELEASE %s" % savepoint)
                 except sqlite3.Error:
                     pass
-            print(f"❌ 导入话题数据失败: {e}")
-            import traceback
-            traceback.print_exc()
-            return False
-    
+            return False, e
+
     def _upsert_group(self, group_data: Dict[str, Any]):
         """插入或更新群组信息"""
         group_id = group_data.get('group_id')

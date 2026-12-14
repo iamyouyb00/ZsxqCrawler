@@ -96,6 +96,7 @@ MODULES: dict[str, dict] = {
         "label": "数据一致性与存储",
         "files": [
             "test_sqlite_wal.py",
+            "test_topic_import_lock_retry.py",
             "test_snowflake_id_serialization.py",
             "test_favorites_union.py",
             "test_security_hardening.py",
