@@ -77,6 +77,13 @@
   脱离会话的独立进程（后台 shell / `start /b`），并写进度表 `image_backfill_progress`。
 - **节流**：图片入库走 `backend/crawl_pacing.py`，实测约 0.3 张/秒（请求间隔 2–5s，
   每 300 请求长休眠 3–5 分钟）。全量数千张需要数小时，不要以为卡死。
+- **页面请求必须用只读连接**：`ZSXQDatabase(readonly=True)` 以 `mode=ro` 打开，跳过全部
+  建表 DDL 与迁移；话题详情、群统计、列表、精华、断层分析都用它，只有采集/入库/重置这类
+  写路径才开可写连接。1.43 GB 的库上任何一次意外写事务都会被放大成秒级锁占用，把采集
+  写入顶成 `database is locked`。
+- **写入遇锁必须有界重试**：`import_topic_data()` 与 `store_batch_data()` 的轻量同步、
+  补录评论、整批 `commit` 都走 5 次尝试 / 0.2→0.4→0.5s 退避；只对 locked/busy 重试，
+  其它异常立即抛出。重试前不要回滚——整批共用一个隐式事务，回滚会丢掉本批已成功的写入。
 - Cookie 偶发 `code=401, Unauthorized` 但配置内 Cookie 仍能拉图时，优先核对账号库回退逻辑，
   不要直接判"Cookie 全失效"。
 

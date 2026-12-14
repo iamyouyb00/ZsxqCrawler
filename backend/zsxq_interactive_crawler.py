@@ -8,8 +8,9 @@ import requests
 import time
 import random
 import json
+import sqlite3
 from typing import Dict, Any, Optional, List
-from .zsxq_database import ZSXQDatabase
+from .zsxq_database import ZSXQDatabase, _is_database_lock_error
 from .zsxq_file_downloader import ZSXQFileDownloader
 from .db_path_manager import get_db_path_manager
 from .logger_config import log_error, log_info, log_warning
@@ -24,6 +25,13 @@ from .zsxq_retry import (
     retry_wait_seconds,
     should_retry_api_code,
 )
+
+# 批量写入遇到 database is locked 时的重试策略（与 import_topic_data 一致量级）：
+# 最多 5 次尝试（首次 + 4 次重试），等待 0.2s、0.4s、0.5s、0.5s。
+# 轻量同步（sync_existing_topic 的 UPDATE）与整批 commit 都走这套退避。
+STORE_LOCK_MAX_ATTEMPTS = 5
+STORE_LOCK_BASE_DELAY = 0.2
+STORE_LOCK_MAX_DELAY = 0.5
 import os
 import argparse
 try:
@@ -706,6 +714,28 @@ class ZSXQInteractiveCrawler:
         except (TypeError, ValueError):
             return True
 
+    def _retry_on_lock(self, func, label: str):
+        """执行一次数据库写操作；撞上 ``database is locked`` 时退避重试。
+
+        只对锁竞争重试，其它异常立即抛出。**重试前不回滚**：本批话题共享一个
+        隐式事务，回滚会把这一批里已经成功写入的话题一起丢掉；而 locked 发生在
+        尚未获得写锁时，事务本身仍是干净的，直接重试即可。
+        """
+        delay = STORE_LOCK_BASE_DELAY
+        for attempt in range(1, STORE_LOCK_MAX_ATTEMPTS + 1):
+            try:
+                return func()
+            except sqlite3.OperationalError as exc:
+                if not _is_database_lock_error(exc) or attempt >= STORE_LOCK_MAX_ATTEMPTS:
+                    raise
+                self.log(
+                    f"   ⏳ {label} 遇到数据库锁，{delay:.1f}s 后第 "
+                    f"{attempt}/{STORE_LOCK_MAX_ATTEMPTS - 1} 次重试"
+                )
+                time.sleep(delay)
+                delay = min(delay * 2, STORE_LOCK_MAX_DELAY)
+        return None
+
     def store_batch_data(
         self,
         data: Dict[str, Any],
@@ -761,7 +791,10 @@ class ZSXQInteractiveCrawler:
                         stats['stale_topics'] += 1
                         continue
 
-                    synced = self.db.sync_existing_topic(topic_data)
+                    synced = self._retry_on_lock(
+                        lambda: self.db.sync_existing_topic(topic_data),
+                        f"话题 {topic_id} 轻量同步",
+                    )
                     if not synced['found']:
                         # 查询后话题行消失（并发删除）：退回完整导入
                         if not self.db.import_topic_data(topic_data, atomic=True):
@@ -780,7 +813,10 @@ class ZSXQInteractiveCrawler:
                         try:
                             additional_comments = self.fetch_all_comments(topic_id, comments_count)
                             if additional_comments:
-                                self.db.import_additional_comments(topic_id, additional_comments)
+                                self._retry_on_lock(
+                                    lambda: self.db.import_additional_comments(topic_id, additional_comments),
+                                    f"话题 {topic_id} 补录评论",
+                                )
                                 self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
                             else:
                                 self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
@@ -804,7 +840,10 @@ class ZSXQInteractiveCrawler:
                     try:
                         additional_comments = self.fetch_all_comments(topic_id, comments_count)
                         if additional_comments:
-                            self.db.import_additional_comments(topic_id, additional_comments)
+                            self._retry_on_lock(
+                                lambda: self.db.import_additional_comments(topic_id, additional_comments),
+                                f"话题 {topic_id} 补录评论",
+                            )
                             self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
                         else:
                             self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
@@ -821,8 +860,8 @@ class ZSXQInteractiveCrawler:
                 stats['errors'] += 1
                 self.log(f"   ⚠️ 话题导入失败: {e}")
         
-        # 提交事务
-        self.db.conn.commit()
+        # 提交事务（整批一个事务；提交本身撞锁也要退避重试，否则前面写成的话题全白费）
+        self._retry_on_lock(self.db.conn.commit, "提交本批话题事务")
         return stats
     
     def crawl_latest(self, count: int = 20) -> Dict[str, int]:

@@ -8,16 +8,22 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List
 
-from .image_blob_store import migrate_images_columns, preferred_image_url, tune_sqlite_conn
+from .image_blob_store import (
+    SQLITE_BUSY_TIMEOUT_MS,
+    migrate_images_columns,
+    preferred_image_url,
+    tune_sqlite_conn,
+)
 from .db_unique_index import apply_unique_index_migrations
 
 # 话题写入遇到数据库锁时的重试策略。
 # 同进程内第二个写连接持锁时 SQLite 会立即返回 database is locked（不回退到
 # busy_timeout 的等待），页面读请求、统计接口与采集线程并发时就会出现「刚拿到
-# 新话题却写不进去」。这里用指数退避重试覆盖秒级的锁竞争窗口。
-TOPIC_IMPORT_MAX_ATTEMPTS = 8
-TOPIC_IMPORT_BASE_DELAY = 0.25
-TOPIC_IMPORT_MAX_DELAY = 2.0
+# 新话题却写不进去」。这里用有上限的退避重试覆盖秒级的锁竞争窗口：
+# 最多 5 次尝试（首次 + 4 次重试），等待 0.2s、0.4s、0.5s、0.5s。
+TOPIC_IMPORT_MAX_ATTEMPTS = 5
+TOPIC_IMPORT_BASE_DELAY = 0.2
+TOPIC_IMPORT_MAX_DELAY = 0.5
 
 
 def _is_database_lock_error(exc: BaseException) -> bool:
@@ -25,6 +31,23 @@ def _is_database_lock_error(exc: BaseException) -> bool:
         return False
     message = str(exc).lower()
     return "locked" in message or "busy" in message
+
+
+def _connect_readonly(db_path: str) -> sqlite3.Connection:
+    """以 ``mode=ro`` 打开已存在的库，供页面只读接口使用。
+
+    只读连接不会执行建表/迁移，也不会持有写事务，因此不会和采集线程抢写锁。
+    只设置 busy_timeout（进程内锁竞争仍会立即返回 locked，但读请求本身不进写队列）。
+    """
+    from pathlib import Path
+
+    uri = Path(os.path.abspath(db_path)).as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+    try:
+        conn.execute("PRAGMA busy_timeout=%d;" % SQLITE_BUSY_TIMEOUT_MS)
+    except sqlite3.Error:
+        pass
+    return conn
 
 
 # 已完成结构初始化的库（绝对路径），避免每个连接都重跑建表 DDL
@@ -35,10 +58,23 @@ _INIT_LOCK = threading.Lock()
 class ZSXQDatabase:
     """知识星球数据库管理器"""
 
-    def __init__(self, db_path: str = "zsxq_interactive.db"):
+    def __init__(self, db_path: str = "zsxq_interactive.db", readonly: bool = False):
+        """打开话题库。
+
+        ``readonly=True`` 用于页面侧只读接口（话题详情、统计、列表）：以
+        ``mode=ro`` 的 URI 打开，既不跑建表 DDL、也不做任何迁移，从根上避免
+        「页面请求拿着写事务」和采集线程抢同一把写锁。1.43 GB 的库上任何一次
+        意外的写事务都会被放大成秒级占用，只读连接不会产生这种窗口。
+        """
         self.db_path = db_path
-        self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
+        self.readonly = readonly
+        if readonly:
+            self.conn = _connect_readonly(db_path)
+        else:
+            self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
+        if readonly:
+            return
         # 同一进程内同一库只初始化一次：每个 HTTP 请求都会新建 ZSXQDatabase，
         # 而建表 DDL 即使全部 IF NOT EXISTS 也要拿 schema 写锁，在 GB 级话题库上
         # 与采集线程抢锁，直接把新话题顶成 database is locked。

@@ -1725,12 +1725,14 @@ def _get_output_dir() -> str:
         return os.path.join(project_root, LOCAL_OUTPUT_DIR)
 
 
-def _open_local_topics_db(group_id: str) -> ZSXQDatabase:
+def _open_local_topics_db(group_id: str, readonly: bool = False) -> ZSXQDatabase:
     path_manager = get_db_path_manager()
     db_path = path_manager.get_topics_db_path(str(group_id))
     if not os.path.exists(db_path):
         raise HTTPException(status_code=404, detail=f"群组 {group_id} 本地话题数据库不存在")
-    return ZSXQDatabase(db_path)
+    # 页面侧只读接口（详情/统计/列表）走 mode=ro 连接：不建表、不迁移，
+    # 不会在 1.4 GB 的库上拿写事务，避免把采集写入顶成 database is locked。
+    return ZSXQDatabase(db_path, readonly=readonly)
 
 
 def _open_local_files_db(group_id: str) -> ZSXQFileDatabase:
@@ -6105,7 +6107,7 @@ def get_topic_detail(topic_id: str, group_id: str):
       POST /api/topics/fetch-single/{group_id}/{topic_id}。
     """
     try:
-        db = _open_local_topics_db(group_id)
+        db = _open_local_topics_db(group_id, readonly=True)
         try:
             topic_detail = db.get_topic_detail(topic_id)
         finally:
@@ -8982,7 +8984,7 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
     """获取指定群组的话题列表"""
     db = None
     try:
-        db = _open_local_topics_db(str(group_id))
+        db = _open_local_topics_db(str(group_id), readonly=True)
         cursor = db.cursor
 
         # 🧪 调试：打印当前使用的数据库路径
@@ -9172,7 +9174,7 @@ def get_group_digests(group_id: str, page: int = 1, per_page: int = 20):
     """
     try:
         page, per_page = validate_pagination(page, per_page)
-        db = _open_local_topics_db(group_id)
+        db = _open_local_topics_db(group_id, readonly=True)
         try:
             result = db.get_digest_topics(group_id, page, per_page)
             total_digests = db.count_digest_topics(group_id)
@@ -9368,9 +9370,7 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
 def get_group_stats(group_id: int):
     """获取指定群组的统计信息"""
     try:
-        path_manager = get_db_path_manager()
-        db_path = path_manager.get_topics_db_path(str(group_id))
-        db = ZSXQDatabase(db_path)
+        db = _open_local_topics_db(str(group_id), readonly=True)
         cursor = db.cursor
 
         try:
@@ -9436,7 +9436,7 @@ def get_group_gap_candidates(
     """分析本地话题时间轴中的可疑断层，返回建议补全区间。"""
     db = None
     try:
-        db = _open_local_topics_db(str(group_id))
+        db = _open_local_topics_db(str(group_id), readonly=True)
         stats = db.get_timestamp_range_info()
         gaps = db.get_gap_candidates(
             max_gaps=max_gaps,
