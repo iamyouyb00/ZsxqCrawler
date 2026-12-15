@@ -83,3 +83,6 @@ release/
 .offline/
 build-output.txt
 prepare-output.txt
+
+# pytest 会话临时目录（conftest 兜底建在仓库内时）
+zsxq-tests-*/
