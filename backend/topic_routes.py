@@ -27,7 +27,7 @@ from .crawler_registry import get_crawler, get_crawler_for_group
 from .db_path_manager import get_db_path_manager
 from .image_routes import _clear_group_image_cache, _topic_image_bytes_resolver
 from .license_routes import require_export_license
-from .logger_config import log_warning
+from .logger_config import log_info, log_warning
 from .runtime_state import (
     _group_mutations_in_progress,
     bump_data_revision,
@@ -59,7 +59,10 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urljoin
 import asyncio
+import csv
+import io
 import os
+import re
 import requests
 
 router = APIRouter()
@@ -394,6 +397,139 @@ def _resolve_pdf_topic_ids(db: ZSXQDatabase, group_id: str, payload: TopicsPdfEx
         params.append(payload.count or 20)
 
     return [str(row[0]) for row in db.conn.execute(sql, params).fetchall()]
+
+
+class TopicsTableExportRequest(BaseModel):
+    """表格（CSV）导出请求：范围口径与 PDF/Word 完全一致，只是不再产出文档。"""
+
+    group_id: str = Field(..., description="群组ID")
+    mode: Literal["selected", "first", "all"] = Field(default="all", description="导出范围")
+    topic_ids: List[str] = Field(default_factory=list, max_length=5000, description="选中话题ID列表")
+    count: Optional[int] = Field(default=None, ge=1, le=5000, description="最新前N个话题")
+    search: Optional[str] = Field(default=None, description="按当前搜索词筛选")
+    tag_id: Optional[int] = Field(default=None, description="按当前标签筛选")
+
+    @field_validator("group_id", mode="before")
+    @classmethod
+    def _normalize_group_id(cls, value: Any) -> Any:
+        if value is None:
+            return value
+        return str(value).strip()
+
+
+CSV_HEADERS = [
+    "话题ID", "类型", "标题", "作者ID", "创建时间", "精华", "置顶",
+    "点赞", "评论", "阅读", "浏览人数", "赞赏", "标签", "正文摘要",
+]
+
+# 正文摘要长度：够在表格里看出主题，又不至于把单元格撑到几万字符
+_CSV_SUMMARY_CHARS = 200
+
+# 一次按 topic_id 批量取行；标签与正文用关联子查询，避免 N+1 次往返
+_CSV_SELECT = """
+SELECT
+    t.topic_id, t.type, t.title, t.create_time, t.digested, t.sticky,
+    t.likes_count, t.comments_count, t.reading_count, t.readers_count, t.rewards_count,
+    (SELECT owner_user_id FROM talks WHERE topic_id = t.topic_id LIMIT 1),
+    (SELECT group_concat(tg.tag_name, ' ') FROM topic_tags tt
+        JOIN tags tg ON tg.tag_id = tt.tag_id WHERE tt.topic_id = t.topic_id),
+    (SELECT group_concat(text, ' ') FROM talks WHERE topic_id = t.topic_id),
+    (SELECT group_concat(text, ' ') FROM questions WHERE topic_id = t.topic_id),
+    (SELECT group_concat(text, ' ') FROM answers WHERE topic_id = t.topic_id)
+FROM topics t
+WHERE t.topic_id IN ({placeholders})
+"""
+
+
+def _csv_summary(*parts: Optional[str]) -> str:
+    """把正文/问答/回答合成单行摘要：去掉换行与多余空格，截断到固定长度。"""
+    text = " ".join(part for part in parts if part)
+    return re.sub(r"\s+", " ", text).strip()[:_CSV_SUMMARY_CHARS]
+
+
+def _csv_inline(value: Optional[str], limit: int = 500) -> str:
+    """把可能带换行的单元格压成单行，避免 Excel 里行高被撑开。"""
+    return re.sub(r"\s+", " ", value or "").strip()[:limit]
+
+
+@router.post("/api/topics/export-csv", dependencies=[Depends(require_export_license)])
+def export_topics_csv(payload: TopicsTableExportRequest):
+    """把话题导出为 CSV（UTF-8 BOM，Excel 双击不乱码），供筛选、透视与统计。
+
+    为什么不用 xlsx：`pyproject.toml` 没有 openpyxl，新增依赖会连带改离线 wheelhouse
+    与 PyInstaller hooks；CSV 零依赖，Excel/WPS/Numbers 都能直接打开。
+    """
+    group_id = str(payload.group_id).strip()
+    db = _open_local_topics_db(group_id)
+    rows: Dict[str, Any] = {}
+    topic_ids: List[str] = []
+    try:
+        resolve_payload = TopicsPdfExportRequest(
+            group_id=group_id,
+            mode=payload.mode,
+            topic_ids=payload.topic_ids,
+            count=payload.count,
+            search=payload.search,
+            tag_id=payload.tag_id,
+        )
+        topic_ids = _resolve_pdf_topic_ids(db, group_id, resolve_payload)
+        for start in range(0, len(topic_ids), 500):
+            chunk = topic_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cursor = db.conn.execute(_CSV_SELECT.format(placeholders=placeholders), chunk)
+            for record in cursor.fetchall():
+                rows[str(record[0])] = record
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取话题失败: {exc}")
+    finally:
+        db.close()
+
+    if not rows:
+        raise HTTPException(status_code=404, detail="未找到可导出的话题")
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\r\n")
+    writer.writerow(CSV_HEADERS)
+    exported = 0
+    for topic_id in topic_ids:
+        record = rows.get(topic_id)
+        if not record:
+            continue
+        exported += 1
+        writer.writerow([
+            record[0],
+            record[1] or "",
+            _csv_inline(record[2]),
+            record[11] or "",
+            record[3] or "",
+            "是" if record[4] else "否",
+            "是" if record[5] else "否",
+            record[6] or 0,
+            record[7] or 0,
+            record[8] or 0,
+            record[9] or 0,
+            record[10] or 0,
+            record[12] or "",
+            _csv_summary(record[13], record[14], record[15]),
+        ])
+
+    # BOM 让 Excel 认出 UTF-8，否则中文在 Windows 版 Excel 会变成乱码
+    data = ("\ufeff" + buffer.getvalue()).encode("utf-8")
+    filename = (
+        f"zsxq_topics_{safe_filename(group_id)}_"
+        f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    )
+    log_info(f"CSV export: group={group_id}, rows={exported}, bytes={len(data)}")
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.post("/api/topics/export-pdf", dependencies=[Depends(require_export_license)])

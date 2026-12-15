@@ -62,8 +62,9 @@ MODULES: dict[str, dict] = {
             "test_digest_and_must_read_columns.py",
             "test_columns_video_policy.py",
             "test_topic_search_fts.py",
+            "test_topic_csv_export.py",
         ],
-        "hint": "精华走 scope=digests，必看是本机标记；全文检索先看 tests/test_topic_search_fts.py",
+        "hint": "精华走 scope=digests，必看是本机标记；全文检索看 test_topic_search_fts.py，表格导出看 test_topic_csv_export.py",
     },
     "download": {
         "label": "文件下载与文件名安全",

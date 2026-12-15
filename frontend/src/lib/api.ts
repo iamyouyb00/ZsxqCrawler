@@ -329,6 +329,15 @@ export interface TopicsPdfExportRequest {
   include_images?: boolean;
 }
 
+export interface TopicsTableExportRequest {
+  group_id: number | string;
+  mode: 'selected' | 'first' | 'all';
+  topic_ids?: Array<number | string>;
+  count?: number;
+  search?: string;
+  tag_id?: number | null;
+}
+
 export interface FileItem {
   file_id: number;
   name: string;
@@ -987,7 +996,16 @@ class ApiClient {
   }
 
   async exportTopicsPdf(payload: TopicsPdfExportRequest, signal?: AbortSignal): Promise<Blob> {
-    const response = await fetch(`${getApiBaseUrl() || this.baseUrl}/api/topics/export-pdf`, {
+    return this.postForBlob('/api/topics/export-pdf', payload, signal);
+  }
+
+  async exportTopicsCsv(payload: TopicsTableExportRequest, signal?: AbortSignal): Promise<Blob> {
+    return this.postForBlob('/api/topics/export-csv', payload, signal);
+  }
+
+  // PDF/Word/CSV 导出共用：POST JSON 换取二进制流，错误响应统一转成可读文案
+  private async postForBlob(path: string, payload: unknown, signal?: AbortSignal): Promise<Blob> {
+    const response = await fetch(`${getApiBaseUrl() || this.baseUrl}${path}`, {
       method: 'POST',
       signal,
       headers: withApiTokenHeaders({ 'Content-Type': 'application/json' }),

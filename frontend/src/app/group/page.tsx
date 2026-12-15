@@ -284,8 +284,8 @@ function GroupDetailPageContent() {
   const [pdfFirstCount, setPdfFirstCount] = useState(20);
   const [pdfIncludeComments, setPdfIncludeComments] = useState(true);
   const [pdfExporting, setPdfExporting] = useState(false);
-  // 文档导出格式：pdf（默认，保持原有行为）或 docx（Word）
-  const [exportFormat, setExportFormat] = useState<'pdf' | 'docx'>('pdf');
+  // 导出格式：pdf（默认）、docx（Word）或 csv（一行一个话题的表格）
+  const [exportFormat, setExportFormat] = useState<'pdf' | 'docx' | 'csv'>('pdf');
   // 仅 Word 支持把图片嵌入文档；默认开启，便于离线单文件阅读
   const [exportIncludeImages, setExportIncludeImages] = useState(true);
   const [tagsLoading, setTagsLoading] = useState(false);
@@ -1213,28 +1213,36 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       return;
     }
 
-    const payload = {
-      // 后端字段为字符串；社群 ID 超过 JS 安全整数范围，避免精度问题也统一按字符串传
+    const isCsv = exportFormat === 'csv';
+    const docFormat: 'pdf' | 'docx' = exportFormat === 'docx' ? 'docx' : 'pdf';
+    // CSV 与 PDF/Word 共用范围与筛选口径，只是不产出文档，所以单独一份请求体
+    const tablePayload = {
       group_id: String(groupId),
       mode: pdfMode,
       topic_ids: pdfMode === 'selected' ? topicIds : undefined,
       count: pdfMode === 'first' ? pdfFirstCount : undefined,
       search: searchTerm.trim() || undefined,
       tag_id: selectedTag ?? undefined,
-      include_comments: pdfIncludeComments,
-      format: exportFormat,
-      // 图片内嵌只对 Word 生效；PDF 保持原有纯文本输出
-      include_images: exportFormat === 'docx' ? exportIncludeImages : false,
     };
-    const formatLabel = exportFormat === 'docx' ? 'Word' : 'PDF';
+    const payload = {
+      ...tablePayload,
+      include_comments: pdfIncludeComments,
+      format: docFormat,
+      // 图片内嵌只对 Word 生效；PDF 保持原有纯文本输出
+      include_images: docFormat === 'docx' ? exportIncludeImages : false,
+    };
+    const formatLabel = isCsv ? '表格（CSV）' : docFormat === 'docx' ? 'Word' : 'PDF';
     const rangeLabel = pdfMode === 'selected'
       ? `已选 ${topicIds.length} 个话题`
       : pdfMode === 'first'
         ? `最新 ${pdfFirstCount} 个话题`
         : '全部话题';
-    const useBackgroundTask = pdfMode === 'all'
+    // CSV 生成在百毫秒级（本地库直接读），不需要后台任务
+    const useBackgroundTask = !isCsv && (
+      pdfMode === 'all'
       || (pdfMode === 'first' && pdfFirstCount > 100)
-      || (pdfMode === 'selected' && topicIds.length > 100);
+      || (pdfMode === 'selected' && topicIds.length > 100)
+    );
 
     if (pdfOperationRef.current) return;
     const generation = groupRequestGenerationRef.current;
@@ -1295,12 +1303,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         };
         operation.timer = window.setTimeout(() => void pollTask(), 1000);
       } else {
-        const blob = await apiClient.exportTopicsPdf(payload, operation.controller.signal);
+        const blob = isCsv
+          ? await apiClient.exportTopicsCsv(tablePayload, operation.controller.signal)
+          : await apiClient.exportTopicsPdf(payload, operation.controller.signal);
         if (!isActive()) return;
         const url = URL.createObjectURL(blob);
         const link = document.createElement('a');
         link.href = url;
-        const extension = exportFormat === 'docx' ? 'docx' : 'pdf';
+        const extension = isCsv ? 'csv' : docFormat;
         link.download = `zsxq_topics_${groupId}_${new Date().toISOString().replace(/[:.]/g, '-')}.${extension}`;
         document.body.appendChild(link);
         link.click();
@@ -1311,7 +1321,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         finish();
       }
     } catch (error) {
-      if (isActive()) toast.error(`生成 PDF 失败: ${error instanceof Error ? error.message : '未知错误'}`);
+      if (isActive()) toast.error(`${formatLabel} 导出失败: ${error instanceof Error ? error.message : '未知错误'}`);
       finish();
     }
   };
@@ -3422,8 +3432,12 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                               {/* 格式选择 */}
                               <div className="space-y-2">
                                 <Label className="text-xs">导出格式</Label>
-                                <div className="grid grid-cols-2 gap-2">
-                                  {([['pdf', 'PDF', '纯文本，便于直接分享或打印'], ['docx', 'Word (.docx)', '可继续编辑，支持嵌入图片']] as const).map(([value, label, desc]) => (
+                                <div className="grid grid-cols-3 gap-2">
+                                  {([
+                                    ['pdf', 'PDF', '纯文本，便于直接分享或打印'],
+                                    ['docx', 'Word (.docx)', '可继续编辑，支持嵌入图片'],
+                                    ['csv', '表格 (.csv)', '一行一个话题，可在 Excel 筛选统计'],
+                                  ] as const).map(([value, label, desc]) => (
                                     <button
                                       key={value}
                                       type="button"
@@ -3438,6 +3452,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                                     </button>
                                   ))}
                                 </div>
+                                {exportFormat === 'csv' && (
+                                  <p className="text-xs text-gray-500">
+                                    列含话题 ID、类型、标题、作者、创建时间、点赞/评论/阅读、标签与正文摘要（200 字）。UTF-8 带 BOM，Excel 双击打开不乱码。
+                                  </p>
+                                )}
                               </div>
 
                               <div className="space-y-2">
@@ -3477,10 +3496,14 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                                 </div>
                               )}
 
-                              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                              <label
+                                className={`flex cursor-pointer items-center gap-2 text-sm ${exportFormat === 'csv' ? 'opacity-50' : ''}`}
+                                title={exportFormat === 'csv' ? '表格只导出话题本身，不含评论正文' : '文档中附上话题下的回答/评论'}
+                              >
                                 <input
                                   type="checkbox"
-                                  checked={pdfIncludeComments}
+                                  checked={pdfIncludeComments && exportFormat !== 'csv'}
+                                  disabled={exportFormat === 'csv'}
                                   onChange={(e) => setPdfIncludeComments(e.target.checked)}
                                   className="h-4 w-4 accent-blue-600"
                                 />
@@ -3503,9 +3526,11 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                               </label>
 
                               <p className="text-xs text-gray-500">
-                                {exportFormat === 'docx'
-                                  ? 'Word 使用本地已采集内容生成；图片优先读取已入库的数据库图片，未入库的会临时下载。图片缺失不影响其余内容。'
-                                  : 'PDF 使用本地已采集的文本内容生成，不含图片与外链文章抓取。全部话题可能耗时较长。'}
+                                {exportFormat === 'csv'
+                                  ? '表格导出只读本地库，一行一个话题；范围、搜索词与标签筛选与文档导出一致，不含评论正文与图片。'
+                                  : exportFormat === 'docx'
+                                    ? 'Word 使用本地已采集内容生成；图片优先读取已入库的数据库图片，未入库的会临时下载。图片缺失不影响其余内容。'
+                                    : 'PDF 使用本地已采集的文本内容生成，不含图片与外链文章抓取。全部话题可能耗时较长。'}
                               </p>
                             </div>
                             <DialogFooter>
@@ -3517,7 +3542,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                                 disabled={pdfExporting || (pdfMode === 'selected' && selectedTopics.size === 0)}
                               >
                                 {pdfExporting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
-                                生成 {exportFormat === 'docx' ? 'Word' : 'PDF'}
+                                生成 {exportFormat === 'csv' ? '表格' : exportFormat === 'docx' ? 'Word' : 'PDF'}
                               </Button>
                             </DialogFooter>
                           </DialogContent>
