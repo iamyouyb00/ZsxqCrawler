@@ -11,6 +11,8 @@ P2-6 非法时间格式直接拒绝，而不是静默退化成默认区间
 """
 
 from backend import crawl_routes
+from backend import runtime_state  # 任务表/日志元数据的唯一真值在 runtime_state
+from backend import task_api_routes  # 任务详情端点的实现已搬到 task_api_routes（第十四刀）
 import importlib
 import os
 import sqlite3
@@ -89,9 +91,9 @@ def test_create_task_persists_params_and_task_can_be_read_after_restart(backend_
 
     # 模拟重启：清空内存态（参数表不动）
     backend_main.current_tasks.clear()
-    backend_main.task_log_metadata.clear()
+    runtime_state.task_log_metadata.clear()
 
-    detail = backend_main.get_task(task_id)
+    detail = task_api_routes.get_task(task_id)
     assert detail["task_id"] == task_id
     assert detail["params"]["lastDays"] == 3
     assert detail["params"]["perPage"] == 50

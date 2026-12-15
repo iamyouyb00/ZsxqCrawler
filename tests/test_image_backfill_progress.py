@@ -1,4 +1,6 @@
 from backend import image_routes
+from backend import runtime_state  # 任务表/日志窗口的唯一真值在 runtime_state
+from backend import task_api_routes  # 停止任务 → 图片进度标记的实现在 task_api_routes（第十四刀）
 # -*- coding: utf-8 -*-
 """图片入库「中断可续跑 + 完成度可验证」的回归测试。
 
@@ -166,15 +168,15 @@ def test_stop_api_helper_marks_only_image_tasks(progress_store, backend_main):
     }
     try:
         progress_store.mark_running("912", pending=5)
-        assert backend_main.mark_image_backfill_stopped("task_api_stop") == "912"
+        assert task_api_routes.mark_image_backfill_stopped("task_api_stop") == "912"
         assert progress_store.get_progress("912")["state"] == "stopped"
 
-        assert backend_main.mark_image_backfill_stopped("task_other_stop") is None
-        assert backend_main.mark_image_backfill_stopped("task_missing") is None
+        assert task_api_routes.mark_image_backfill_stopped("task_other_stop") is None
+        assert task_api_routes.mark_image_backfill_stopped("task_missing") is None
     finally:
         backend_main.current_tasks.pop("task_api_stop", None)
         backend_main.current_tasks.pop("task_other_stop", None)
-        backend_main.task_logs.pop("task_api_stop", None)
+        runtime_state.task_logs.pop("task_api_stop", None)
 
 
 

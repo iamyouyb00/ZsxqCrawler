@@ -11,6 +11,8 @@ from starlette.requests import Request
 
 # 任务日志级别的实现已搬到 task_runtime（第七刀 1/3），用例直接打实现模块。
 import backend.task_runtime as task_runtime  # noqa: E402
+import backend.runtime_state as runtime_state  # noqa: E402
+import backend.task_api_routes as task_api_routes  # noqa: E402  # 日志流/历史清空的实现已搬到 task_api_routes（第十四刀）
 
 
 @pytest.fixture(scope="module")
@@ -42,9 +44,10 @@ def backend_main(tmp_path_factory):
 def _reset(module, task_id):
     with module.task_state_lock:
         module.current_tasks.pop(task_id, None)
-        module.task_logs.pop(task_id, None)
-        module.task_log_offsets.pop(task_id, None)
-        module.task_log_sequences.pop(task_id, None)
+        # 日志窗口 / 偏移 / 序号的唯一真值在 runtime_state（main 只剩别名）
+        runtime_state.task_logs.pop(task_id, None)
+        runtime_state.task_log_offsets.pop(task_id, None)
+        runtime_state.task_log_sequences.pop(task_id, None)
 
 
 def test_memory_window_keeps_tail_and_tracks_offset(backend_main):
@@ -53,14 +56,14 @@ def test_memory_window_keeps_tail_and_tracks_offset(backend_main):
         for index in range(12):
             backend_main.add_task_log(task_id, f"line-{index}")
         with backend_main.task_state_lock:
-            logs, offset = backend_main._log_absolute_range(task_id)
+            logs, offset = task_runtime._log_absolute_range(task_id)
         assert len(logs) <= backend_main.TASK_LOG_MEMORY_LIMIT
         assert offset == 12 - len(logs)
         # 最后一条仍在窗口内，最老的已被裁剪
         assert logs[-1].endswith("line-11")
         assert not any("line-0]" in item for item in logs)
         # 绝对序号仍等于累计写入条数
-        assert backend_main.task_log_sequences[task_id] == 12
+        assert runtime_state.task_log_sequences[task_id] == 12
     finally:
         _reset(backend_main, task_id)
 
@@ -79,7 +82,7 @@ def test_stream_uses_absolute_sequence_after_trimming(backend_main, monkeypatch)
         )
 
         async def consume():
-            response = await backend_main.stream_task_logs(task_id, request)
+            response = await task_api_routes.stream_task_logs(task_id, request)
             return "".join([chunk async for chunk in response.body_iterator])
 
         body = asyncio.run(consume())
@@ -126,10 +129,10 @@ def test_clear_history_drops_offsets(backend_main):
     try:
         for index in range(8):
             backend_main.add_task_log(task_id, f"x-{index}")
-        backend_main.clear_task_log_history()
-        assert task_id not in backend_main.task_logs
-        assert task_id not in backend_main.task_log_offsets
-        assert task_id not in backend_main.task_log_sequences
+        task_api_routes.clear_task_log_history()
+        assert task_id not in runtime_state.task_logs
+        assert task_id not in runtime_state.task_log_offsets
+        assert task_id not in runtime_state.task_log_sequences
     finally:
         _reset(backend_main, task_id)
 

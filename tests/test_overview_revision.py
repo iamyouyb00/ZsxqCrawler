@@ -14,6 +14,7 @@ import pytest
 
 from backend import main
 from backend import runtime_state
+from backend import task_api_routes  # 指纹端点的实现已搬到 task_api_routes（第十四刀）
 from backend.runtime_state import bump_data_revision, get_data_revision
 
 
@@ -82,7 +83,7 @@ def test_overview_revision_endpoint_shape_and_active_count():
             "task_id": "done-1", "status": "completed", "message": "完成",
         }
 
-    payload = main.get_overview_revision()
+    payload = task_api_routes.get_overview_revision()
     assert set(payload) == {"revision", "active_tasks"}
     assert payload["revision"] == get_data_revision()
     assert payload["active_tasks"] == 2, "只统计 pending/running/paused/stopping"

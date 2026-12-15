@@ -422,10 +422,25 @@
    群详情域（`group_routes` 7 条路由 + 9 个对象：`{id}/info`、`meta`、`digests`、`digests/fetch`、
    `stats`、`gap-candidates`、`database-info`，含 `DigestFetchRequest`/`fetch_group_digests`(172 行)/
    `GROUP_INFO_CACHE_TTL_SECONDS`，注入 1 项 `get_local_group_meta`——本地群元信息被导入域、
-   采集/群列表域共用，各持一份会出现两套口径）。
+   采集/群列表域共用，各持一份会出现两套口径）、
+   任务与日志域（`task_api_routes` 11 条路由 + 11 个对象：`/api/overview/revision`、`/api/tasks`
+   列表与详情、`/api/tasks/{id}/stop|pause|resume`、`/api/task-logs/history` GET/DELETE、
+   `/api/tasks/{id}/logs`、`/api/tasks/{id}/stream`（SSE），含 `mark_image_backfill_stopped`
+   ——它被「停止任务」调用，跟着停止入口一起走；**零注入**，任务表/日志窗口/SSE 连接表/租约
+   全在 `runtime_state`，`task_runtime` 提供生命周期函数）。
+   **两条图片薄路由不要搬进任务域**：`/api/groups/{id}/topics/{topic_id}/images/status` 与
+   旧版 `/api/proxy/image` 已归位到 `image_routes`（它们只是图片域的转发壳，放进任务域会让
+   图片能力和它的 HTTP 面分家）。
    **ruff --fix 会吃掉「只被测试 patch 的 re-export」**：第十三刀搬完 main 里 `_page_cache_put`/
    `get_cookie_for_group` 变成未使用导入被自动删除，`tests/test_image_backfill_cookie_precheck.py`
-   与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；更隐蔽的是
+   与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；第十四刀同一坑再犯一次：
+   `task_logs`/`task_log_offsets`/`task_log_sequences`/`task_log_metadata`/`sse_connections`/
+   `_log_absolute_range`/`pause_task`/`resume_task`/`read_task_log_file`/`get_data_revision`
+   被 ruff 一次性删掉，`test_task_log_window.py`、`test_security_hardening.py`、
+   `test_task_params_and_download_fixes.py` 共 10 条用例 AttributeError。**规律**：只要某个
+   main 侧导入只被测试经 `main.X` 读取，ruff 一定判它未使用。搬完一刀先跑一遍受影响用例，
+   把 `backend_main.X` 改成 `runtime_state.X` / `task_runtime.X` / `task_api_routes.X`
+   等**实现模块**，别试图在 main 里补回 re-export（补了也会被下一轮 ruff 再删）。更隐蔽的是
    `image_cache_manager._group_cookie_provider()` 里的**函数内** `from .main import get_cookie_for_group`，
    mypy 报 `Module "backend.main" has no attribute ...` 且运行时同样炸——已改成直接
    `from .crawler_registry import get_cookie_for_group`。搬完任何一刀都要 grep 一遍
@@ -461,7 +476,7 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 应用装配与启动编排：`lifespan`、`include_router` 与各域 `configure()`、`/api/health`、`/api/shutdown`、`/api/config`、`/api/overview/revision`、`/api/tasks` 系列（含 SSE）、`/api/task-logs/history`、`/api/proxy/image`，以及 `fetch_groups_from_api`/`scan_local_groups`/`get_local_group_meta` 等仍被多域注入的共用能力 |
+| `backend/main.py` | 应用装配与启动编排：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、`/`、`/api/health`、`/api/shutdown`、`/api/config` GET/POST、`/api/groups/{id}/export`、`DELETE /api/groups/{id}`，以及 `fetch_groups_from_api`/`fetch_home_groups`/`scan_local_groups`/`get_local_group_meta`/`_persist_group_meta_local`/`_download_topic_archive_response`/`remove_sqlite_file` 等仍被多域注入的共用能力 |
 | `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
@@ -490,6 +505,7 @@
 | `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
 | `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
 | `backend/runtime_state.py` | 进程内任务/日志/SSE 状态容器与锁；新路由从这里 import，不要再加到 `main.py` |
+| `backend/task_api_routes.py` | 任务与日志域 router + 实现（11 条路由 / 11 个对象）：`GET /api/overview/revision`、`GET /api/tasks`、`GET /api/tasks/{id}`、`POST /api/tasks/{id}/stop|pause|resume`、`GET|DELETE /api/task-logs/history`、`GET /api/tasks/{id}/logs`、`GET /api/tasks/{id}/stream`（SSE）+ `mark_image_backfill_stopped`；**零注入**（状态全部来自 `runtime_state`，生命周期函数来自 `task_runtime`），无 `configure()`。测试 patch 目标要打本模块 |
 | `backend/archive_utils.py` | 归档包共用层：output 目录、zip 路径安全、群元信息合并（本地库/`group_meta.json`/平台账号）、`build_export_manifest`、`zip_directory_with_manifest`；账号侧元信息由调用方以 `account_meta_map` 注入，本模块不出网 |
 | `backend/export_routes.py` | 导出域 router（`/api/export/all`、`/all/start`、`/groups/start`、`/progress`、`/all/progress`、`/download`、`/all/download`）+ 后台导出任务；`spawn_task`/`build_manifest` 由 `configure()` 注入 |
 | `backend/validators.py` | 请求参数校验共用实现：`validate_group_id`、`validate_pagination` |

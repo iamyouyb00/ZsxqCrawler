@@ -88,3 +88,7 @@ prepare-output.txt
 
 # pytest 会话临时目录（conftest 兜底建在仓库内时）
 zsxq-tests-*/
+
+# 一次性构建/迁移脚本（拆 main.py 时生成，用完即删）
+.tmp_*
+

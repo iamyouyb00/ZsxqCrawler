@@ -19,6 +19,8 @@ from backend import crawl_helpers
 from backend import topic_routes
 from backend import image_cache_manager
 from backend import task_runtime  # 任务租约释放的实现已搬到 task_runtime
+from backend import runtime_state  # 任务表 / 日志窗口 / SSE 连接表的唯一真值
+from backend import task_api_routes  # 日志流端点的实现已搬到 task_api_routes（第十四刀）
 from backend.zsxq_file_downloader import ZSXQFileDownloader
 
 
@@ -153,16 +155,16 @@ def test_import_archive_limits(backend_main, monkeypatch):
 def test_task_logs_redact_cookie_and_terminal_state_is_sticky(backend_main, monkeypatch):
     task_id = "security-test-task"
     backend_main.current_tasks[task_id] = {"status": "cancelled", "message": "stopped"}
-    backend_main.task_logs[task_id] = []
+    runtime_state.task_logs[task_id] = []
     # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
     monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     backend_main.add_task_log(task_id, 'headers={"Cookie":"session=secret"}')
     backend_main.update_task(task_id, "completed", "must not overwrite")
-    assert "session=secret" not in backend_main.task_logs[task_id][0]
-    assert "***" in backend_main.task_logs[task_id][0]
+    assert "session=secret" not in runtime_state.task_logs[task_id][0]
+    assert "***" in runtime_state.task_logs[task_id][0]
     assert backend_main.current_tasks[task_id]["status"] == "cancelled"
     backend_main.current_tasks.pop(task_id, None)
-    backend_main.task_logs.pop(task_id, None)
+    runtime_state.task_logs.pop(task_id, None)
 
 
 def make_downloader(tmp_path, chunks, content_length=3):
@@ -221,9 +223,9 @@ def test_task_group_mutex_and_resume_stop_race(backend_main, monkeypatch):
     with pytest.raises(HTTPException) as exc:
         backend_main.create_task("download_single_file", "second", "123456")
     assert exc.value.status_code == 409
-    assert backend_main.pause_task(task_id)
+    assert task_runtime.pause_task(task_id)
     backend_main.stop_task(task_id)
-    assert not backend_main.resume_task(task_id)
+    assert not task_runtime.resume_task(task_id)
     assert backend_main.current_tasks[task_id]["status"] == "stopping"
     backend_main.update_task(task_id, "cancelled", "stopped")
     backend_main.current_tasks.pop(task_id, None)
@@ -266,19 +268,19 @@ def test_sse_resume_uses_last_event_id_and_cleans_connection(backend_main, monke
     monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     task_id = "sse-security-test"
     backend_main.current_tasks[task_id] = {"status": "completed", "message": "done"}
-    backend_main.task_logs[task_id] = ["first", "second"]
+    runtime_state.task_logs[task_id] = ["first", "second"]
     request = Request({"type": "http", "method": "GET", "path": "/", "headers": [(b"last-event-id", b"1")]})
 
     async def consume():
-        response = await backend_main.stream_task_logs(task_id, request)
+        response = await task_api_routes.stream_task_logs(task_id, request)
         return "".join([chunk async for chunk in response.body_iterator])
 
     body = asyncio.run(consume())
     assert "first" not in body
     assert "id: 2" in body and "second" in body
-    assert task_id not in backend_main.sse_connections
+    assert task_id not in runtime_state.sse_connections
     backend_main.current_tasks.pop(task_id, None)
-    backend_main.task_logs.pop(task_id, None)
+    runtime_state.task_logs.pop(task_id, None)
 
 
 def test_article_fetch_rejects_private_dns_and_strips_credentials(backend_main, monkeypatch):

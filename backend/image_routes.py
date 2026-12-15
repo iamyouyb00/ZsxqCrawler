@@ -1802,3 +1802,20 @@ def _clear_group_image_cache(group_id: str) -> None:
         manager.clear_cache()
     finally:
         clear_group_cache_manager(group_id)
+
+
+@router.get("/api/groups/{group_id}/topics/{topic_id}/images/status")
+def get_topic_image_status(group_id: str, topic_id: str):
+    """返回话题图片本地/网络数量与保存任务状态。"""
+    try:
+        group_id, normalized = _validate_topic_image_topic(group_id, topic_id)
+        return _get_topic_image_status(group_id, normalized)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取话题图片状态失败: {exc}")
+
+
+@router.get("/api/proxy/image")
+async def proxy_image_legacy(url: str, group_id: str = None):
+    return await proxy_image(url, group_id)

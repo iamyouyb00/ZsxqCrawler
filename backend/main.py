@@ -17,7 +17,7 @@ import requests
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, Response, FileResponse
+from fastapi.responses import Response, FileResponse
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 import uvicorn
@@ -46,10 +46,6 @@ from .runtime_settings import (
 )
 from .zsxq_database import ZSXQDatabase
 from .db_path_manager import get_db_path_manager
-from .task_params_store import (
-    delete_task_params,
-    get_task_params,
-)
 from . import accounts_sql_manager as accounts_sql_module
 from . import account_info_db as account_info_module
 from . import image_cache_manager as image_cache_module
@@ -72,21 +68,13 @@ from .runtime_state import (
     export_state,  # noqa: F401
     export_state_lock,  # noqa: F401
     file_downloader_instances,
-    sse_connections,
-    task_log_metadata,
-    task_log_offsets,
-    task_log_sequences,
-    task_logs,
-    task_pause_events,
     task_state_lock,
-    task_stop_flags,
 )
 
 # 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
 # set_export_state 已随导出域搬到 export_routes，这里不再保留别名。
 from .runtime_state import (  # noqa: E402
     bump_data_revision,
-    get_data_revision,
 )
 # 爬虫单例与账号 / Cookie 解析在 backend/crawler_registry.py：它决定「用哪个 Cookie、
 # 哪个爬虫实例、哪个群归哪个账号」，是首页、采集、下载、导出清单的共同入口。
@@ -116,7 +104,6 @@ from .logger_config import (
     log_error,
     log_info,
     log_warning,
-    read_task_log_file,
 )
 from .zsxq_retry import (
     normalize_error_code,
@@ -142,7 +129,6 @@ from .task_runtime import (  # noqa: E402
     # 回归用例从 main 读这份白名单（校验 scheduled_cycle 之类不进队列），保留别名。
     _OUTBOUND_TASK_TYPES,  # noqa: F401
     _ensure_no_active_group_task,
-    _log_absolute_range,
     _restore_task_logs_from_disk,
     _spawn_background_task,
     _spawn_task_worker,
@@ -153,8 +139,6 @@ from .task_runtime import (  # noqa: E402
     create_task,
     get_active_task_ids,
     is_task_stopped,
-    pause_task,
-    resume_task,
     stop_task,
     update_task,
 )
@@ -268,11 +252,8 @@ app.include_router(columns_routes.router)
 from . import image_routes  # noqa: E402
 from .image_routes import (  # noqa: E402
     _clear_group_image_cache,
-    _get_topic_image_status,
     _topic_image_downloader,
-    _validate_topic_image_topic,
     _wait_or_stop,
-    proxy_image,
     resume_incomplete_image_backfills,
     trigger_crawl_image_backfill,
 )
@@ -287,6 +268,8 @@ from . import crawl_routes  # noqa: E402
 app.include_router(crawl_routes.router)
 from . import group_routes  # noqa: E402
 app.include_router(group_routes.router)
+from . import task_api_routes  # noqa: E402
+app.include_router(task_api_routes.router)
 from .schedule_routes import trigger_scheduled_cycle  # noqa: E402
 # 导出域路由在 export_routes；它需要的两处 main 侧能力（后台协程登记、出网清单）
 # 在 _build_export_manifest 定义之后通过 configure 注入，见该函数处的说明。
@@ -875,103 +858,6 @@ def _ensure_no_active_tasks() -> None:
 # 账号"自我信息"持久化 (/v3/users/self)
 
 
-@app.get("/api/overview/revision")
-def get_overview_revision():
-    """概览页指纹：数据修订号 + 活跃任务数。
-
-    前端每轮先打这个"不碰数据库"的微秒级接口：`revision` 没变说明本地数据没动，
-    就不必再拉 `/api/database/stats` 和逐群统计——这是治"空闲也整夜空转"的关键。
-    """
-    with task_state_lock:
-        active = sum(
-            1
-            for task in current_tasks.values()
-            if task.get("status") in {"pending", "running", "paused", "stopping"}
-        )
-    return {"revision": get_data_revision(), "active_tasks": active}
-
-
-@app.get("/api/tasks")
-def get_tasks():
-    """获取所有任务状态"""
-    return list(current_tasks.values())
-
-
-@app.get("/api/tasks/{task_id}")
-def get_task(task_id: str):
-    """获取特定任务状态；重启后从 task_params 表恢复参数，状态由日志元数据兜底。"""
-    task = current_tasks.get(task_id)
-    if task is None:
-        # 重启后内存里没有该任务：用磁盘恢复的元数据 + 参数表拼一份只读结果
-        meta = task_log_metadata.get(task_id)
-        params_record = get_task_params(task_id)
-        if not meta and not params_record:
-            raise HTTPException(status_code=404, detail="任务不存在")
-        task = dict(meta or {})
-        task.setdefault("task_id", task_id)
-        task.setdefault("status", "unknown")
-        task.setdefault("result", None)
-        task.setdefault("progress", None)
-        if params_record:
-            task.setdefault("type", params_record.get("task_type"))
-            task.setdefault("group_id", params_record.get("group_id"))
-            task["params"] = params_record.get("params") or {}
-            task["params_created_at"] = params_record.get("created_at")
-        return task
-
-    # 运行中的任务若内存里没有 params（例如由旧代码创建），回落到数据库
-    if not task.get("params"):
-        params_record = get_task_params(task_id)
-        if params_record:
-            task["params"] = params_record.get("params") or {}
-    return task
-
-def mark_image_backfill_stopped(task_id: str) -> Optional[str]:
-    """用户主动停止图片入库时写 stopped，返回群组 ID（非图片任务返回 None）。
-
-    和异常中断区分开：崩溃/关窗保留 running，下次启动自动续跑；用户点了「停止」
-    就该真的停下来，否则下次开软件又自己继续请求那几千张图。
-    """
-    task = current_tasks.get(task_id) or {}
-    if task.get("type") != "image_backfill":
-        return None
-    group_id = str(task.get("group_id") or "")
-    if not group_id.isdigit():
-        return None
-    if image_backfill_progress.mark_stopped(group_id):
-        add_task_log(
-            task_id,
-            "⏹️ 已记录为手动停止：下次启动不会自动续跑，需要时再点一次「图片入库」",
-        )
-        return group_id
-    return None
-
-
-@app.post("/api/tasks/{task_id}/stop")
-def stop_task_api(task_id: str):
-    """停止任务"""
-    if stop_task(task_id):
-        mark_image_backfill_stopped(task_id)
-        return {"message": "任务停止请求已发送", "task_id": task_id}
-    else:
-        raise HTTPException(status_code=404, detail="任务不存在或无法停止")
-
-
-@app.post("/api/tasks/{task_id}/pause")
-def pause_task_api(task_id: str):
-    """暂停任务（在下一个检查点生效）"""
-    if pause_task(task_id):
-        return {"message": "任务暂停请求已发送", "task_id": task_id}
-    raise HTTPException(status_code=400, detail="任务不存在或当前状态不可暂停")
-
-
-@app.post("/api/tasks/{task_id}/resume")
-def resume_task_api(task_id: str):
-    """继续已暂停的任务"""
-    if resume_task(task_id):
-        return {"message": "任务已继续", "task_id": task_id}
-    raise HTTPException(status_code=400, detail="任务不存在或当前状态不可继续")
-
 # 后台任务执行函数
 
 
@@ -1460,18 +1346,6 @@ def _resolve_ffmpeg_path() -> str:
 # 常量本体在 zsxq_retry（收藏域也要用），这里保留同名别名，调用点一行未改。
 
 
-@app.get("/api/groups/{group_id}/topics/{topic_id}/images/status")
-def get_topic_image_status(group_id: str, topic_id: str):
-    """返回话题图片本地/网络数量与保存任务状态。"""
-    try:
-        group_id, normalized = _validate_topic_image_topic(group_id, topic_id)
-        return _get_topic_image_status(group_id, normalized)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"读取话题图片状态失败: {exc}")
-
-
 # 图片文件缓存的统计与清理已移到 backend/cache_routes.py。
 
 
@@ -1483,158 +1357,7 @@ def get_topic_image_status(group_id: str, topic_id: str):
 # 采集设置 / 后台刷新设置 / 风控冷却快照三条路由已移到 backend/settings_routes.py。
 
 
-@app.get("/api/task-logs/history")
-def get_task_log_history():
-    """列出所有有日志的任务（含历史任务），按创建时间倒序，供查看历史日志。"""
-    items = []
-    for task_id, logs in task_logs.items():
-        if not logs:
-            continue
-        # 重启后 current_tasks 为空，使用从磁盘恢复的元数据
-        task = current_tasks.get(task_id) or task_log_metadata.get(task_id) or {}
-        items.append({
-            "task_id": task_id,
-            "type": task.get("type"),
-            "message": task.get("message"),
-            "status": task.get("status"),
-            "group_id": task.get("group_id"),
-            "group_ids": task.get("group_ids"),
-            "created_at": task.get("created_at"),
-            "started_at": task.get("started_at"),
-            "log_count": len(logs),
-            "has_params": bool(task.get("params")) or get_task_params(task_id) is not None,
-        })
-    items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
-    return {"tasks": items}
-
-
-@app.delete("/api/task-logs/history")
-def clear_task_log_history():
-    """清除历史任务日志：只清除已完成/失败/停止任务的日志，保留运行中/等待中任务的日志。"""
-    with task_state_lock:
-        removable = [
-            task_id for task_id, logs in task_logs.items()
-            if (current_tasks.get(task_id, {}).get("status") in
-                ("completed", "failed", "cancelled"))
-            or task_id not in current_tasks
-        ]
-        cleared_tasks = len(removable)
-        cleared_logs = 0
-        for task_id in removable:
-            cleared_logs += len(task_logs.get(task_id, []))
-            task_logs.pop(task_id, None)
-            task_log_metadata.pop(task_id, None)
-            task_log_offsets.pop(task_id, None)
-            task_log_sequences.pop(task_id, None)
-            # 同时清理关联的停止标志/暂停事件，避免内存泄漏
-            task_stop_flags.pop(task_id, None)
-            task_pause_events.pop(task_id, None)
-    # 参数记录一并清掉，避免 task_params 表里留下无法对应日志的孤儿行
-    if removable:
-        try:
-            delete_task_params(removable)
-        except Exception as exc:
-            log_warning(f"清理任务参数失败: {exc}")
-    return {"cleared_tasks": cleared_tasks, "cleared_logs": cleared_logs}
-
-
-@app.get("/api/tasks/{task_id}/logs")
-def get_task_logs(task_id: str):
-    """获取任务日志（含历史任务；内存中无记录时按磁盘日志兜底）"""
-    logs = task_logs.get(task_id)
-    if not logs:
-        entries = read_task_log_file(task_id)
-        if not entries:
-            raise HTTPException(status_code=404, detail="任务不存在或无日志")
-        logs = []
-        for entry in entries:
-            ts = entry.get("timestamp", "")
-            short_ts = ts[11:19] if len(ts) >= 19 else ""
-            logs.append(f"[{short_ts}] {entry['message']}" if short_ts else entry["message"])
-
-    return {
-        "task_id": task_id,
-        "logs": logs
-    }
-
-@app.get("/api/tasks/{task_id}/stream")
-async def stream_task_logs(task_id: str, request: Request):
-    """SSE 增量日志；使用单调事件 ID 支持 Last-Event-ID 重连去重。"""
-    terminal_statuses = {"completed", "failed", "cancelled"}
-
-    async def event_stream():
-        connection = object()
-        sse_connections.setdefault(task_id, []).append(connection)
-        try:
-            try:
-                last_event_id = int(request.headers.get("Last-Event-ID", "0"))
-            except (TypeError, ValueError):
-                last_event_id = 0
-            last_event_id = max(0, last_event_id)
-
-            with task_state_lock:
-                logs, offset = _log_absolute_range(task_id)
-                task = dict(current_tasks.get(task_id) or {})
-            # 客户端曾经看过的日志可能已被内存窗口裁掉，从这里能取到的第一条开始续传
-            for sequence in range(max(last_event_id, offset) + 1, offset + len(logs) + 1):
-                payload = {"type": "log", "message": logs[sequence - offset - 1], "id": sequence}
-                yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            last_event_id = max(last_event_id, offset + len(logs))
-
-            if task:
-                payload = {"type": "status", "status": task.get("status"), "message": task.get("message", "")}
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-            elif not logs:
-                yield "data: {\"type\":\"status\",\"status\":\"unknown\",\"message\":\"任务不存在\"}\n\n"
-
-            while task:
-                await asyncio.sleep(0.5)
-                with task_state_lock:
-                    logs, offset = _log_absolute_range(task_id)
-                    task = dict(current_tasks.get(task_id) or {})
-                for sequence in range(max(last_event_id, offset) + 1, offset + len(logs) + 1):
-                    payload = {"type": "log", "message": logs[sequence - offset - 1], "id": sequence}
-                    yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                last_event_id = max(last_event_id, offset + len(logs))
-
-                if not task:
-                    break
-                payload = {"type": "status", "status": task.get("status"), "message": task.get("message", "")}
-                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                if task.get("status") in terminal_statuses:
-                    # 终态日志可能在线程收尾时追加，短暂排空后再关闭。
-                    await asyncio.sleep(0.1)
-                    with task_state_lock:
-                        final_logs, final_offset = _log_absolute_range(task_id)
-                    for sequence in range(max(last_event_id, final_offset) + 1, final_offset + len(final_logs) + 1):
-                        payload = {"type": "log", "message": final_logs[sequence - final_offset - 1], "id": sequence}
-                        yield f"id: {sequence}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-                    break
-                yield "data: {\"type\":\"heartbeat\"}\n\n"
-        except asyncio.CancelledError:
-            pass
-        finally:
-            connections = sse_connections.get(task_id)
-            if connections is not None:
-                if connection in connections:
-                    connections.remove(connection)
-                if not connections:
-                    sse_connections.pop(task_id, None)
-
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
-
 # 兼容旧前端地址；与 /api/proxy-image 共用域名白名单、DNS 校验和缓存实现。
-@app.get("/api/proxy/image")
-async def proxy_image_legacy(url: str, group_id: str = None):
-    return await proxy_image(url, group_id)
 
 # 设置相关API路由
 # =========================
