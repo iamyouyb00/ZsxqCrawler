@@ -83,8 +83,9 @@ MODULES: dict[str, dict] = {
             "test_group_list_cache.py",
             "test_local_first_groups.py",
             "test_secret_store.py",
+            "test_cookie_fallback_and_sync.py",
         ],
-        "hint": "先确认 Cookie 是否失效（401），再怀疑缓存；凭据落盘必须是密文",
+        "hint": "先确认 Cookie 是否失效（401），再怀疑缓存；凭据落盘必须是密文；config.toml 的 Cookie 坏了要自动用账号库修好",
     },
     "overview": {
         "label": "概览页轮询（revision 指纹）",

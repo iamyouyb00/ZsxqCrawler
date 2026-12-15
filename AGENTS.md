@@ -261,6 +261,14 @@
 
 - `config.toml` 的 `[auth] cookie` 与账号库 `accounts.cookie` **落盘必须是密文**
   （Windows DPAPI，前缀 `dpapi:v1:`）。读取路径统一 `open_field()`，写入路径统一 `seal()`。
+- **Cookie 要用 `get_primary_cookie()` 取，不要直接读 `config.toml`**：它会先校验
+  `_cookie_looks_valid()`（真 Cookie 必含 `name=value`、长度 ≥20），已判定 401 的跳过，
+  然后回退到账号库。真实机器上出现过 `[auth] cookie` 只有 16 个字符、没有 `=` 的坏值，
+  拿它请求必然是 401，页面「平台群同步」每次白跑一次。
+- **启动自愈**：`_heal_config_cookie()` 在 lifespan 里跑一次——config 的 Cookie 格式坏或已
+  确认 401、而账号库里有合法值时，用后者加密写回 config.toml（留
+  `config.toml.bak-cookie-<时间戳>` 备份），并清账号探测缓存与爬虫实例。每进程只尝试一次，
+  账号库也没有合法值时不动配置。回归 `tests/test_cookie_fallback_and_sync.py`。
 - 历史明文自动迁移：`load_config()` 首次读取时就地改写 config.toml；
   `AccountsSQLManager._ensure_schema()` 启动时把账号库明文行加密。都不需要手工脚本。
 - 非 Windows 平台没有等价系统方案且离线打包不允许新依赖，那里保持明文并告警——

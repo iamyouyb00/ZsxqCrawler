@@ -203,6 +203,15 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         log_error(f"应用启动: 本地群扫描失败: {e}", exception=e)
 
+    # 配置里的 Cookie 坏了（半截 token / 已 401）而账号库里有可用登录态时，
+    # 启动就把它修好，否则首屏「平台群同步」每次都要白打一次必然 401 的请求。
+    try:
+        heal_result = await asyncio.to_thread(_heal_config_cookie)
+        if heal_result == "healed":
+            log_info("应用启动: 已用账号管理中的有效 Cookie 修复 config.toml")
+    except Exception as e:
+        log_warning(f"应用启动: 检查 config.toml Cookie 失败（不影响启动）: {e}")
+
     # 启动定时采集+下载调度器
     global _schedule_manager
     try:
@@ -743,7 +752,8 @@ def get_crawler(log_callback=None) -> ZSXQInteractiveCrawler:
 
         auth_config = config.get('auth', {})
 
-        cookie = auth_config.get('cookie', '')
+        # 与首页/同步共用同一套 Cookie 解析：config.toml 里的值坏了要能回退账号库
+        cookie = get_primary_cookie() or ''
         group_id = auth_config.get('group_id', '')
 
         if cookie == "your_cookie_here" or group_id == "your_group_id_here" or not cookie or not group_id:
@@ -782,11 +792,27 @@ def get_crawler_safe() -> Optional[ZSXQInteractiveCrawler]:
     except HTTPException:
         return None
 
+def _cookie_looks_valid(cookie: Optional[str]) -> bool:
+    """粗判一段文本是否像「真 Cookie」。
+
+    真实知识星球 Cookie 至少形如 ``abtest_env=product; zsxq_access_token=xxx``，
+    必然含 ``=``。历史上出现过 config.toml 里存的是半截 token / 用户 id
+    （16 个字符、没有 ``=``），这种值拿去当 Cookie 只会换来 401，
+    还会让「平台群同步」每次白跑一趟并写进错误日志。
+    """
+    value = (cookie or "").strip()
+    if not value or value in ("your_cookie_here", "***", "未配置"):
+        return False
+    if "=" not in value or len(value) < 20:
+        return False
+    return bool(re.search(r"[A-Za-z0-9_\-]+\s*=\s*[^;\s]+", value))
+
+
 def get_primary_cookie() -> Optional[str]:
     """
     获取当前优先使用的Cookie：
-    1. 若 config.toml 中存在当前登录 Cookie，则优先使用它
-    2. 否则回退到账号管理中的第一个账号 Cookie
+    1. 若 config.toml 中存在**看起来有效**且未被判定 401 的登录 Cookie，则优先使用它
+    2. 否则回退到账号管理中的账号 Cookie（优先最近探测成功的）
     """
     # 1. config.toml 中的当前登录 Cookie
     try:
@@ -794,18 +820,23 @@ def get_primary_cookie() -> Optional[str]:
         if config:
             auth_config = config.get("auth", {}) or {}
             cookie = (auth_config.get("cookie") or "").strip()
-            if cookie and cookie != "your_cookie_here":
+            if _cookie_looks_valid(cookie) and not _cookie_is_known_invalid(cookie):
                 return cookie
     except Exception:
         pass
 
-    # 2. 第一个账号
+    # 2. 账号探测里最近确认可用的登录态
+    healthy = _healthy_cookie_from_accounts()
+    if healthy:
+        return healthy
+
+    # 3. 第一个账号
     try:
         sql_mgr = get_accounts_sql_manager()
         first_acc = sql_mgr.get_first_account(mask_cookie=False)
         if first_acc:
             cookie = (first_acc.get("cookie") or "").strip()
-            if cookie:
+            if _cookie_looks_valid(cookie):
                 return cookie
     except Exception:
         pass
@@ -10377,6 +10408,8 @@ _account_detect_cache: Dict[str, Any] = {
     "group_to_account": {},
     "cookie_by_account": {},
     "invalid_accounts": set(),
+    # 本轮探测里确实成功拿到群列表的账号 Cookie：config.toml 失效时就靠它兜底
+    "healthy_cookies": {},
     # 上次探测是否失败；失败期间按 ACCOUNT_DETECT_FAILURE_TTL_SECONDS 复用空结果
     "failed_at": 0,
     "last_error": "",
@@ -10391,6 +10424,7 @@ def clear_account_detect_cache():
     _account_detect_cache["group_to_account"] = {}
     _account_detect_cache["cookie_by_account"] = {}
     _account_detect_cache["invalid_accounts"] = set()
+    _account_detect_cache["healthy_cookies"] = {}
     _account_detect_cache["failed_at"] = 0
     _account_detect_cache["last_error"] = ""
     # 账号体系变了，首页群列表缓存同样要失效，否则重新登录后仍展示旧群集合
@@ -10401,12 +10435,16 @@ def clear_account_detect_cache():
 
 
 def _get_config_cookie_source() -> Optional[Dict[str, Any]]:
-    """获取 config.toml 中当前登录账号的伪账号源。"""
+    """获取 config.toml 中当前登录账号的伪账号源。
+
+    格式都不像 Cookie 的值（半截 token / 用户 id）直接不算一个来源：拿它去探测
+    必然 401，只会白占一次平台请求并把原因覆盖成「Cookie 失效」。
+    """
     try:
         cfg = load_config()
         auth = cfg.get("auth", {}) if cfg else {}
         cookie = (auth.get("cookie") or "").strip()
-        if not cookie or cookie == "your_cookie_here":
+        if not _cookie_looks_valid(cookie):
             return None
         return {
             "id": "default",
@@ -10496,6 +10534,7 @@ def build_account_group_detection(force_refresh: bool = False, via_user: bool = 
         group_to_account: Dict[str, Dict[str, Any]] = {}
         cookie_by_account: Dict[str, str] = {}
         invalid_accounts: List[str] = []
+        healthy_cookies: Dict[str, str] = {}
         last_error = ""
 
         sources = _get_all_account_sources()
@@ -10531,6 +10570,10 @@ def build_account_group_detection(force_refresh: bool = False, via_user: bool = 
                         continue
                     if result:
                         probe_results[acc_id] = result
+                        # 探测成功的登录态记下来：config.toml 失效时靠它兜底
+                        healthy = (src.get("cookie") or "").strip()
+                        if acc_id and healthy:
+                            healthy_cookies[acc_id] = healthy
 
         # 按账号顺序合并，保证同一个群优先归属靠前的账号（与串行语义一致）
         for src in sources:
@@ -10551,6 +10594,7 @@ def build_account_group_detection(force_refresh: bool = False, via_user: bool = 
 
         cache["invalid_accounts"] = set(invalid_accounts)
         cache["cookie_by_account"] = cookie_by_account
+        cache["healthy_cookies"] = healthy_cookies
         cache["last_error"] = last_error
 
         if group_to_account:
@@ -10642,6 +10686,102 @@ def _cookie_is_known_invalid(cookie: str) -> bool:
         if acc_cookie == cookie and str(acc_id) in invalid:
             return True
     return False
+
+
+def _healthy_cookie_from_accounts() -> str:
+    """返回本轮账号探测里确认可用的 Cookie（没有则空串）。
+
+    账号库按创建时间升序返回，越靠后越新；同一份 ``healthy_cookies`` 里优先取
+    最新的那个，避免拿一个能用的旧登录态去顶替用户刚登录的新会话。
+    """
+    cache = _account_detect_cache
+    healthy = cache.get("healthy_cookies") or {}
+    if not healthy:
+        return ""
+    try:
+        accounts = get_accounts_sql_manager().get_accounts(mask_cookie=False) or []
+    except Exception:
+        accounts = []
+    for acc in reversed(accounts):
+        cookie = str(acc.get("cookie") or "").strip()
+        if cookie and cookie in healthy.values():
+            return cookie
+    return next(iter(healthy.values()), "")
+
+
+# 一次进程生命周期内只尝试修复一次 config.toml，避免坏配置导致反复写盘
+_config_cookie_heal_state: Dict[str, Any] = {"attempted": False, "result": ""}
+
+
+def _heal_config_cookie() -> str:
+    """config.toml 的 Cookie 不可用、而账号库里有可用登录态时，把后者写回 config.toml。
+
+    触发条件（两条同时成立，避免网络故障时误覆盖用户配置）：
+
+    - config.toml 里的 Cookie **格式就不像 Cookie**（半截 token / 用户 id），
+      或已被账号探测确认 401；
+    - 账号库里存在格式合法的 Cookie。
+
+    写盘前留一份 ``config.toml.bak-cookie-<时间戳>``，写完清掉账号探测缓存与爬虫实例，
+    页面立刻改用新 Cookie，重启后也不会再拿坏 Cookie 白打一次 401。
+    返回 ``"healed"`` / ``"skipped"`` / 失败原因，便于日志与测试断言。
+    """
+    if _config_cookie_heal_state["attempted"]:
+        return _config_cookie_heal_state["result"]
+    _config_cookie_heal_state["attempted"] = True
+
+    def _done(result: str) -> str:
+        _config_cookie_heal_state["result"] = result
+        return result
+
+    try:
+        cfg = load_config() or {}
+        current = str((cfg.get("auth", {}) or {}).get("cookie") or "").strip()
+    except Exception as exc:
+        return _done(f"读取配置失败: {exc}")
+
+    if _cookie_looks_valid(current) and not _cookie_is_known_invalid(current):
+        return _done("skipped")
+
+    candidate = _healthy_cookie_from_accounts()
+    if not candidate:
+        try:
+            account = get_accounts_sql_manager().get_first_account(mask_cookie=False)
+            candidate = str((account or {}).get("cookie") or "").strip()
+        except Exception:
+            candidate = ""
+    if not _cookie_looks_valid(candidate):
+        return _done("skipped")
+    if candidate == current:
+        return _done("skipped")
+
+    try:
+        config_path = _get_writable_config_path()
+        text = _read_config_text(config_path)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup = f"{config_path}.bak-cookie-{stamp}"
+        if os.path.exists(config_path):
+            shutil.copy2(config_path, backup)
+        updated = _upsert_toml_value(text, "auth", "cookie", secret_store.seal(candidate))
+        tmp_path = f"{config_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(updated)
+        os.replace(tmp_path, config_path)
+    except Exception as exc:
+        return _done(f"写回配置失败: {exc}")
+
+    try:
+        clear_account_detect_cache()
+    except Exception:
+        pass
+    global crawler_instance
+    crawler_instance = None
+    log_warning(
+        "config.toml 中的 Cookie 已不可用（格式异常或平台返回 401），"
+        "已用账号管理中的有效登录态覆盖；原文件备份为 "
+        f"{os.path.basename(backup)}"
+    )
+    return _done("healed")
 
 
 def get_account_summary_for_group_auto(group_id: str) -> Optional[Dict[str, Any]]:
