@@ -131,6 +131,13 @@ export interface SimpleResponse {
   [key: string]: unknown;
 }
 
+export interface OverviewRevision {
+  /** 数据修订号：任务收尾、导入、删除、重置后由后端 +1；没变说明本地数据没动 */
+  revision: number;
+  /** 正在跑的任务数（pending/running/paused/stopping） */
+  active_tasks: number;
+}
+
 export interface DatabaseStats {
   configured?: boolean;
   has_local_data?: boolean;
@@ -739,6 +746,11 @@ class ApiClient {
   // 数据库统计
   async getDatabaseStats(options: RequestOptions = {}): Promise<DatabaseStats> {
     return this.request('/api/database/stats', options);
+  }
+
+  // 概览指纹：后端内存里的数据修订号 + 活跃任务数，不碰数据库
+  async getOverviewRevision(options: RequestOptions = {}): Promise<OverviewRevision> {
+    return this.request('/api/overview/revision', options);
   }
 
   // MCP 接入提示词

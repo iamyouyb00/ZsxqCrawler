@@ -12,11 +12,13 @@ import { getTaskStatusLabel } from '@/lib/task-utils';
 import { createSerialPoller } from '@/lib/serial-poller';
 
 // 概览页刷新节奏：有活跃任务时看数据推进，空闲时只保活。
+// 每轮先打 /api/overview/revision（后端内存计数，微秒级、不碰数据库），
+// revision 没变就不再去拉 /api/database/stats 和逐群统计。
 // 平台侧群列表不参与轮询，只在进页面时探测一次（见 loadRemoteGroups）。
-const ACTIVE_STATS_INTERVAL_MS = 10_000;
-const IDLE_STATS_INTERVAL_MS = 60_000;
 const ACTIVE_TASKS_INTERVAL_MS = 5_000;
 const IDLE_TASKS_INTERVAL_MS = 30_000;
+const ACTIVE_REVISION_INTERVAL_MS = 5_000;
+const IDLE_REVISION_INTERVAL_MS = 30_000;
 const GROUP_STATS_LIMIT = 8;
 
 function formatDate(value?: string) {
@@ -65,6 +67,7 @@ export default function ConsolePage() {
   const activeTaskRef = useRef(false);
   const statsFingerprintRef = useRef<string | null>(null);
   const hasLoadedRef = useRef(false);
+  const revisionRef = useRef<number | null>(null);
 
   /** 只读本地：数据库统计 + 本地群列表，毫秒级，不触发平台探测。 */
   const loadLocalSnapshot = useCallback(async (signal: AbortSignal, showLoading: boolean) => {
@@ -127,15 +130,30 @@ export default function ConsolePage() {
     }
   }, []);
 
+  /**
+   * 指纹轮询：先问后端"数据修订号变了没"。
+   * 没变就直接返回——空闲时整夜也只发这一个内存级请求，不碰 SQLite。
+   */
+  const pollRevision = useCallback(async (signal: AbortSignal) => {
+    const info = await apiClient.getOverviewRevision({ signal, timeoutMs: 8_000 });
+    if (signal.aborted) return;
+    if (info.active_tasks > 0) activeTaskRef.current = true;
+    const changed = revisionRef.current === null || info.revision !== revisionRef.current;
+    revisionRef.current = info.revision;
+    if (!changed && hasLoadedRef.current) return;
+    await loadLocalSnapshot(signal, !hasLoadedRef.current);
+  }, [loadLocalSnapshot]);
+
   useEffect(() => {
     hasLoadedRef.current = false;
     statsFingerprintRef.current = null;
+    revisionRef.current = null;
     const remoteController = new AbortController();
 
     const dataPoller = createSerialPoller({
-      intervalMs: () => (activeTaskRef.current ? ACTIVE_STATS_INTERVAL_MS : IDLE_STATS_INTERVAL_MS),
+      intervalMs: () => (activeTaskRef.current ? ACTIVE_REVISION_INTERVAL_MS : IDLE_REVISION_INTERVAL_MS),
       pauseWhenHidden: true,
-      task: (signal) => loadLocalSnapshot(signal, !hasLoadedRef.current),
+      task: (signal) => pollRevision(signal),
       onError: () => undefined,
     });
     const tasksPoller = createSerialPoller({
@@ -163,7 +181,7 @@ export default function ConsolePage() {
       dataPoller.stop();
       tasksPoller.stop();
     };
-  }, [loadLocalSnapshot, loadRemoteGroups, retrySignal]);
+  }, [pollRevision, loadRemoteGroups, retrySignal]);
 
   const groups = useMemo(() => {
     if (!remoteGroups || remoteGroups.length === 0) return localGroups;

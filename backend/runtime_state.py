@@ -11,7 +11,8 @@
 - 任务登记表与日志窗口（`current_tasks` / `task_logs` / ...）；
 - SSE 连接表与停止/暂停事件；
 - 后台线程/asyncio 任务登记与关闭事件；
-- 导入/导出进度快照。
+- 导入/导出进度快照；
+- 数据修订号（`data_revision`）：供前端判断"数据有没有变"，没变就不刷新。
 
 规则：
 
@@ -91,6 +92,28 @@ def set_import_progress(
             "total": total,
             "message": message,
         })
+
+# 数据修订号：任何会改变本地库内容的动作（采集/下载/入库/导入/删除/重置）完成后 +1。
+# 前端把它当"指纹"：指纹没变就不再去拉 /api/database/stats 和逐群统计，
+# 避免空闲时整夜用无意义的统计请求刷自己的后端。
+# 进程内单调递增即可——前端只比较"和上次是否相同"，后端重启后归零也无害（首轮必刷新一次）。
+data_revision: int = 0
+data_revision_lock = threading.Lock()
+
+
+def bump_data_revision(step: int = 1) -> int:
+    """推进数据修订号并返回新值。"""
+    global data_revision
+    with data_revision_lock:
+        data_revision += max(1, int(step))
+        return data_revision
+
+
+def get_data_revision() -> int:
+    """读取当前数据修订号（不推进）。"""
+    with data_revision_lock:
+        return data_revision
+
 
 sse_connections: Dict[str, List] = {}
 task_stop_flags: Dict[str, bool] = {}

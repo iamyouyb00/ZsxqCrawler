@@ -83,6 +83,11 @@ MODULES: dict[str, dict] = {
         ],
         "hint": "先确认 Cookie 是否失效（401），再怀疑缓存；凭据落盘必须是密文",
     },
+    "overview": {
+        "label": "概览页轮询（revision 指纹）",
+        "files": ["test_overview_revision.py"],
+        "hint": "只有任务终态/导入/删除/重置才 +1；running 推进修订号等于没做优化",
+    },
     "license": {
         "label": "授权与激活码",
         "files": ["test_license_signature.py"],

@@ -117,6 +117,8 @@ from .runtime_state import (
 
 # 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
 from .runtime_state import (  # noqa: E402
+    bump_data_revision,
+    get_data_revision,
     set_export_state as _set_export_state,
     set_import_progress as _set_import_progress,
 )
@@ -1247,6 +1249,11 @@ def update_task(
         if status in {"completed", "failed", "cancelled"}:
             # 终态任务只保留最近若干个，避免长跑后 current_tasks 无限增长
             _retire_finished_tasks_locked()
+
+    if status in {"completed", "failed", "cancelled"}:
+        # 任务收尾意味着数据可能已写入（采集/下载/入库/导入的分批提交都会留下数据），
+        # 推进修订号让概览页"变了才刷"，空闲时不再周期性拉统计。
+        bump_data_revision()
 
     add_task_log(task_id, f"状态更新: {message}")
 
@@ -3276,7 +3283,9 @@ async def confirm_import_local_path(request: Request):
     file_path = _resolve_import_local_path(raw_path)
     try:
         archive_bytes = _read_import_archive_path(file_path)
-        return await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
+        result = await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
+        bump_data_revision()
+        return result
     except HTTPException:
         raise
     except Exception as e:
@@ -3296,7 +3305,9 @@ async def confirm_import_archive(request: Request):
         strategy = request.headers.get("X-Import-Strategy", "skip").strip().lower()
         if strategy not in IMPORT_STRATEGIES:
             raise HTTPException(status_code=400, detail=f"未知的导入策略: {strategy}")
-        return await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
+        result = await asyncio.to_thread(_extract_import_archive, archive_bytes, strategy)
+        bump_data_revision()
+        return result
     except HTTPException:
         raise
     except Exception as e:
@@ -3641,6 +3652,8 @@ def reset_all_local_data():
     finally:
         with task_state_lock:
             _group_mutations_in_progress.discard("*")
+        # 数据目录被清空：推进修订号，前端下一次轮询一定刷新
+        bump_data_revision()
 
 # 账号管理 API
 @app.get("/api/accounts")
@@ -3817,6 +3830,22 @@ async def refresh_group_account_self(group_id: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"刷新群组账号信息失败: {str(e)}")
+
+@app.get("/api/overview/revision")
+def get_overview_revision():
+    """概览页指纹：数据修订号 + 活跃任务数。
+
+    前端每轮先打这个"不碰数据库"的微秒级接口：`revision` 没变说明本地数据没动，
+    就不必再拉 `/api/database/stats` 和逐群统计——这是治"空闲也整夜空转"的关键。
+    """
+    with task_state_lock:
+        active = sum(
+            1
+            for task in current_tasks.values()
+            if task.get("status") in {"pending", "running", "paused", "stopping"}
+        )
+    return {"revision": get_data_revision(), "active_tasks": active}
+
 
 @app.get("/api/database/stats")
 def get_database_stats():
@@ -5463,6 +5492,7 @@ async def clear_file_database(group_id: str):
     finally:
         with task_state_lock:
             _group_mutations_in_progress.discard(group_id)
+        bump_data_revision()
 
 
 @app.post("/api/topics/clear/{group_id}")
@@ -5484,6 +5514,7 @@ async def clear_topic_database(group_id: str):
     finally:
         with task_state_lock:
             _group_mutations_in_progress.discard(group_id)
+        bump_data_revision()
 
 
 # 数据查询API路由
@@ -10445,6 +10476,7 @@ async def delete_group_local(group_id: str):
     finally:
         with task_state_lock:
             _group_mutations_in_progress.discard(group_id)
+        bump_data_revision()
 
 
 

@@ -31,19 +31,40 @@ test('社群详情页先渲染本地快照再补齐网络数据', () => {
   assert.ok(page.includes('hasLocalSnapshot'), '网络失败时需要能区分是否已有本地快照');
 });
 
-test('概览页轮询只读本地，平台探测只发生在进页面与手动同步', () => {
+test('概览页用 revision 指纹轮询，平台探测只发生在进页面与手动同步', () => {
   const page = read('app/console/page.tsx');
   assert.ok(page.includes('getLocalGroups'), '概览页轮询未使用本地群列表');
   assert.ok(page.includes('pauseWhenHidden: true'), '窗口隐藏时应暂停轮询');
   assert.ok(
-    page.includes('ACTIVE_STATS_INTERVAL_MS') && page.includes('IDLE_STATS_INTERVAL_MS'),
-    '缺少活跃/空闲分档间隔',
+    page.includes('ACTIVE_REVISION_INTERVAL_MS') && page.includes('IDLE_REVISION_INTERVAL_MS'),
+    '缺少活跃/空闲分档的指纹轮询间隔',
   );
   assert.ok(page.includes('同步账号信息'), '缺少手动同步入口');
   assert.ok(page.includes('loadRemoteGroups'), '缺少独立的出网加载函数');
 
-  const pollerTaskStart = page.indexOf('task: (signal) => loadLocalSnapshot');
-  assert.ok(pollerTaskStart > 0, '数据轮询应使用 loadLocalSnapshot');
+  // 指纹：先问后端 revision，没变就不拉数据库统计
+  assert.ok(page.includes('apiClient.getOverviewRevision'), '轮询必须先取 revision 指纹');
+  assert.ok(page.includes('revisionRef'), '缺少上次 revision 的记忆');
+  const pollStart = page.indexOf('const pollRevision');
+  assert.ok(pollStart > 0, '缺少 pollRevision');
+  const pollEnd = page.indexOf('const groups = useMemo', pollStart);
+  const pollSlice = page.slice(pollStart, pollEnd);
+  assert.ok(
+    pollSlice.indexOf('getOverviewRevision') < pollSlice.indexOf('loadLocalSnapshot(signal'),
+    '必须先取指纹、后决定是否刷新数据',
+  );
+  assert.ok(
+    pollSlice.includes('if (!changed && hasLoadedRef.current) return;'),
+    'revision 没变时必须提前返回，不能再拉统计',
+  );
+  assert.ok(
+    !pollSlice.includes('getGroups('),
+    '轮询链路里不允许调用 getGroups（会触发平台探测）',
+  );
+
+  // 数据轮询必须走 pollRevision，不能直接打 loadLocalSnapshot
+  const pollerTaskStart = page.indexOf('task: (signal) => pollRevision');
+  assert.ok(pollerTaskStart > 0, '数据轮询应使用 pollRevision');
   const pollerTaskEnd = page.indexOf('onError', pollerTaskStart);
   const pollerTask = page.slice(pollerTaskStart, pollerTaskEnd);
   assert.ok(!pollerTask.includes('getGroups('), '轮询任务里不允许调用 getGroups（会触发平台探测）');
