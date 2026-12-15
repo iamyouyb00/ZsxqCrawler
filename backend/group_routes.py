@@ -35,10 +35,11 @@ from .validators import validate_group_id, validate_pagination
 from .zsxq_interactive_crawler import ZSXQInteractiveCrawler
 from .zsxq_retry import normalize_error_code
 from fastapi import APIRouter
-from fastapi import HTTPException
+from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field
 from typing import Any, Dict
 from typing import Optional
+from datetime import datetime, timedelta
 import asyncio
 import requests
 
@@ -456,6 +457,154 @@ def get_group_stats(group_id: int):
             db.close()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取群组统计失败: {str(e)}")
+
+
+@router.get("/api/groups/{group_id}/activity")
+def get_group_activity(group_id: int, days: int = Query(90, ge=7, le=3650)):
+    """群活跃度看板：话题量、互动、发帖时段分布与核心作者，全部来自本地库。
+
+    **不产生任何平台请求**（这正是这个功能能放心开放的原因）：话题与互动指标直接扫
+    `topics`/`comments`/`likes`，作者名取本地 `users` 表。`days` 上限 10 年，
+    避免老库一次扫全表；`create_time` 是定宽 ISO 串，字典序即时间序，可以直接用
+    `>= start_text` 走索引比较，不必在 SQL 里做日期函数（那会让索引失效）。
+    """
+    today = datetime.now().date()
+    start_date = today - timedelta(days=days - 1)
+    start_text = start_date.isoformat()
+    try:
+        db = _open_local_topics_db(str(group_id), readonly=True)
+        try:
+            topic_rows = db.conn.execute(
+                "SELECT topic_id, create_time, digested, likes_count, comments_count "
+                "FROM topics WHERE group_id = ? AND create_time >= ?",
+                (group_id, start_text),
+            ).fetchall()
+            comment_total = db.conn.execute(
+                "SELECT COUNT(*) FROM comments WHERE create_time >= ?", (start_text,)
+            ).fetchone()[0] or 0
+            author_rows = db.conn.execute(
+                "SELECT tk.owner_user_id, COALESCE(u.name, ''), COUNT(*) AS c "
+                "FROM talks tk "
+                "JOIN topics t ON t.topic_id = tk.topic_id "
+                "LEFT JOIN users u ON u.user_id = tk.owner_user_id "
+                "WHERE t.group_id = ? AND t.create_time >= ? AND tk.owner_user_id IS NOT NULL "
+                "GROUP BY tk.owner_user_id ORDER BY c DESC LIMIT 5",
+                (group_id, start_text),
+            ).fetchall()
+        finally:
+            db.close()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"统计群活跃度失败: {exc}")
+
+    by_day: Dict[str, int] = {}
+    by_weekday = [0] * 7
+    by_hour = [0] * 24
+    by_month: Dict[str, int] = {}
+    digest_count = 0
+    likes_total = 0
+    comments_in_topics = 0
+
+    for _topic_id, create_time, digested, likes_count, comments_count in topic_rows:
+        digest_count += 1 if digested else 0
+        likes_total += likes_count or 0
+        comments_in_topics += comments_count or 0
+        if not create_time:
+            continue
+        day_text = str(create_time)[:10]
+        by_day[day_text] = by_day.get(day_text, 0) + 1
+        by_month[day_text[:7]] = by_month.get(day_text[:7], 0) + 1
+        try:
+            moment = datetime.fromisoformat(str(create_time)[:19])
+        except ValueError:
+            continue
+        by_weekday[moment.weekday()] += 1
+        by_hour[moment.hour] += 1
+
+    topic_total = len(topic_rows)
+    active_days = len(by_day)
+    busiest_date = ""
+    busiest_count = 0
+    for day_text, count in by_day.items():
+        if count > busiest_count:
+            busiest_date, busiest_count = day_text, count
+
+    # 最长连续与当前连续：以「有话题发布的天」为标记，从今天往前数
+    day_sequence = sorted(by_day)
+    longest_streak = 0
+    running = 0
+    previous = None
+    for day_text in day_sequence:
+        current = datetime.fromisoformat(day_text).date()
+        if previous is not None and (current - previous).days == 1:
+            running += 1
+        else:
+            running = 1
+        longest_streak = max(longest_streak, running)
+        previous = current
+
+    current_streak = 0
+    if day_sequence:
+        current_streak = 1
+        cursor_day = datetime.fromisoformat(day_sequence[-1]).date()
+        for day_text in reversed(day_sequence[:-1]):
+            previous_day = datetime.fromisoformat(day_text).date()
+            if (cursor_day - previous_day).days == 1:
+                current_streak += 1
+                cursor_day = previous_day
+            else:
+                break
+
+    # 月度趋势：从窗口起点所在月补到今天，最多 12 个月，空月补 0（前端不用再补洞）
+    month_keys = []
+    month_cursor = today.replace(day=1)
+    start_month = start_date.replace(day=1)
+    while len(month_keys) < 12:
+        month_keys.append(month_cursor.strftime("%Y-%m"))
+        if month_cursor <= start_month:
+            break
+        month_cursor = (month_cursor - timedelta(days=1)).replace(day=1)
+    month_keys.reverse()
+    month_series = [
+        {"month": month_key, "topics": by_month.get(month_key, 0)} for month_key in month_keys
+    ]
+
+    top_authors = []
+    if topic_total:
+        for user_id, name, count in author_rows:
+            top_authors.append({
+                "user_id": user_id,
+                "name": name or str(user_id),
+                "topics": count,
+                "share": round(count / topic_total, 4),
+            })
+
+    return {
+        "group_id": group_id,
+        "days": days,
+        "range": {"start": start_text, "end": today.isoformat()},
+        "summary": {
+            "topics": topic_total,
+            "comments": comment_total,
+            "comments_in_topics": comments_in_topics,
+            "likes": likes_total,
+            "active_days": active_days,
+            "avg_topics_per_day": round(topic_total / max(active_days, 1), 2),
+            "avg_topics_per_calendar_day": round(topic_total / days, 2),
+            "busiest_day": {"date": busiest_date, "topics": busiest_count},
+            "longest_streak": longest_streak,
+            "current_streak": current_streak,
+            "digest_ratio": round(digest_count / topic_total, 4) if topic_total else 0.0,
+            "interaction_per_topic": round(
+                (likes_total + comments_in_topics) / topic_total, 2
+            ) if topic_total else 0.0,
+        },
+        "by_month": month_series,
+        "by_weekday": by_weekday,
+        "by_hour": by_hour,
+        "top_authors": top_authors,
+    }
 
 
 @router.get("/api/groups/{group_id}/gap-candidates")

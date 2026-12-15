@@ -268,6 +268,35 @@ export interface SearchIndexStatus {
   ready: boolean;
 }
 
+/** 群活跃度看板：全部由本地库统计，不产生平台请求。 */
+export interface GroupActivitySummary {
+  topics: number;
+  comments: number;
+  comments_in_topics: number;
+  likes: number;
+  active_days: number;
+  avg_topics_per_day: number;
+  avg_topics_per_calendar_day: number;
+  busiest_day: { date: string; topics: number };
+  longest_streak: number;
+  current_streak: number;
+  digest_ratio: number;
+  interaction_per_topic: number;
+}
+
+export interface GroupActivityResponse {
+  group_id: number;
+  days: number;
+  range: { start: string; end: string };
+  summary: GroupActivitySummary;
+  by_month: Array<{ month: string; topics: number }>;
+  /** 周一到周日（长度 7） */
+  by_weekday: number[];
+  /** 0–23 点（长度 24） */
+  by_hour: number[];
+  top_authors: Array<{ user_id: number; name: string; topics: number; share: number }>;
+}
+
 export interface TopicImageStatus {
   topic_id: string;
   total: number;
@@ -835,6 +864,15 @@ class ApiClient {
   // 概览指纹：后端内存里的数据修订号 + 活跃任务数，不碰数据库
   async getOverviewRevision(options: RequestOptions = {}): Promise<OverviewRevision> {
     return this.request('/api/overview/revision', options);
+  }
+
+  // 群活跃度看板：本地库统计，不产生平台请求
+  async getGroupActivity(
+    groupId: number | string,
+    days: number = 90,
+    options: RequestOptions = {},
+  ): Promise<GroupActivityResponse> {
+    return this.request(`/api/groups/${groupId}/activity?days=${days}`, options);
   }
 
   // MCP 接入提示词

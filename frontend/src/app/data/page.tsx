@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Database } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import DataOperations from '@/components/DataOperations';
+import GroupActivityCard from '@/components/GroupActivityCard';
 import ProductShell from '@/components/ProductShell';
 import SearchIndexCard from '@/components/SearchIndexCard';
 import { apiClient, ExportProgress, Group } from '@/lib/api';
@@ -83,6 +84,8 @@ export default function DataPage() {
             <CardContent className="text-2xl font-semibold">{groups.length}</CardContent>
           </Card>
         </div>
+
+        <GroupActivityCard groups={groups} />
 
         <DataOperations groups={groups} onDataChanged={loadGroups} />
 

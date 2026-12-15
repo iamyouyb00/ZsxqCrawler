@@ -62,9 +62,8 @@ MODULES: dict[str, dict] = {
             "test_digest_and_must_read_columns.py",
             "test_columns_video_policy.py",
             "test_topic_search_fts.py",
-            "test_topic_csv_export.py",
         ],
-        "hint": "精华走 scope=digests，必看是本机标记；全文检索看 test_topic_search_fts.py，表格导出看 test_topic_csv_export.py",
+        "hint": "精华走 scope=digests，必看是本机标记；全文检索看 test_topic_search_fts.py",
     },
     "download": {
         "label": "文件下载与文件名安全",
@@ -111,8 +110,13 @@ MODULES: dict[str, dict] = {
     },
     "export": {
         "label": "导入导出",
-        "files": ["test_docx_export.py", "test_import_merge.py"],
-        "hint": "Markdown/PDF 行为不变是回归红线",
+        "files": ["test_docx_export.py", "test_import_merge.py", "test_topic_csv_export.py"],
+        "hint": "Markdown/PDF 行为不变是回归红线；表格导出看 test_topic_csv_export.py",
+    },
+    "stats": {
+        "label": "群统计与活跃度",
+        "files": ["test_group_activity.py"],
+        "hint": "活跃度看板全部来自本地库，不产生平台请求；窗口/月份/时段口径见用例",
     },
     "storage": {
         "label": "数据一致性与存储",
