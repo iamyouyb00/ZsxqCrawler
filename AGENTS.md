@@ -349,14 +349,20 @@
    `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`，Python 设
    `PYTHONIOENCODING=utf-8`，否则输出乱码会被误当成内容损坏。
 9. **`main.py` 拆分只按「自包含域」搬，不按文件行数搬**：一个域能搬走的前提是它只依赖
-   独立模块（`runtime_state` / `config_writer` / 各业务模块），不碰 main 的进程级单例。
-   已经搬走的：授权（`license_routes`）、设置（`settings_routes`）、图片文件缓存
-   （`cache_routes`）、MCP（`mcp_routes`）。搬走后 main 保留 `from .xxx_routes import router`
+   独立模块（`runtime_state` / `config_writer` / `archive_utils` / 各业务模块），不碰 main 的
+   进程级单例。已经搬走的：授权（`license_routes`，含 `require_export_license`）、设置
+   （`settings_routes`，含 `/api/settings/crawler|downloader` 共 9 个路由）、图片文件缓存
+   （`cache_routes`）、MCP（`mcp_routes`）、导出（`export_routes` 7 个路由 + `archive_utils`
+   清单/打包层 + `validators` 参数校验）。搬走后 main 保留 `from .xxx_routes import router`
    + `app.include_router(...)`，路由总数由 `static_check.py` 的接口面检查兜住（120 条，
    少一条就 FAIL），所以拆完必须跑它。
-   仍然卡在 main 里的两类：① 依赖爬虫单例的 `/api/settings/crawler`、`/api/settings/downloader`
-   （抽 `get_crawler()` 要连带账号探测与 Cookie 自愈）；② `/api/export/*`（依赖 6 个导出
-   helper，需先抽 `export_utils.py`，且导出是独立回归红线，要配合真实导出验证）。
+   **两处 main 侧能力用 `configure()` 注入，不要为此把整条链路搬走**：
+   `export_routes.configure(spawn_task=..., build_manifest=...)`（后台协程登记 + 出网清单）；
+   `settings_routes.configure(get_crawler_safe=...)`（常驻爬虫实例）。注入前调用会抛
+   `RuntimeError`，装配漏配不会静默跑到空实现。
+   仍然卡在 main 里的：抽 `get_crawler()` 本身要连带账号探测缓存与 Cookie 自愈
+   （`_account_detect_cache`、`_heal_config_cookie`、`get_primary_cookie`），属于独立一刀；
+   目前用注入规避，没有搬。
    拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么把
    依赖当作参数传入。
 
@@ -394,6 +400,10 @@
 | `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
 | `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
 | `backend/runtime_state.py` | 进程内任务/日志/SSE 状态容器与锁；新路由从这里 import，不要再加到 `main.py` |
+| `backend/archive_utils.py` | 归档包共用层：output 目录、zip 路径安全、群元信息合并（本地库/`group_meta.json`/平台账号）、`build_export_manifest`、`zip_directory_with_manifest`；账号侧元信息由调用方以 `account_meta_map` 注入，本模块不出网 |
+| `backend/export_routes.py` | 导出域 router（`/api/export/all`、`/all/start`、`/groups/start`、`/progress`、`/all/progress`、`/download`、`/all/download`）+ 后台导出任务；`spawn_task`/`build_manifest` 由 `configure()` 注入 |
+| `backend/validators.py` | 请求参数校验共用实现：`validate_group_id`、`validate_pagination` |
+| `backend/license_routes.py` | 授权域 `APIRouter`（6 个端点）+ `require_export_license()` 导出闸门；main 与 export_routes 都从这里取同一个依赖 |
 | `backend/config_writer.py` | `config.toml` 就地改字段（保留注释）：`upsert_toml_value`/`read_config_text`/`get_writable_config_path`；设置域与 main 共用 |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |

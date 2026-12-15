@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from .license_manager import (
     activate_license,
+    check_feature_access,
     deactivate_license,
     get_license_status,
     get_machine_code,
@@ -22,6 +23,21 @@ from .license_manager import (
 )
 
 router = APIRouter(prefix="/api/license", tags=["license"])
+
+
+def require_export_license() -> None:
+    """导出类接口的授权闸门。
+
+    试用到期或授权无效时返回 403。是否真的拦截由
+    `license_manager.enforcement_enabled()` 决定（打包版开启、源码运行关闭），
+    这样开发与自动化测试不受授权状态影响。
+
+    从 main.py 迁入授权域：main 与 export_routes 都从这里拿同一个依赖，
+    避免两份实现各自漂移。
+    """
+    decision = check_feature_access("export")
+    if not decision["allowed"]:
+        raise HTTPException(status_code=403, detail=decision["reason"])
 
 
 class LicenseActivateRequest(BaseModel):

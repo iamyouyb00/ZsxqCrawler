@@ -10,8 +10,10 @@
 ## [未发布]
 
 ### 变更
+- `backend/main.py` 第三刀拆分（11951 → 11087 行）：新增 `archive_utils.py`（归档包共用层：output 目录解析、zip 路径安全、群元信息合并、`build_export_manifest`、`zip_directory_with_manifest`；账号侧元信息由调用方以 `account_meta_map` 注入，模块本身不出网）、`export_routes.py`（`/api/export/*` 7 个路由 + 后台导出任务，`spawn_task`/`build_manifest` 由 `configure()` 注入）、`validators.py`（`validate_group_id`/`validate_pagination`）；`require_export_license()` 下沉到 `license_routes.py`，main 与 export_routes 共用同一依赖。同时把 `/api/settings/crawler`、`/api/settings/downloader` 共 4 个路由搬进 `settings_routes.py`，取爬虫实例的能力用 `configure(get_crawler_safe=...)` 注入。接口面总数不变（`static_check.py` 仍 120 条），mypy 基线保持 148。
+  真实数据回归：用群 `142525581452` 的真实库跑通 md（666 字符）/pdf（6010 字节、`%PDF` 头）/docx（37488 字节、PK 头）/zip（manifest `schema_version=2`、`topics_count=60`）
 - `backend/main.py` 第二刀拆分（12322 → 11951 行，`@app` 路由 125 → 116）：按「自包含域」搬出三个 `APIRouter` 与一个配置工具模块——`settings_routes.py`（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`）、`cache_routes.py`（`/api/cache/images/*`）、`mcp_routes.py`（`/api/mcp/prompt`、`/api/assets/mcp.svg`）、`config_writer.py`（`upsert_toml_value`/`read_config_text`/`get_writable_config_path`，设置域与 main 共用，main 保留旧名别名）。接口面总数不变（`static_check.py` 仍 120 条）。
-  仍然留在 main 的两类：依赖爬虫单例的 `/api/settings/crawler|downloader`（抽 `get_crawler()` 会牵动账号探测与 Cookie 自愈）、`/api/export/*`（依赖 6 个导出 helper，需先抽 `export_utils.py`，且导出是独立回归红线）。拆分约定见 `AGENTS.md` 第 2 节第 9 条
+  当时留在 main 的两类（依赖爬虫单例的 `/api/settings/crawler|downloader`、`/api/export/*`）已在第三刀用 `configure()` 注入解决。拆分约定见 `AGENTS.md` 第 2 节第 9 条
 
 ### 维护
 - 仓库文件整理：`scripts/打包指导.md` 移入 `docs/打包指导.md`（文档统一在 `docs/`，同步更新 `AGENTS.md` 1.5 与 `docs/开发指南.md` §8 的链接）；`QQ.jpg` 移入 `images/`，`images/_Image.png`、`images/QQ20250703-170055.png` 重命名为 `logo.png`、`cli.png` 并更新 `README.md` 引用；删除与 `assets/README.md` 内容重复的 `assets/.gitkeep`

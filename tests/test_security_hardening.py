@@ -287,11 +287,14 @@ def test_proxy_cache_cannot_bypass_url_validation(backend_main, monkeypatch):
 
 
 def test_export_reservation_is_atomic(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
-    backend_main.export_state.update({"status": "idle", "zip_path": None})
-    assert backend_main._reserve_export("all_output")
-    assert not backend_main._reserve_export("selected_groups", 1)
-    backend_main.export_state.update({"status": "idle", "zip_path": None})
+    # 导出域已搬到 backend/export_routes.py：预留与启动都直接测该模块。
+    from backend import export_routes
+
+    monkeypatch.setattr(export_routes, "_shutdown_event", threading.Event())
+    export_routes.export_state.update({"status": "idle", "zip_path": None})
+    assert export_routes._reserve_export("all_output")
+    assert not export_routes._reserve_export("selected_groups", 1)
+    export_routes.export_state.update({"status": "idle", "zip_path": None})
 
 
 def test_column_file_mismatch_removes_part_and_preserves_final(backend_main, tmp_path):
@@ -366,19 +369,21 @@ def test_worker_start_failure_marks_failed_and_releases_group(backend_main, monk
 
 
 def test_export_start_failure_rolls_back_reservation(backend_main, monkeypatch):
+    from backend import export_routes
+
     async def coroutine():
         return None
 
     pending = coroutine()
-    monkeypatch.setattr(backend_main, "_spawn_background_task", lambda _coroutine: False)
-    backend_main.export_state.update({"status": "running", "zip_path": None})
+    monkeypatch.setattr(export_routes, "_spawn_task", lambda _coroutine: False)
+    export_routes.export_state.update({"status": "running", "zip_path": None})
     try:
-        assert not backend_main._start_export_background(pending)
-        assert backend_main.export_state["status"] == "error"
-        assert backend_main.export_state["zip_path"] is None
+        assert not export_routes._start_export_background(pending)
+        assert export_routes.export_state["status"] == "error"
+        assert export_routes.export_state["zip_path"] is None
     finally:
         pending.close()
-        backend_main.export_state.update({"status": "idle", "zip_path": None})
+        export_routes.export_state.update({"status": "idle", "zip_path": None})
 
 
 def test_public_download_redirect_strips_cookies_cross_origin(backend_main, monkeypatch):

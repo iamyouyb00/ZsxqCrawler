@@ -6,7 +6,6 @@
 import os
 import sys
 import asyncio
-import base64
 import gc
 import ipaddress
 import shutil
@@ -63,10 +62,8 @@ if project_root not in sys.path:
 # 导入现有的业务逻辑模块
 from .zsxq_interactive_crawler import ZSXQInteractiveCrawler, load_config
 from .crawl_pacing import (
-    CRAWL_SETTING_DEFAULTS,
     CrawlPacer,
     load_crawl_settings,
-    parse_crawl_settings,
 )
 from . import request_gate
 from .runtime_settings import (
@@ -103,8 +100,10 @@ from .runtime_state import (
     _shutdown_event,
     _task_worker_events,
     current_tasks,
-    export_state,
-    export_state_lock,
+    # export_state / export_state_lock 由 export_routes 使用；main 保留同名引用是
+    # 对外兼容面（测试与外部读 backend.main.export_state 拿的就是同一个 dict）。
+    export_state,  # noqa: F401
+    export_state_lock,  # noqa: F401
     file_downloader_instances,
     import_progress,
     import_progress_lock,
@@ -119,11 +118,27 @@ from .runtime_state import (
 )
 
 # 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
+# set_export_state 已随导出域搬到 export_routes，这里不再保留别名。
 from .runtime_state import (  # noqa: E402
     bump_data_revision,
     get_data_revision,
-    set_export_state as _set_export_state,
     set_import_progress as _set_import_progress,
+)
+# 归档包（导出/导入）共用工具层在 backend/archive_utils.py：路径安全、群元信息合并、
+# manifest 组装与 zip 打包。main 内保留原名别名，调用点不变。
+from . import archive_utils  # noqa: E402
+from .archive_utils import (  # noqa: E402
+    account_group_to_meta as _account_group_to_meta,
+    apply_local_package_counts as _apply_local_package_counts,
+    get_directory_size as _get_directory_size,
+    get_output_dir as _get_output_dir,
+    is_ignored_export_import_path as _is_ignored_export_import_path,
+    is_safe_zip_path as _is_safe_zip_path,
+    load_group_meta_from_db as _load_group_meta_from_db,
+    merge_group_statistics as _merge_group_statistics,
+    normalize_group_statistics as _normalize_group_statistics,
+    safe_zip_join as _safe_zip_join,
+    zip_directory_with_manifest as _zip_directory_with_manifest,
 )
 # 使用SQL账号管理器
 from .accounts_sql_manager import get_accounts_sql_manager
@@ -173,7 +188,6 @@ from .config_writer import (
     read_config_text as _read_config_text,
     upsert_toml_value as _upsert_toml_value,
 )
-from .license_manager import check_feature_access
 from .schedule_manager import (
     ScheduleManager,
     ScheduleSettings,
@@ -245,14 +259,20 @@ app = FastAPI(
 )
 
 from .cache_routes import router as cache_router  # noqa: E402
-from .license_routes import router as license_router  # noqa: E402
+from .license_routes import require_export_license, router as license_router  # noqa: E402
+from . import export_routes  # noqa: E402
 from .mcp_routes import router as mcp_router  # noqa: E402
 from .settings_routes import router as settings_router  # noqa: E402
+from . import settings_routes as settings_routes_module  # noqa: E402
+from .validators import validate_group_id, validate_pagination  # noqa: E402
 
 app.include_router(cache_router)
 app.include_router(license_router)
 app.include_router(mcp_router)
 app.include_router(settings_router)
+# 导出域路由在 export_routes；它需要的两处 main 侧能力（后台协程登记、出网清单）
+# 在 _build_export_manifest 定义之后通过 configure 注入，见该函数处的说明。
+app.include_router(export_routes.router)
 
 # Electron 启动时通过环境变量注入随机令牌；直接运行后端未设置令牌时保持兼容。
 API_TOKEN = os.getenv("ZSXQ_API_TOKEN", "").strip()
@@ -327,18 +347,6 @@ async def log_http_requests(request: Request, call_next):
         client_host,
     )
     return response
-
-
-def require_export_license() -> None:
-    """导出类接口的授权闸门。
-
-    试用到期或授权无效时返回 403。是否真的拦截由
-    `license_manager.enforcement_enabled()` 决定（打包版开启、源码运行关闭），
-    这样开发与自动化测试不受授权状态影响。
-    """
-    decision = check_feature_access("export")
-    if not decision["allowed"]:
-        raise HTTPException(status_code=403, detail=decision["reason"])
 
 
 # 全局变量存储爬虫实例和任务状态
@@ -726,6 +734,11 @@ def get_crawler_safe() -> Optional[ZSXQInteractiveCrawler]:
     except HTTPException:
         return None
 
+
+# 装配设置域：/api/settings/crawler|downloader 要读写常驻爬虫实例，
+# 取实例的能力按依赖注入交给 settings_routes（它不反向 import main）。
+settings_routes_module.configure(get_crawler_safe=get_crawler_safe)
+
 def _cookie_looks_valid(cookie: Optional[str]) -> bool:
     """粗判一段文本是否像「真 Cookie」。
 
@@ -781,22 +794,6 @@ def get_primary_cookie() -> Optional[str]:
 def is_configured() -> bool:
     """检查是否已配置至少一个可用的认证Cookie（账号管理或config.toml 均可）"""
     return get_primary_cookie() is not None
-
-def validate_group_id(group_id: str) -> str:
-    """统一校验群组 ID，避免路径穿越和无效数据库请求。"""
-    normalized = str(group_id)
-    if not normalized or not normalized.isascii() or not normalized.isdigit():
-        raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
-    return normalized
-
-
-def validate_pagination(page: int, per_page: int, max_per_page: int = 200) -> Tuple[int, int]:
-    if page < 1 or page > 1_000_000:
-        raise HTTPException(status_code=400, detail="页码超出有效范围")
-    if per_page < 1 or per_page > max_per_page:
-        raise HTTPException(status_code=400, detail=f"每页数量必须在 1 到 {max_per_page} 之间")
-    return page, per_page
-
 
 def create_task(
     task_type: str,
@@ -1736,17 +1733,6 @@ async def _shutdown_runtime() -> None:
     _background_asyncio_task_ids.clear()
 
 
-def _get_output_dir() -> str:
-    if os.path.isabs(LOCAL_OUTPUT_DIR):
-        return LOCAL_OUTPUT_DIR
-    # 使用打包路径适配器获取输出目录
-    try:
-        from .packaged_path import get_output_dir
-        return get_output_dir()
-    except ImportError:
-        return os.path.join(project_root, LOCAL_OUTPUT_DIR)
-
-
 def _open_local_topics_db(group_id: str, readonly: bool = False) -> ZSXQDatabase:
     path_manager = get_db_path_manager()
     db_path = path_manager.get_topics_db_path(str(group_id))
@@ -1763,57 +1749,6 @@ def _open_local_files_db(group_id: str) -> ZSXQFileDatabase:
     if not os.path.exists(db_path):
         raise HTTPException(status_code=404, detail=f"群组 {group_id} 本地文件数据库不存在")
     return ZSXQFileDatabase(db_path)
-
-
-def _is_safe_zip_path(path: str) -> bool:
-    normalized = path.replace("\\", "/")
-    if not normalized or normalized.startswith("/"):
-        return False
-    drive, _ = os.path.splitdrive(normalized)
-    if drive:
-        return False
-    parts = [part for part in normalized.split("/") if part]
-    return bool(parts) and all(part not in {".", ".."} for part in parts)
-
-
-def _safe_zip_join(base_dir: str, archive_path: str) -> str:
-    if not _is_safe_zip_path(archive_path):
-        raise HTTPException(status_code=400, detail=f"压缩包包含非法路径: {archive_path}")
-    target = os.path.abspath(os.path.join(base_dir, *archive_path.replace("\\", "/").split("/")))
-    base_abs = os.path.abspath(base_dir)
-    if target != base_abs and not target.startswith(base_abs + os.sep):
-        raise HTTPException(status_code=400, detail=f"压缩包路径越界: {archive_path}")
-    return target
-
-
-def _is_ignored_export_import_path(path: str) -> bool:
-    normalized = path.replace("\\", "/").strip("/")
-    filename = posixpath.basename(normalized)
-    if not filename:
-        return False
-    if filename.endswith(("-wal", "-shm")):
-        return True
-    if filename in {"zsxq_config.db", "zsxq_config.db-wal", "zsxq_config.db-shm"}:
-        return True
-    return False
-
-
-def _get_directory_size(path: str) -> int:
-    total = 0
-    if not os.path.exists(path):
-        return total
-    for root, _, files in os.walk(path):
-        for filename in files:
-            file_path = os.path.join(root, filename)
-            rel_path = os.path.relpath(file_path, path).replace("\\", "/")
-            if _is_ignored_export_import_path(rel_path):
-                continue
-            try:
-                if os.path.isfile(file_path):
-                    total += os.path.getsize(file_path)
-            except OSError:
-                continue
-    return total
 
 
 def _get_existing_group_dirs(group_id: str) -> List[str]:
@@ -1840,262 +1775,6 @@ def _get_existing_group_dirs(group_id: str) -> List[str]:
 def _get_group_storage_size(group_id: str) -> int:
     """统计单个社群本地占用大小，包含数据库、下载文件、图片缓存与专栏资源。"""
     return sum(_get_directory_size(path) for path in _get_existing_group_dirs(group_id))
-
-
-def _load_group_meta_from_file(group_dir: str) -> Dict[str, Any]:
-    meta_path = os.path.join(group_dir, "group_meta.json")
-    if not os.path.exists(meta_path):
-        return {}
-    try:
-        with open(meta_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
-
-
-def _safe_int_value(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except Exception:
-        return 0
-
-
-def _normalize_group_statistics(statistics: Any, *, topics_count: Optional[int] = None,
-                                users_count: Optional[int] = None,
-                                files_count: Optional[int] = None) -> Dict[str, Any]:
-    normalized: Dict[str, Any] = dict(statistics) if isinstance(statistics, dict) else {}
-    members = normalized.get("members") if isinstance(normalized.get("members"), dict) else {}
-    topics = normalized.get("topics") if isinstance(normalized.get("topics"), dict) else {}
-    files = normalized.get("files") if isinstance(normalized.get("files"), dict) else {}
-
-    member_count = members.get("count", normalized.get("members_count"))
-    topic_count = topics.get("topics_count", normalized.get("topics_count"))
-    answer_count = topics.get("answers_count", normalized.get("answers_count"))
-    digest_count = topics.get("digests_count", normalized.get("digests_count"))
-    file_count = files.get("count", normalized.get("files_count"))
-
-    if topics_count is not None and not topic_count:
-        topic_count = topics_count
-    if users_count is not None and not member_count:
-        member_count = users_count
-    if files_count is not None and not file_count:
-        file_count = files_count
-
-    normalized["members"] = {
-        **members,
-        "count": _safe_int_value(member_count),
-    }
-    normalized["topics"] = {
-        **topics,
-        "topics_count": _safe_int_value(topic_count),
-        "answers_count": _safe_int_value(answer_count),
-        "digests_count": _safe_int_value(digest_count),
-    }
-    normalized["files"] = {
-        **files,
-        "count": _safe_int_value(file_count),
-    }
-    normalized["members_count"] = normalized["members"]["count"]
-    normalized["topics_count"] = normalized["topics"]["topics_count"]
-    normalized["files_count"] = normalized["files"]["count"]
-    return normalized
-
-
-def _merge_group_statistics(*statistics_sources: Any) -> Dict[str, Any]:
-    """合并多来源统计，保留每个字段里可信的最大非零值。"""
-    merged = _normalize_group_statistics({})
-    for source in statistics_sources:
-        if not isinstance(source, dict):
-            continue
-        normalized = _normalize_group_statistics(source)
-        merged["members"]["count"] = max(
-            _safe_int_value(merged.get("members", {}).get("count")),
-            _safe_int_value(normalized.get("members", {}).get("count")),
-        )
-        merged["topics"]["topics_count"] = max(
-            _safe_int_value(merged.get("topics", {}).get("topics_count")),
-            _safe_int_value(normalized.get("topics", {}).get("topics_count")),
-        )
-        merged["topics"]["answers_count"] = max(
-            _safe_int_value(merged.get("topics", {}).get("answers_count")),
-            _safe_int_value(normalized.get("topics", {}).get("answers_count")),
-        )
-        merged["topics"]["digests_count"] = max(
-            _safe_int_value(merged.get("topics", {}).get("digests_count")),
-            _safe_int_value(normalized.get("topics", {}).get("digests_count")),
-        )
-        merged["files"]["count"] = max(
-            _safe_int_value(merged.get("files", {}).get("count")),
-            _safe_int_value(normalized.get("files", {}).get("count")),
-        )
-
-    merged["members_count"] = merged["members"]["count"]
-    merged["topics_count"] = merged["topics"]["topics_count"]
-    merged["files_count"] = merged["files"]["count"]
-    return merged
-
-
-def _apply_local_package_counts(statistics: Any, local_statistics: Any) -> Dict[str, Any]:
-    """
-    导入/导出包中的话题数、文件数应代表包内本地数据库的真实数据量；
-    成员数仍优先使用官方/元数据中的社群成员数，本地库仅作为兜底。
-    """
-    combined = _merge_group_statistics(statistics)
-    local = _normalize_group_statistics(local_statistics or {})
-    local_topics_count = _safe_int_value(local.get("topics", {}).get("topics_count"))
-    local_files_count = _safe_int_value(local.get("files", {}).get("count"))
-    local_members_count = _safe_int_value(local.get("members", {}).get("count"))
-
-    if local_topics_count > 0:
-        combined["topics"]["topics_count"] = local_topics_count
-    if local_files_count > 0:
-        combined["files"]["count"] = local_files_count
-    if not _safe_int_value(combined.get("members", {}).get("count")) and local_members_count > 0:
-        combined["members"]["count"] = local_members_count
-
-    combined["members_count"] = combined["members"]["count"]
-    combined["topics_count"] = combined["topics"]["topics_count"]
-    combined["files_count"] = combined["files"]["count"]
-    return combined
-
-
-def _sqlite_count(cursor: sqlite3.Cursor, query: str, params: tuple = ()) -> int:
-    try:
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-        return _safe_int_value(row[0] if row else 0)
-    except Exception:
-        return 0
-
-
-def _merge_group_meta(base: Dict[str, Any], extra: Dict[str, Any], *, override: bool = False) -> Dict[str, Any]:
-    if not isinstance(extra, dict):
-        return base
-    for key, value in extra.items():
-        if value in (None, "", {}, []):
-            continue
-        if override or base.get(key) in (None, "", {}, []):
-            base[key] = value
-    return base
-
-
-def _load_group_meta_from_db(group_id: str, group_dir: str) -> Dict[str, Any]:
-    topics_db = os.path.join(group_dir, f"zsxq_topics_{group_id}.db")
-    files_db = os.path.join(group_dir, f"zsxq_files_{group_id}.db")
-    meta: Dict[str, Any] = {}
-    topics_count = 0
-    users_count = 0
-    files_count = 0
-    topic_files_count = 0
-    answers_count = 0
-    digests_count = 0
-    conn = None
-    if os.path.exists(topics_db):
-        try:
-            conn = sqlite3.connect(topics_db)
-            cursor = conn.cursor()
-            try:
-                cursor.execute("SELECT name, type, background_url FROM groups WHERE CAST(group_id AS TEXT) = ? LIMIT 1", (str(group_id),))
-                row = cursor.fetchone()
-                if row:
-                    meta.update({
-                        "name": row[0],
-                        "type": row[1],
-                        "background_url": row[2],
-                    })
-            except Exception:
-                pass
-
-            topics_count = _sqlite_count(
-                cursor,
-                "SELECT COUNT(*) FROM topics WHERE CAST(group_id AS TEXT) = ?",
-                (str(group_id),),
-            )
-            if topics_count == 0:
-                topics_count = _sqlite_count(cursor, "SELECT COUNT(*) FROM topics")
-
-            users_count = _sqlite_count(
-                cursor,
-                """
-                SELECT COUNT(DISTINCT t.owner_user_id)
-                FROM talks t
-                JOIN topics tp ON t.topic_id = tp.topic_id
-                WHERE CAST(tp.group_id AS TEXT) = ?
-                """,
-                (str(group_id),),
-            )
-            if users_count == 0:
-                users_count = _sqlite_count(cursor, "SELECT COUNT(DISTINCT owner_user_id) FROM talks")
-
-            answers_count = _sqlite_count(
-                cursor,
-                "SELECT COUNT(*) FROM topics WHERE CAST(group_id AS TEXT) = ? AND answered = 1",
-                (str(group_id),),
-            )
-            digests_count = _sqlite_count(
-                cursor,
-                "SELECT COUNT(*) FROM topics WHERE CAST(group_id AS TEXT) = ? AND digested = 1",
-                (str(group_id),),
-            )
-            topic_files_count = _sqlite_count(cursor, "SELECT COUNT(*) FROM topic_files")
-        except Exception:
-            pass
-        finally:
-            if conn:
-                conn.close()
-    if os.path.exists(files_db):
-        fconn = None
-        try:
-            fconn = sqlite3.connect(files_db)
-            fcursor = fconn.cursor()
-            fcursor.execute("SELECT COUNT(*) FROM files")
-            files_count = fcursor.fetchone()[0] or 0
-        except Exception:
-            files_count = 0
-        finally:
-            if fconn:
-                fconn.close()
-    if files_count == 0 and topic_files_count > 0:
-        files_count = topic_files_count
-    meta["statistics"] = _normalize_group_statistics(
-        {
-            "topics": {
-                "topics_count": topics_count,
-                "answers_count": answers_count,
-                "digests_count": digests_count,
-            }
-        },
-        topics_count=topics_count,
-        users_count=users_count,
-        files_count=files_count,
-    )
-    return meta
-
-
-def _account_group_to_meta(group: Dict[str, Any]) -> Dict[str, Any]:
-    user_specific = group.get("user_specific", {}) or {}
-    validity = user_specific.get("validity", {}) or {}
-    trial = user_specific.get("trial", {}) or {}
-    actual_expiry_time = trial.get("end_time") or validity.get("end_time")
-    return {
-        "group_id": group.get("group_id"),
-        "name": group.get("name", ""),
-        "type": group.get("type", ""),
-        "background_url": group.get("background_url", ""),
-        "owner": group.get("owner", {}) or {},
-        "statistics": _normalize_group_statistics(group.get("statistics", {}) or {}),
-        "description": group.get("description", ""),
-        "create_time": group.get("create_time"),
-        "subscription_time": validity.get("begin_time"),
-        "expiry_time": actual_expiry_time,
-        "join_time": user_specific.get("join_time"),
-        "last_active_time": user_specific.get("last_active_time"),
-        "status": group.get("status"),
-        "is_trial": bool(trial.get("end_time")),
-        "trial_end_time": trial.get("end_time"),
-        "membership_end_time": validity.get("end_time"),
-    }
 
 
 def _load_account_groups_meta_map() -> Dict[str, Dict[str, Any]]:
@@ -2128,191 +1807,25 @@ def _load_account_groups_meta_map() -> Dict[str, Dict[str, Any]]:
     return result
 
 
-def _build_image_data_url(image_path: str) -> str:
-    try:
-        if not image_path or not os.path.exists(image_path):
-            return ""
-        if os.path.getsize(image_path) > 3 * 1024 * 1024:
-            return ""
-        content_type = mimetypes.guess_type(image_path)[0] or "image/jpeg"
-        with open(image_path, "rb") as f:
-            encoded = base64.b64encode(f.read()).decode("ascii")
-        return f"data:{content_type};base64,{encoded}"
-    except Exception:
-        return ""
-
-
-def _get_group_cover_image_data_url(group_dir: str, cover_url: str) -> str:
-    if not cover_url:
-        return ""
-    try:
-        cache_manager = image_cache_module.ImageCacheManager(os.path.join(group_dir, "images"))
-        success, path, _ = cache_manager.download_and_cache(cover_url, timeout=8)
-        if success and path:
-            return _build_image_data_url(str(path))
-    except Exception:
-        return ""
-    return ""
-
-
-def _build_group_manifest_entry(group_id: str, group_dir: str,
-                                account_meta: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    db_meta = _load_group_meta_from_db(group_id, group_dir)
-    file_meta = _load_group_meta_from_file(group_dir)
-    meta: Dict[str, Any] = {}
-    _merge_group_meta(meta, db_meta, override=True)
-    _merge_group_meta(meta, file_meta, override=True)
-    _merge_group_meta(meta, account_meta or {}, override=False)
-
-    meta_statistics = _merge_group_statistics(
-        file_meta.get("statistics") if isinstance(file_meta, dict) else {},
-        account_meta.get("statistics") if isinstance(account_meta, dict) else {},
-    )
-    statistics = _apply_local_package_counts(meta_statistics, db_meta.get("statistics") or {})
-    background_url = meta.get("background_url") or meta.get("cover_url") or ""
-    owner = meta.get("owner") or {}
-    topics_count = statistics.get("topics", {}).get("topics_count", 0)
-    members_count = statistics.get("members", {}).get("count", 0)
-    files_count = statistics.get("files", {}).get("count", 0)
-    return {
-        "group_id": str(group_id),
-        "name": meta.get("name") or f"本地群（{group_id}）",
-        "type": meta.get("type") or "local",
-        "background_url": background_url,
-        "cover_url": background_url,
-        "cover_image_data_url": _get_group_cover_image_data_url(group_dir, background_url),
-        "owner": owner,
-        "statistics": statistics,
-        "members_count": members_count,
-        "topics_count": topics_count,
-        "files_count": files_count,
-        "description": meta.get("description") or "",
-        "create_time": meta.get("create_time"),
-        "subscription_time": meta.get("subscription_time"),
-        "join_time": meta.get("join_time"),
-        "expiry_time": meta.get("expiry_time"),
-        "last_active_time": meta.get("last_active_time"),
-        "status": meta.get("status"),
-        "is_trial": meta.get("is_trial", False),
-        "trial_end_time": meta.get("trial_end_time"),
-        "membership_end_time": meta.get("membership_end_time"),
-        "directory": os.path.basename(group_dir),
-        "size_bytes": _get_directory_size(group_dir),
-    }
-
-
-def _find_group_dirs_under_output(output_dir: str) -> List[Dict[str, str]]:
-    results: List[Dict[str, str]] = []
-    candidates = [
-        output_dir,
-        os.path.join(output_dir, "databases"),
-    ]
-    seen = set()
-    for base in candidates:
-        if not os.path.isdir(base):
-            continue
-        for item in os.listdir(base):
-            item_path = os.path.join(base, item)
-            if item.isdigit() and os.path.isdir(item_path):
-                abs_path = os.path.abspath(item_path)
-                if abs_path in seen:
-                    continue
-                seen.add(abs_path)
-                results.append({"group_id": item, "path": item_path})
-    return results
-
-
 def _build_export_manifest(export_type: str, source_path: str, archive_root: str,
                            groups: List[Dict[str, str]],
                            data_size_bytes: Optional[int] = None) -> Dict[str, Any]:
-    exported_at = datetime.now().astimezone().isoformat(timespec="seconds")
-    account_meta_map = _load_account_groups_meta_map()
-    group_entries = [
-        _build_group_manifest_entry(item["group_id"], item["path"], account_meta_map.get(str(item["group_id"])))
-        for item in sorted(groups, key=lambda x: x["group_id"])
-    ]
-    return {
-        "manifest_version": 1,
-        "schema_version": import_merge_module.CURRENT_SCHEMA_VERSION,
-        "app": "ZsxqCrawler",
-        "export_type": export_type,
-        "exported_at": exported_at,
-        "source_root": archive_root,
-        "compression": "internal:zipfile:ZIP_DEFLATED",
-        "data_size_bytes": (
-            int(data_size_bytes) if data_size_bytes is not None else _get_directory_size(source_path)
-        ),
-        "groups_count": len(group_entries),
-        "groups": group_entries,
-    }
+    """导出清单：账号侧元信息（成员数、试用期）要出网，由 main 取好后注入 archive_utils。"""
+    return archive_utils.build_export_manifest(
+        export_type,
+        source_path,
+        archive_root,
+        groups,
+        data_size_bytes,
+        account_meta_map=_load_account_groups_meta_map(),
+    )
 
 
-def _zip_directory_with_manifest(
-    source_path: str,
-    archive_root: str,
-    manifest: Dict[str, Any],
-    progress_callback=None,
-    allowed_dirs: Optional[List[str]] = None,
-) -> str:
-    temp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
-    temp_path = temp.name
-    temp.close()
-    source_abs = os.path.abspath(source_path)
-    allowed_abs = [os.path.abspath(item) for item in (allowed_dirs or [])]
-
-    def is_allowed(path: str, allow_ancestors: bool = False) -> bool:
-        if not allowed_abs:
-            return True
-        candidate = os.path.abspath(path)
-        if any(
-            candidate == item or candidate.startswith(item + os.path.sep)
-            for item in allowed_abs
-        ):
-            return True
-        # 目录剪枝时需要保留目标目录的祖先，否则 os.walk 无法递归进入目标目录。
-        if allow_ancestors:
-            return any(
-                item == candidate or item.startswith(candidate + os.path.sep)
-                for item in allowed_abs
-            )
-        return False
-
-    total_files = 0
-    for root, _dirs, files in os.walk(source_abs):
-        for filename in files:
-            file_path = os.path.join(root, filename)
-            if not is_allowed(file_path):
-                continue
-            rel_file = os.path.relpath(file_path, source_abs).replace("\\", "/")
-            if not _is_ignored_export_import_path(posixpath.join(archive_root, rel_file)):
-                total_files += 1
-
-    processed = 0
-    with zipfile.ZipFile(temp_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-        for root, dirs, files in os.walk(source_abs):
-            if allowed_abs:
-                dirs[:] = [item for item in dirs if is_allowed(os.path.join(root, item), allow_ancestors=True)]
-            dirs.sort()
-            files.sort()
-            rel_dir = os.path.relpath(root, source_abs)
-            zip_dir = archive_root if rel_dir == "." else posixpath.join(archive_root, rel_dir.replace("\\", "/"))
-            visible_files = [item for item in files if is_allowed(os.path.join(root, item))]
-            if not visible_files and not dirs and (not allowed_abs or is_allowed(root)):
-                zf.writestr(zip_dir.rstrip("/") + "/", "")
-            for filename in visible_files:
-                file_path = os.path.join(root, filename)
-                rel_file = os.path.relpath(file_path, source_abs).replace("\\", "/")
-                zip_name = posixpath.join(archive_root, rel_file)
-                if _is_ignored_export_import_path(zip_name):
-                    continue
-                zf.write(file_path, zip_name)
-                processed += 1
-                if progress_callback and processed % 5 == 0:
-                    progress_callback(processed, total_files)
-    if progress_callback:
-        progress_callback(processed, total_files)
-    return temp_path
+# 装配导出域：清单要出网、后台协程要登记进 main 的任务集合，这两项只能由 main 提供。
+export_routes.configure(
+    spawn_task=_spawn_background_task,
+    build_manifest=_build_export_manifest,
+)
 
 
 def _find_group_db_entry(zip_entries: List[str], group_id: str, db_kind: str) -> Optional[str]:
@@ -2875,9 +2388,6 @@ async def shutdown_api(request: Request):
 # MCP 图标与接入提示词已移到 backend/mcp_routes.py（只依赖 packaged_path）。
 
 
-@app.get("/api/groups/{group_id}/export", dependencies=[Depends(require_export_license)])
-
-
 # MCP 提示词模板已移到 backend/mcp_routes.py 的 build_mcp_install_prompt()。
 
 
@@ -2919,214 +2429,9 @@ async def export_group_folder(group_id: str):
         raise HTTPException(status_code=500, detail=f"导出社群文件夹失败: {str(e)}")
 
 
-@app.get("/api/export/all", dependencies=[Depends(require_export_license)])
-async def export_all_output_folder():
-    try:
-        output_dir = _get_output_dir()
-        if not os.path.isdir(output_dir):
-            raise HTTPException(status_code=404, detail="output 文件夹不存在")
-
-        archive_root = os.path.relpath(output_dir, data_dir).replace("\\", "/")
-        if not _is_safe_zip_path(archive_root) or archive_root.startswith(".."):
-            archive_root = "output"
-        groups = _find_group_dirs_under_output(output_dir)
-        manifest = _build_export_manifest("all_output", output_dir, archive_root, groups)
-        zip_path = await asyncio.to_thread(_zip_directory_with_manifest, output_dir, archive_root, manifest)
-        filename = f"zsxq_output_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-        return FileResponse(
-            zip_path,
-            media_type="application/zip",
-            filename=filename,
-            background=BackgroundTask(lambda: os.path.exists(zip_path) and os.remove(zip_path)),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"导出全部 output 失败: {str(e)}")
 
 
-async def _run_export_task(group_ids: Optional[List[str]] = None, mode: str = "all_output") -> None:
-    def report(processed: int, total: int) -> None:
-        percent = 5 + int(90 * processed / max(total, 1))
-        _set_export_state(
-            status="running",
-            percent=percent,
-            phase="压缩文件",
-            current=processed,
-            total=total,
-            message=f"已压缩 {processed}/{total} 个文件",
-        )
 
-    try:
-        _set_export_state(
-            status="running", percent=2, phase="准备导出", current=0, total=0,
-            message="正在生成导出清单", error=None, zip_path=None, mode=mode,
-        )
-        output_dir = _get_output_dir()
-        if not os.path.isdir(output_dir):
-            raise RuntimeError("output 文件夹不存在")
-        archive_root = os.path.relpath(output_dir, data_dir).replace("\\", "/")
-        if not _is_safe_zip_path(archive_root) or archive_root.startswith(".."):
-            archive_root = "output"
-
-        all_groups = _find_group_dirs_under_output(output_dir)
-        if group_ids is None:
-            groups = all_groups
-            allowed_dirs = None
-        else:
-            requested = {str(item) for item in group_ids}
-            groups = [item for item in all_groups if str(item["group_id"]) in requested]
-            allowed_dirs = [item["path"] for item in groups]
-            selected_size = sum(_get_directory_size(item["path"]) for item in groups)
-        if not groups:
-            raise RuntimeError("所选社群没有可导出的本地数据")
-
-        data_size = None if group_ids is None else selected_size
-        manifest = _build_export_manifest(mode, output_dir, archive_root, groups, data_size)
-        _set_export_state(percent=5, phase="生成清单", message=f"共 {len(groups)} 个社群")
-        zip_path = await asyncio.to_thread(
-            _zip_directory_with_manifest,
-            output_dir,
-            archive_root,
-            manifest,
-            report,
-            allowed_dirs,
-        )
-        prefix = "zsxq_groups" if group_ids is not None else "zsxq_output"
-        filename = f"{prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-        _set_export_state(
-            status="ready",
-            percent=100,
-            phase="导出完成",
-            current=0,
-            total=0,
-            message="导出包已生成，正在下载",
-            filename=filename,
-            zip_path=zip_path,
-            error=None,
-        )
-    except Exception as exc:
-        _set_export_state(
-            status="error",
-            phase="导出失败",
-            message=str(exc),
-            error=str(exc),
-            zip_path=None,
-        )
-
-
-def _reserve_export(mode: str, total: int = 0) -> bool:
-    """原子预留导出任务；False 表示已有运行中或待下载任务。"""
-    with export_state_lock:
-        if _shutdown_event.is_set():
-            raise HTTPException(status_code=503, detail="服务正在关闭，无法启动导出")
-        if export_state["status"] == "running" or (
-            export_state["status"] == "ready" and export_state.get("zip_path")
-        ):
-            return False
-        export_state.update({
-            "status": "running", "mode": mode, "percent": 0, "phase": "准备导出",
-            "current": 0, "total": total, "message": "任务已启动", "error": None, "zip_path": None,
-        })
-        return True
-
-
-def _start_export_background(coroutine) -> bool:
-    """启动导出协程；失败时回滚预留状态，避免永久停留在 running。"""
-    try:
-        if _spawn_background_task(coroutine):
-            return True
-    except Exception as exc:
-        log_error(f"导出任务启动失败: {exc}", exception=exc)
-    _set_export_state(
-        status="error", phase="导出失败", message="导出任务启动失败",
-        error="导出任务启动失败", zip_path=None,
-    )
-    return False
-
-
-@app.post("/api/export/all/start", dependencies=[Depends(require_export_license)])
-def start_all_export():
-    """启动后台全量导出任务，立即返回。"""
-    if not _reserve_export("all_output"):
-        with export_state_lock:
-            return {"started": False, "status": export_state["status"], "filename": export_state.get("filename")}
-    if not _start_export_background(_run_export_task(None, "all_output")):
-        raise HTTPException(status_code=503, detail="导出任务启动失败")
-    return {"started": True, "status": "running"}
-
-
-@app.post("/api/export/groups/start", dependencies=[Depends(require_export_license)])
-async def start_groups_export(request: Request):
-    """启动所选社群导出任务，立即返回。"""
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="请求体必须是 JSON")
-    if not isinstance(body, dict):
-        raise HTTPException(status_code=400, detail="请求体必须是 JSON 对象")
-    group_ids = body.get("group_ids")
-    if not isinstance(group_ids, list) or not group_ids:
-        raise HTTPException(status_code=400, detail="请至少选择一个社群")
-    try:
-        normalized = [validate_group_id(item) for item in group_ids]
-    except HTTPException:
-        raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
-    normalized = list(dict.fromkeys(normalized))
-    if not _reserve_export("selected_groups", len(normalized)):
-        with export_state_lock:
-            return {"started": False, "status": export_state["status"], "filename": export_state.get("filename")}
-    if not _start_export_background(_run_export_task(normalized, "selected_groups")):
-        raise HTTPException(status_code=503, detail="导出任务启动失败")
-    return {"started": True, "status": "running", "groups_count": len(normalized)}
-
-
-@app.get("/api/export/progress")
-def get_export_progress():
-    with export_state_lock:
-        data = dict(export_state)
-    data.pop("zip_path", None)
-    return data
-
-
-@app.get("/api/export/all/progress")
-def get_all_export_progress():
-    with export_state_lock:
-        data = dict(export_state)
-    data.pop("zip_path", None)
-    return data
-
-
-@app.get("/api/export/download", dependencies=[Depends(require_export_license)])
-@app.get("/api/export/all/download", dependencies=[Depends(require_export_license)])
-def download_all_export():
-    with export_state_lock:
-        zip_path = export_state.get("zip_path")
-        filename = export_state.get("filename") or "zsxq_output.zip"
-    if not zip_path or not os.path.exists(zip_path):
-        raise HTTPException(status_code=404, detail="导出包尚未生成或已失效")
-
-    def cleanup() -> None:
-        should_remove = False
-        with export_state_lock:
-            if export_state.get("zip_path") == zip_path:
-                export_state.update({
-                    "status": "idle", "mode": "", "percent": 0, "phase": "", "message": "",
-                    "filename": "", "zip_path": None, "error": None,
-                })
-                should_remove = True
-        if should_remove:
-            try:
-                os.remove(zip_path)
-            except OSError:
-                pass
-
-    return FileResponse(
-        zip_path,
-        media_type="application/zip",
-        filename=filename,
-        background=BackgroundTask(cleanup),
-    )
 
 
 @app.post("/api/import/preview")
@@ -8932,7 +8237,6 @@ def get_local_video(group_id: str, video_path: str):
 
 
 # 与 backend/crawl_pacing.py 共用同一份默认值，避免面板与实际节奏不一致
-_DEFAULT_CRAWL_SETTINGS = dict(CRAWL_SETTING_DEFAULTS)
 
 # 采集/后台刷新设置的路由与字段中文名已移到 backend/settings_routes.py。
 
@@ -9857,174 +9161,6 @@ async def proxy_image_legacy(url: str, group_id: str = None):
     return await proxy_image(url, group_id)
 
 # 设置相关API路由
-@app.get("/api/settings/crawler")
-def get_crawler_settings():
-    """获取爬虫设置"""
-    try:
-        crawler = get_crawler_safe()
-        if not crawler:
-            return {
-                "min_delay": 2.0,
-                "max_delay": 5.0,
-                "long_delay_interval": 15,
-                "timestamp_offset_ms": 1,
-                "debug_mode": False
-            }
-
-        return {
-            "min_delay": crawler.min_delay,
-            "max_delay": crawler.max_delay,
-            "long_delay_interval": crawler.long_delay_interval,
-            "timestamp_offset_ms": crawler.timestamp_offset_ms,
-            "debug_mode": crawler.debug_mode
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取爬虫设置失败: {str(e)}")
-
-class CrawlerSettingsRequest(BaseModel):
-    min_delay: float = Field(default=2.0, ge=0.5, le=10.0)
-    max_delay: float = Field(default=5.0, ge=1.0, le=20.0)
-    long_delay_interval: int = Field(default=15, ge=5, le=100)
-    timestamp_offset_ms: int = Field(default=1, ge=0, le=1000)
-    debug_mode: bool = Field(default=False)
-
-@app.post("/api/settings/crawler")
-def update_crawler_settings(request: CrawlerSettingsRequest):
-    """更新爬虫设置"""
-    try:
-        crawler = get_crawler_safe()
-        if not crawler:
-            raise HTTPException(status_code=404, detail="爬虫未初始化")
-
-        # 验证设置
-        if request.min_delay >= request.max_delay:
-            raise HTTPException(status_code=400, detail="最小延迟必须小于最大延迟")
-
-        # 更新设置
-        crawler.min_delay = request.min_delay
-        crawler.max_delay = request.max_delay
-        crawler.long_delay_interval = request.long_delay_interval
-        crawler.timestamp_offset_ms = request.timestamp_offset_ms
-        crawler.debug_mode = request.debug_mode
-
-        return {
-            "message": "爬虫设置已更新",
-            "settings": {
-                "min_delay": crawler.min_delay,
-                "max_delay": crawler.max_delay,
-                "long_delay_interval": crawler.long_delay_interval,
-                "timestamp_offset_ms": crawler.timestamp_offset_ms,
-                "debug_mode": crawler.debug_mode
-            }
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"更新爬虫设置失败: {str(e)}")
-
-class DownloaderSettingsRequest(BaseModel):
-    """下载节奏设置。
-
-    字段名保留旧名以兼容前端，但语义与 `config.toml [crawl]` 一一对应：
-    - `download_interval_min/max` ↔ `download_interval_min/max`
-    - `long_delay_min/max`         ↔ `long_sleep_interval_min/max`
-    - `long_delay_interval`        ↔ `download_files_per_batch`
-
-    保存后写入 config.toml，重启不丢，且对后台下载任务真正生效。
-    """
-    download_interval_min: float = Field(default=15.0, ge=1.0, le=300.0)
-    download_interval_max: float = Field(default=30.0, ge=1.0, le=600.0)
-    long_delay_interval: int = Field(default=10, ge=1, le=100)
-    long_delay_min: float = Field(default=180.0, ge=10.0, le=3600.0)
-    long_delay_max: float = Field(default=300.0, ge=10.0, le=3600.0)
-
-
-def _download_settings_from_config() -> Dict[str, Any]:
-    """从 config.toml [crawl] 读下载节奏，并映射成设置面板的字段名。"""
-    settings = load_crawl_settings(load_config)
-    return {
-        "download_interval_min": settings["download_interval_min"],
-        "download_interval_max": settings["download_interval_max"],
-        "long_delay_interval": settings["download_files_per_batch"],
-        "long_delay_min": settings["long_sleep_interval_min"],
-        "long_delay_max": settings["long_sleep_interval_max"],
-    }
-
-
-def _crawl_section_values() -> Dict[str, Any]:
-    """读取 [crawl] 原始值（仅返回本次允许写入的键）。"""
-    config = load_config() or {}
-    stored = config.get("crawl", {}) or {}
-    return {key: stored.get(key, CRAWL_SETTING_DEFAULTS[key]) for key in _DEFAULT_CRAWL_SETTINGS}
-
-
-@app.get("/api/settings/downloader")
-def get_downloader_settings():
-    """获取文件下载器设置（以 config.toml [crawl] 为准）。"""
-    try:
-        return _download_settings_from_config()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取下载器设置失败: {str(e)}")
-
-
-@app.post("/api/settings/downloader")
-def update_downloader_settings(request: DownloaderSettingsRequest):
-    """更新文件下载器设置并持久化到 config.toml 的 [crawl] 段。"""
-    try:
-        if request.download_interval_min >= request.download_interval_max:
-            raise HTTPException(status_code=400, detail="最小下载间隔必须小于最大下载间隔")
-        if request.long_delay_min >= request.long_delay_max:
-            raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
-
-        values = dict(_crawl_section_values())
-        values["download_interval_min"] = float(request.download_interval_min)
-        values["download_interval_max"] = float(request.download_interval_max)
-        values["download_files_per_batch"] = int(request.long_delay_interval)
-        values["long_sleep_interval_min"] = float(request.long_delay_min)
-        values["long_sleep_interval_max"] = float(request.long_delay_max)
-
-        # 区间交叉校验（与 /api/settings/crawl 同一套规则）
-        if values["long_sleep_interval_min"] >= values["long_sleep_interval_max"]:
-            raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
-
-        normalized = parse_crawl_settings(values)
-
-        config_path = _get_writable_config_path()
-        config_content = _read_config_text(config_path)
-        for key in _DEFAULT_CRAWL_SETTINGS:
-            config_content = _upsert_toml_value(config_content, "crawl", key, normalized[key])
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(config_content)
-
-        # 同步到常驻下载器实例（若已初始化），让交互式路径也看到新值
-        crawler = get_crawler_safe()
-        if crawler:
-            try:
-                downloader = crawler.get_file_downloader()
-                downloader.download_interval_min = normalized["download_interval_min"]
-                downloader.download_interval_max = normalized["download_interval_max"]
-                downloader.long_delay_interval = normalized["download_files_per_batch"]
-                downloader.files_per_batch = normalized["download_files_per_batch"]
-                downloader.long_sleep_interval_min = normalized["long_sleep_interval_min"]
-                downloader.long_sleep_interval_max = normalized["long_sleep_interval_max"]
-            except Exception as exc:
-                log_warning(f"同步下载器实例设置失败: {exc}")
-
-        return {
-            "message": "下载器设置已更新并保存到 config.toml",
-            "settings": {
-                "download_interval_min": normalized["download_interval_min"],
-                "download_interval_max": normalized["download_interval_max"],
-                "long_delay_interval": normalized["download_files_per_batch"],
-                "long_delay_min": normalized["long_sleep_interval_min"],
-                "long_delay_max": normalized["long_sleep_interval_max"],
-            },
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"更新下载器设置失败: {str(e)}")
-
 # =========================
 # 自动账号匹配缓存与辅助函数
 # =========================
