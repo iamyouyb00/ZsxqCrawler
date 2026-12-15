@@ -40,62 +40,34 @@
 ## 开发环境搭建
 
 ```bash
-# 克隆仓库
-git clone https://github.com/2977094657/ZsxqCrawler.git
+git clone https://github.com/iamyouyb00/ZsxqCrawler.git
 cd ZsxqCrawler
-
-# 安装 Python 依赖（含测试与静态检查工具）
-pip install uv
-uv sync --group dev
-
-# 安装前端与 Electron 构建依赖
-cd frontend && npm install && cd ..
-npm install
+pip install uv && uv sync --group dev        # Python 依赖（含测试与静态检查）
+cd frontend && npm install && cd .. && npm install
 ```
 
-详细环境说明、代码规范与调试技巧见 [docs/开发指南.md](docs/开发指南.md)。
+环境变量、虚拟环境隔离要求与调试技巧见 [docs/开发指南.md](docs/开发指南.md) 第 1 节，
+**不要**另抄一份到别处，避免两处漂移。
 
 ## 代码规范
 
-### Python
-
-- 遵循 PEP 8 规范
-- 使用类型注解
-- 编写 Docstring
-- 函数长度不超过 50 行
-
-### TypeScript/React
-
-- 使用函数组件和 Hooks
-- 遵循 ESLint 规则
-- 组件使用 PascalCase 命名
-- 使用 TypeScript 类型
-
-### Git 提交
-
-```
-<type>(<scope>): <subject>
-
-type: feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert
-scope: frontend|backend|electron|docs
-subject: 简短描述
-```
+Python 遵循 PEP 8 + 类型注解 + docstring；TypeScript/React 用函数组件 + Hooks + ESLint；
+提交信息用 `type(scope): subject`（`feat|fix|docs|refactor|test|build|ci|chore`，
+scope 取 `frontend|backend|electron|docs`）。完整规则见
+[docs/开发指南.md](docs/开发指南.md) 第 2 节与 [frontend/AGENTS.md](frontend/AGENTS.md)。
 
 ## 测试
 
-在提交 PR 之前，请确保：
+提交 PR 前至少跑：
 
 ```bash
-# 后端测试与静态检查
-uv run pytest tests -q
-uv run ruff check .
-
-# 前端与 Electron 构建脚本
-cd frontend && npm test && npm run typecheck && npm run lint && cd ..
-npm test
+uv run pytest tests -q && uv run ruff check .
+uv run python scripts/static_check.py        # 静态门禁（含文档链接、接口面、前端测试）
+cd frontend && npm test && npm run typecheck && npm run lint && cd .. && npm test
 ```
 
-完整说明（含虚拟环境隔离要求）见 [docs/开发指南.md](docs/开发指南.md) 第 7 节。
+改动类型与必跑项的对应关系见 [docs/测试手册.md](docs/测试手册.md) 第 9 节；
+写/改/删用例的规则见同文件第 10 节。
 
 ## Pull Request 检查清单
 
@@ -108,15 +80,18 @@ npm test
 
 ## 文档
 
-- 新功能需要更新相关文档：
-  - 用户可见功能 → `frontend/src/lib/manual-content.ts`（应用内手册，唯一事实来源）
-    并同步 `docs/使用手册.md` 的目录
-  - 架构、接口、扩展做法 → `docs/开发指南.md`
-  - 运维、备份、排障 → `docs/维护手册.md`
-  - 品牌、授权、许可 → `docs/商业与合规.md`
+文档总索引见 [docs/README.md](docs/README.md)（谁该读哪份、改动要同步哪份）。
+新功能需要更新的最小集合：
+
+- 用户可见功能 → `frontend/src/lib/manual-content.ts`（应用内手册，唯一事实来源）
+  并同步 `docs/使用手册.md` 的目录
+- 架构、接口、扩展做法 → `docs/开发指南.md`；业务口径 → `docs/软件大纲.md`
+- 运维、备份、排障 → `docs/维护手册.md`
+- 测试用例清单 → `docs/测试手册.md` 第 6 节（条数变化要同步数字）
+- 品牌、授权、许可 → `docs/商业与合规.md`
 - Bug 修复需要在 `CHANGELOG.md` 中记录
 - 法务文件 `docs/THIRD_PARTY_NOTICES.md`、`docs/COMMERCIAL_LICENSE.md` 随安装包分发，
-  改动需谨慎并保持文件名不变
+  改动需谨慎并保持文件名不变（`electron-builder.yml` 按路径引用）
 
 ## 版本发布
 
@@ -135,5 +110,5 @@ npm test
 
 ## 联系方式
 
-- 项目 Issues：https://github.com/2977094657/ZsxqCrawler/issues
+- 项目 Issues：https://github.com/iamyouyb00/ZsxqCrawler/issues
 - 交流群：QQ 群 1097431222

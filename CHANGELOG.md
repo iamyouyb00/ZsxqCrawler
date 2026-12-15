@@ -40,6 +40,7 @@
   当时留在 main 的两类（依赖爬虫单例的 `/api/settings/crawler|downloader`、`/api/export/*`）已在第三刀用 `configure()` 注入解决。拆分约定见 `AGENTS.md` 第 2 节第 9 条
 
 ### 维护
+- 文档体系整理（2026-12-15）：① **两处合并**——`docs/测试用例维护手册.md` 并入 `docs/测试手册.md` §10「写用例：规则、模板与流程」（296 行，标题降级为 `### 10.x`）；根目录 `DESKTOP_APP.md` 拆解后删除，其数据目录/迁移、开发模式、导入包结构（ZIP 结构与 manifest 字段表）、FAQ 分别并入维护手册 §1/§6/§8、开发指南 §1/§8.4 与打包指导——原文件后半段「安装版与绿色版数据都在 exe 同级」与代码实际行为（安装版用 `%APPDATA%\zsxq-crawler-desktop`，仅 portable 在 exe 同级）矛盾，以 `electron/main.js:getDataDir()` 为准重写。② **新增两份**——`docs/数据字典.md`（三库 + 配置库的真实表结构、图片三态、索引与幂等键、6 条排障 SQL、改表四条硬规则）与 `SECURITY.md`（威胁模型、渲染进程/本机 API/出网/凭据四层防线、6 条已知限制、漏洞上报流程）。③ **新增 `docs/README.md`** 作为文档唯一入口（按角色导航、16 份文档职责边界、改动→同步矩阵、已合并去向、4 条维护规则）。④ 修正三处过时引用：`CONTRIBUTING.md` 与 `README.md` 的仓库地址（`2977094657` → `iamyouyb00`）、`COMMERCIAL_LICENSE.md` 指向已不存在的 `闭源商业分发边界说明.md`、维护手册补注安装目录实为 `C:\Program Files\zsxq-crawler-desktop`（取 `package.json` 的 `name` 而非中文 `productName`）。`doc-links` 检查由 32 条增至 92 条，全部通过
 - 仓库文件整理：`scripts/打包指导.md` 移入 `docs/打包指导.md`（文档统一在 `docs/`，同步更新 `AGENTS.md` 1.5 与 `docs/开发指南.md` §8 的链接）；`QQ.jpg` 移入 `images/`，`images/_Image.png`、`images/QQ20250703-170055.png` 重命名为 `logo.png`、`cli.png` 并更新 `README.md` 引用；删除与 `assets/README.md` 内容重复的 `assets/.gitkeep`
 - 清理本地构建噪声：根目录 4 个 `build-*.log`、`.acl-reports/`、`.mypy_cache/`、`.ruff_cache/`、`.pytest_cache/`、PyInstaller 中间目录 `build/`、`dist/install-result.txt` 与各处 `__pycache__`。`dist/`（安装包）、`.offline/`（离线缓存）、`output/`（运行数据）与根目录 `config.toml`/`accounts.json`/`licenses.db`/`schedule*` **不动**——前两者重建成本高，后两者是开发模式下的真实运行数据
 

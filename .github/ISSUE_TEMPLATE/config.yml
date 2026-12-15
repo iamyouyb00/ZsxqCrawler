@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 报告安全漏洞（私密）
+    url: https://github.com/iamyouyb00/ZsxqCrawler/security/advisories/new
+    about: 能读取本地文件、泄露 Cookie、绕过本机令牌、SSRF 等问题请走私密安全通告，不要开公开 issue。
+  - name: 使用问题与功能咨询
+    url: https://github.com/iamyouyb00/ZsxqCrawler/discussions
+    about: 安装、采集、导出的用法问题优先在 Discussions 提问。

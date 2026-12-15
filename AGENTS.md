@@ -2,7 +2,9 @@
 
 面向在本仓库里改代码的 AI/人类协作者。这里只写**跨会话仍然成立的重要结论与决策**，
 操作步骤类内容看 [`docs/开发指南.md`](docs/开发指南.md)、[`docs/测试手册.md`](docs/测试手册.md)、
-[`docs/维护手册.md`](docs/维护手册.md)。
+[`docs/维护手册.md`](docs/维护手册.md)；表与字段看 [`docs/数据字典.md`](docs/数据字典.md)；
+安全边界看 [`SECURITY.md`](SECURITY.md)；文档总索引见 [`docs/README.md`](docs/README.md)
+（新增/删除/合并文档必须先改它，否则 `doc-links` 检查会失败）。
 
 | 项目 | 内容 |
 |------|------|
