@@ -1,8 +1,8 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useMemo, useState } from 'react';
-import { Activity, AlertTriangle, ArrowRight, Database, Layers3, Users, type LucideIcon } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, AlertTriangle, ArrowRight, Database, Layers3, RefreshCw, Users, type LucideIcon } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -11,11 +11,23 @@ import { apiClient, DatabaseStats, Group, GroupStats, Task } from '@/lib/api';
 import { getTaskStatusLabel } from '@/lib/task-utils';
 import { createSerialPoller } from '@/lib/serial-poller';
 
+// 概览页刷新节奏：有活跃任务时看数据推进，空闲时只保活。
+// 平台侧群列表不参与轮询，只在进页面时探测一次（见 loadRemoteGroups）。
+const ACTIVE_STATS_INTERVAL_MS = 10_000;
+const IDLE_STATS_INTERVAL_MS = 60_000;
+const ACTIVE_TASKS_INTERVAL_MS = 5_000;
+const IDLE_TASKS_INTERVAL_MS = 30_000;
+const GROUP_STATS_LIMIT = 8;
+
 function formatDate(value?: string) {
   if (!value) return '暂无数据';
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return value;
   return date.toLocaleString('zh-CN', { hour12: false });
+}
+
+function isActiveTask(task: Task) {
+  return task.status === 'running' || task.status === 'pending';
 }
 
 function StatCard({ icon: Icon, label, value, hint }: {
@@ -43,29 +55,35 @@ export default function ConsolePage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [retrySignal, setRetrySignal] = useState(0);
   const [stats, setStats] = useState<DatabaseStats | null>(null);
-  const [groups, setGroups] = useState<Group[]>([]);
+  const [localGroups, setLocalGroups] = useState<Group[]>([]);
+  const [remoteGroups, setRemoteGroups] = useState<Group[] | null>(null);
+  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [syncingRemote, setSyncingRemote] = useState(false);
   const [groupStats, setGroupStats] = useState<Record<string, GroupStats>>({});
   const [tasks, setTasks] = useState<Task[]>([]);
 
-  useEffect(() => {
-    let hasLoaded = false;
-    let firstLoad = true;
-    setLoading(true);
-    setLoadError(null);
-    const load = async (signal: AbortSignal, showLoading: boolean) => {
-      if (showLoading) setLoading(true);
-      try {
-        const [dbStats, groupResult] = await Promise.all([
-          apiClient.getDatabaseStats({ signal, timeoutMs: 12_000 }),
-          apiClient.getGroups({ signal, timeoutMs: 12_000 }),
-        ]);
-        if (signal.aborted) return;
-        setLoadError(null);
-        setStats(dbStats);
-        setGroups(groupResult.groups || []);
-        hasLoaded = true;
+  const activeTaskRef = useRef(false);
+  const statsFingerprintRef = useRef<string | null>(null);
+  const hasLoadedRef = useRef(false);
 
-        const topGroups = (groupResult.groups || []).slice(0, 8);
+  /** 只读本地：数据库统计 + 本地群列表，毫秒级，不触发平台探测。 */
+  const loadLocalSnapshot = useCallback(async (signal: AbortSignal, showLoading: boolean) => {
+    try {
+      const [dbStats, groupResult] = await Promise.all([
+        apiClient.getDatabaseStats({ signal, timeoutMs: 12_000 }),
+        apiClient.getLocalGroups({ signal, timeoutMs: 8_000 }),
+      ]);
+      if (signal.aborted) return;
+      setStats(dbStats);
+      setLocalGroups(groupResult.groups || []);
+      setLoadError(null);
+
+      const info = dbStats?.topic_database?.timestamp_info;
+      const fingerprint = `${info?.total_topics ?? 0}|${info?.newest_timestamp ?? ''}`;
+      // 数据没变就不刷群统计：8 个群各一次本地查询，空闲时没必要重复跑。
+      if (fingerprint !== statsFingerprintRef.current) {
+        statsFingerprintRef.current = fingerprint;
+        const topGroups = (groupResult.groups || []).slice(0, GROUP_STATS_LIMIT);
         const entries = await Promise.all(topGroups.map(async (group) => {
           try {
             const groupStat = await apiClient.getGroupStats(group.group_id, { signal, timeoutMs: 12_000 });
@@ -75,46 +93,89 @@ export default function ConsolePage() {
           }
         }));
         if (!signal.aborted) {
-          const nextGroupStats = Object.fromEntries(
-            entries.filter(Boolean) as Array<readonly [string, GroupStats]>
-          );
-          setGroupStats((previous) => ({ ...previous, ...nextGroupStats }));
+          setGroupStats((previous) => ({
+            ...previous,
+            ...Object.fromEntries(entries.filter(Boolean) as Array<readonly [string, GroupStats]>),
+          }));
         }
-      } catch (error) {
-        if (signal.aborted) return;
-        if (!hasLoaded) {
-          setLoadError(error instanceof Error ? error.message : '加载概览数据失败');
-        }
-        // 已有成功数据时，短暂轮询失败保留最近一次结果。
-      } finally {
-        if (!signal.aborted && showLoading) setLoading(false);
       }
-    };
+      hasLoadedRef.current = true;
+    } catch (error) {
+      if (signal.aborted) return;
+      // 已有本地数据时保留上一次结果，不让一次网络/磁盘抖动清空页面。
+      if (!hasLoadedRef.current) {
+        setLoadError(error instanceof Error ? error.message : '加载概览数据失败');
+      }
+    } finally {
+      if (!signal.aborted && showLoading) setLoading(false);
+    }
+  }, []);
+
+  /** 出网探测：只在进页面时和用户点「同步账号信息」时调用，不参与轮询。 */
+  const loadRemoteGroups = useCallback(async (signal: AbortSignal, showIndicator = true) => {
+    if (showIndicator) setSyncingRemote(true);
+    try {
+      const result = await apiClient.getGroups({ signal, timeoutMs: 12_000 });
+      if (signal.aborted) return;
+      setRemoteGroups(result.groups || []);
+      setRemoteError(null);
+    } catch (error) {
+      if (signal.aborted) return;
+      setRemoteError(error instanceof Error ? error.message : '账号侧信息同步失败');
+    } finally {
+      if (!signal.aborted && showIndicator) setSyncingRemote(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    hasLoadedRef.current = false;
+    statsFingerprintRef.current = null;
+    const remoteController = new AbortController();
+
     const dataPoller = createSerialPoller({
-      intervalMs: 10_000,
-      task: (signal) => {
-        const showLoading = firstLoad;
-        firstLoad = false;
-        return load(signal, showLoading);
-      },
+      intervalMs: () => (activeTaskRef.current ? ACTIVE_STATS_INTERVAL_MS : IDLE_STATS_INTERVAL_MS),
+      pauseWhenHidden: true,
+      task: (signal) => loadLocalSnapshot(signal, !hasLoadedRef.current),
+      onError: () => undefined,
     });
-    // 任务列表单独轮询，避免新建任务后概览页长期停留在旧数据。
     const tasksPoller = createSerialPoller({
-      intervalMs: 5_000,
+      intervalMs: () => (activeTaskRef.current ? ACTIVE_TASKS_INTERVAL_MS : IDLE_TASKS_INTERVAL_MS),
+      pauseWhenHidden: true,
       task: async (signal) => {
         const list = await apiClient.getTasks({ signal, timeoutMs: 12_000 });
         if (signal.aborted) return;
-        setTasks([...list].sort((a, b) =>
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+        const sorted = [...list].sort((a, b) =>
+          new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+        setTasks(sorted);
+        activeTaskRef.current = sorted.some(isActiveTask);
       },
+      onError: () => undefined,
     });
+
     dataPoller.start();
     tasksPoller.start();
+    // 进页面补一次账号侧群列表（受后端闸门约束）；失败只降级成提示，不影响本地渲染。
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    void loadRemoteGroups(remoteController.signal, false);
+
     return () => {
+      remoteController.abort();
       dataPoller.stop();
       tasksPoller.stop();
     };
-  }, [retrySignal]);
+  }, [loadLocalSnapshot, loadRemoteGroups, retrySignal]);
+
+  const groups = useMemo(() => {
+    if (!remoteGroups || remoteGroups.length === 0) return localGroups;
+    const nameById = new Map(remoteGroups.map((group) => [String(group.group_id), group]));
+    const merged = localGroups.map((group) => {
+      const remote = nameById.get(String(group.group_id));
+      return remote ? { ...group, name: remote.name || group.name } : group;
+    });
+    // 本地没有但账号侧有的群（例如尚未采集的群）也展示出来，数量口径与平台一致。
+    const localIds = new Set(localGroups.map((group) => String(group.group_id)));
+    return [...merged, ...remoteGroups.filter((group) => !localIds.has(String(group.group_id)))];
+  }, [localGroups, remoteGroups]);
 
   const topicCount = stats?.topic_database?.timestamp_info?.total_topics ?? 0;
   const newestTopicTime = stats?.topic_database?.timestamp_info?.newest_timestamp;
@@ -122,12 +183,28 @@ export default function ConsolePage() {
     () => tasks.filter((task) => task.result?.latest_topic_warning).slice(0, 5),
     [tasks],
   );
+  const groupCountHint = remoteGroups
+    ? `账号侧 ${remoteGroups.length} 个 · 本地 ${localGroups.length} 个`
+    : `本地 ${localGroups.length} 个 · 账号侧未同步`;
 
   return (
     <ProductShell
       title="概览"
       description="本地数据、采集任务与异常提醒的统一入口"
-      actions={<Button asChild size="sm"><Link href="/groups">管理社群</Link></Button>}
+      actions={(
+        <div className="flex items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={syncingRemote}
+            onClick={() => void loadRemoteGroups(new AbortController().signal)}
+          >
+            <RefreshCw className={`mr-1 h-4 w-4 ${syncingRemote ? 'animate-spin' : ''}`} />
+            {syncingRemote ? '同步中…' : '同步账号信息'}
+          </Button>
+          <Button asChild size="sm"><Link href="/groups">管理社群</Link></Button>
+        </div>
+      )}
     >
       {loading ? (
         <div className="rounded-lg border bg-card p-8 text-center text-sm text-muted-foreground">正在加载概览数据...</div>
@@ -141,8 +218,13 @@ export default function ConsolePage() {
         </div>
       ) : (
         <div className="space-y-6">
+          {remoteError && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+              账号侧信息未同步（{remoteError}），下面展示的是本地数据；点右上角「同步账号信息」重试。
+            </div>
+          )}
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-            <StatCard icon={Users} label="社群数量" value={groups.length} hint="来自账号与本地数据" />
+            <StatCard icon={Users} label="社群数量" value={groups.length} hint={groupCountHint} />
             <StatCard icon={Layers3} label="本地话题" value={topicCount} hint="所有本地话题库合计" />
             <StatCard icon={Database} label="最新话题时间" value={formatDate(newestTopicTime)} hint="当前本地数据库最新时间" />
             <StatCard icon={Activity} label="近期任务" value={Math.min(tasks.length, 8)} hint={`其中 ${warnings.length} 条存在数据未推进提醒`} />
@@ -178,7 +260,7 @@ export default function ConsolePage() {
               </CardHeader>
               <CardContent className="space-y-2">
                 {groups.length === 0 && <p className="text-sm text-muted-foreground">暂无社群数据</p>}
-                {groups.slice(0, 8).map((group) => {
+                {groups.slice(0, GROUP_STATS_LIMIT).map((group) => {
                   const stat = groupStats[String(group.group_id)];
                   return (
                     <Link

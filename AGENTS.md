@@ -187,6 +187,11 @@
   `File → Auto Start at Login` 共用同一状态；不要把它再加回设置弹窗，也不要直接读写 `getLoginItemSettings()` 判断状态
   （按 exe 路径匹配，换目录必失真）。
 - **调试测试页只放技术项**：Cookie / 命令行群组 ID / 库路径 / 底层延迟（`DebugSettingsDialog`）、数据目录、MCP 提示词。
+- **概览页（`/console`）轮询只读本地**：`getDatabaseStats` + `getLocalGroups`（`include_remote=false`），
+  群统计仅在「话题总数 + 最新话题时间」指纹变化时刷新；平台群列表只在进页面一次和「同步账号信息」按钮时拉。
+  轮询必须带 `pauseWhenHidden`，并按「有活跃任务 / 空闲」切换 10s·5s / 60s·30s。
+  违反这条会让应用常驻托盘时整夜空转：实测一晚 2537 次本地 `/api/groups` 调用触发 167 次平台探测、
+  167 次 `code=1059`，账号被长期按在限流区（`fetch_groups_from_api` 是裸 `requests.get`，不接采集节流）。
 
 ---
 
