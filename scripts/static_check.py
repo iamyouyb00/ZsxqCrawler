@@ -54,8 +54,10 @@ IS_WIN = os.name == "nt"
 # mypy 历史技术债基线：只保证「不再变多」，不阻断构建。
 # 2026-12-14 重新实测为 149 条（旧值 140 是更早版本记录的，已漂移）；
 # 2026-12-15 第五刀删掉 351 行死代码后降到 146，基线随之下调（棘轮只降不升）。
+# 第七刀 2/3 把统计域（reset_all_local_data / get_database_stats）搬进 stats_routes 后
+# 再降到 141——原来那两段里的未标注局部变量随代码一起搬走并被新模块标注补齐。
 # 这个数字是棘轮：只能往下调，新增必须在本轮改掉或单独评审后调整基线。
-MYPY_BASELINE_ERRORS = 146
+MYPY_BASELINE_ERRORS = 141
 
 
 class Result:

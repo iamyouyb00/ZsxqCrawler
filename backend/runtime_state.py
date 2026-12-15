@@ -141,6 +141,14 @@ _shutdown_event = threading.Event()
 # 出现重复 task_id。
 task_counter: int = 0
 
+# 本地群 ID 缓存（目录扫描结果）。main 的群列表/概览与统计域都要读它，
+# 各持一份 dict 会出现「清了一边、另一边还命中旧缓存」，所以唯一真值放这里。
+_local_groups_cache: Dict[str, Any] = {
+    "ids": set(),     # set[int]
+    "scanned_at": 0.0,  # epoch 秒
+}
+
+
 
 def next_task_sequence() -> int:
     """取下一个任务序号（调用方需自行持有 task_state_lock 以保持顺序稳定）。"""
