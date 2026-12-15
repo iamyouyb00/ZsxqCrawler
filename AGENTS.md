@@ -356,8 +356,20 @@
 - **老库要补索引**：`_init_database` 只建空表。补索引有两条路——数据中心「搜索索引」卡片的
   「重建」按钮（`POST /api/groups/{id}/search-index/rebuild`，任务类型
   `rebuild_search_index`，已加入 `_GROUP_EXCLUSIVE_TASK_TYPES` 与采集互斥），或
-  `python scripts/rebuild_fts.py --all`（**必须先退出桌面应用**：应用占用 WAL 时新连接会被
-  SQLite 降级成只读，报 `attempt to write a readonly database`，这不是权限问题）。
+  `python scripts/rebuild_fts.py --all`。
+- **`attempt to write a readonly database` 的真正原因是「当前进程对该目录没有写权限」，
+  不是应用占用 WAL**（2026-12-15 实测纠正过一版错误归因）：WAL 库打开时要建 `-shm`，
+  建不出来 SQLite 就把连接降级成只读，于是 `CREATE VIRTUAL TABLE` 报 readonly，而
+  `BEGIN IMMEDIATE` 却成功——这个组合最容易被误判成「锁冲突」。取证方式：
+  用同一台机器的 PowerShell 与 `.venv\Scripts\python.exe` 分别向该目录写文件，
+  实测 PowerShell 成功、Python `PermissionError [Errno 13]`（ACL 里明明是 FullControl，
+  所以别再往权限表上查）。安装版数据目录（`%APPDATA%\zsxq-crawler-desktop`）就会这样。
+  这时 CLI 的可行做法是：把库复制到可写目录 → 重建 → `PRAGMA wal_checkpoint(TRUNCATE)`
+  → 备份原位文件后回填（回填用 PowerShell 做，Python 写不进去）。
+- `ensure_schema()` 返回 False 时，失败原文记在 `topic_search.LAST_SCHEMA_ERROR`，
+  脚本与路由必须把它打出来——只看返回值分不清「没编译 FTS5」和「库只读」。
+- **索引条数可能比话题数少 1–2 条**：正文只有 emoji / 标点的话题切不出 token，不写索引，
+  属正常，别当成漏索引去「修」。
 - **实测数据**（7692 条 / 1.39 GB）：重建 2.4 秒、索引 +31.8 MB（约 2%）；2 字查询 0–2 ms，
   同条件 LIKE 34–39 ms。索引只存 token，不是全文副本，所以体积远小于正文。
 - 页面侧读连接（`readonly=True`）不建表、不写索引，只读 `topic_search_fts` 计数与 MATCH。

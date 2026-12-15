@@ -89,14 +89,27 @@ def build_match(text: Optional[str]) -> Optional[str]:
     return " AND ".join(groups)
 
 
+# 最近一次 ensure_schema 失败的原因。调用方（脚本/路由）读到 False 时应该把它打出来：
+# 「attempt to write a readonly database」这类信息以前被 except 吞掉，导致排障只能靠猜。
+LAST_SCHEMA_ERROR: Optional[str] = None
+
+
 def ensure_schema(conn: sqlite3.Connection) -> bool:
-    """确保 FTS 表存在；当前 SQLite 不支持 FTS5 时返回 False（调用方退回 LIKE）。"""
+    """确保 FTS 表存在；当前 SQLite 不支持 FTS5 时返回 False（调用方退回 LIKE）。
+
+    失败原因同时记到 `LAST_SCHEMA_ERROR`，不要只看返回值——返回 False 可能是
+    「没编译 FTS5」，也可能是「数据库只读」（Windows 上数据目录对当前进程不可写时，
+    SQLite 连 -shm 都建不出来，会报 attempt to write a readonly database）。
+    """
+    global LAST_SCHEMA_ERROR
     try:
         conn.execute(
             f"CREATE VIRTUAL TABLE IF NOT EXISTS {FTS_TABLE} USING fts5(body, tokenize='unicode61')"
         )
+        LAST_SCHEMA_ERROR = None
         return True
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        LAST_SCHEMA_ERROR = str(exc)
         return False
 
 

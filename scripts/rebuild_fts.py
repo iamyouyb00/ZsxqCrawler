@@ -3,13 +3,17 @@
 """重建话题全文检索索引（FTS5）。
 
 新采集/导入的话题会自动写索引；这个脚本只用于**老库补索引**或索引损坏后重来。
-重建期间会持续写库，建议先退出桌面应用，避免与采集线程抢写锁。
 
 用法：
     python scripts/rebuild_fts.py --list                 # 看每个群的索引进度
     python scripts/rebuild_fts.py --all                  # 重建全部本地群
     python scripts/rebuild_fts.py --group 15284248885222 # 只重建一个群
     python scripts/rebuild_fts.py --all --dry-run        # 只统计，不写
+
+若报 `attempt to write a readonly database`：不是锁冲突，而是**当前进程对数据目录
+没有写权限**（WAL 库打开时要建 `-shm`，建不出来 SQLite 就降级成只读；安装版数据目录
+`%APPDATA%\\zsxq-crawler-desktop` 就是这种情况，PowerShell 能写、python.exe 不能）。
+这时把库复制到可写目录重建，`PRAGMA wal_checkpoint(TRUNCATE)` 后用 PowerShell 回填。
 
 索引体积约为正文的 1.5–3 倍（中文双字切分），1 GB 级话题库首次重建可能耗时几分钟，
 进度按每批次打印。中断后可重跑，脚本按 topic_id 全量覆盖，不会重复累积。
@@ -38,13 +42,23 @@ def _topics_db_path(group_id: str) -> str:
 
 
 def _status(path: str) -> dict:
+    """只读统计；打不开时把原因带回去，不要让 --list 直接抛 traceback。
+
+    典型打不开的原因不是文件损坏，而是当前进程对该目录没有写权限——WAL 库连 `-shm`
+    都建不出来，`sqlite3.connect` 直接报 `unable to open database file`。
+    """
     if not os.path.exists(path):
         return {"exists": False}
-    conn = sqlite3.connect(path)
+    try:
+        conn = sqlite3.connect(path)
+    except sqlite3.Error as exc:
+        return {"exists": True, "error": str(exc)}
     try:
         totals = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
         indexed = topic_search.count_rows(conn)
         return {"exists": True, "topics": int(totals), "indexed": int(indexed)}
+    except sqlite3.Error as exc:
+        return {"exists": True, "error": str(exc)}
     finally:
         conn.close()
 
@@ -82,6 +96,14 @@ def _rebuild_one(group_id: str, batch: int, dry_run: bool) -> bool:
         f"[完成] {group_id}: 索引 {result['indexed']}/{result['total']} 条，"
         f"表内 {after.get('indexed', 0)} 条，用时 {time.time() - started:.0f}s"
     )
+    if result["ok"] != 1 and topic_search.LAST_SCHEMA_ERROR:
+        # 最常见的两种：数据目录对当前进程不可写（SQLite 建不了 -shm，报 readonly），
+        # 或 Python 没编译 FTS5。这里必须把原文打出来，否则只会看到「0/0 条」。
+        print(f"[原因] 建表失败：{topic_search.LAST_SCHEMA_ERROR}")
+        print(
+            "       若为 attempt to write a readonly database：确认当前进程对该目录可写"
+            "（Windows 上安装版数据目录可能只对管理员可写），或把库复制到可写目录重建后再放回。"
+        )
     return result["ok"] == 1
 
 
@@ -102,8 +124,18 @@ def main() -> int:
         return 1
 
     if args.list:
+        unreadable = 0
         for gid in groups:
-            print(f"{gid}: {_status(_topics_db_path(gid))}")
+            status = _status(_topics_db_path(gid))
+            if status.get("error"):
+                unreadable += 1
+            print(f"{gid}: {status}")
+        if unreadable:
+            print(
+                "\n有库打不开：多为当前进程对数据目录没有写权限（WAL 库建不了 -shm）。"
+                "用桌面应用内的「搜索索引 → 重建」即可，不必和 CLI 较劲。"
+            )
+            return 1
         return 0
 
     failed = []

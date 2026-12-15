@@ -87,6 +87,28 @@ def test_single_char_query_falls_back_to_like(tmp_path):
         db.close()
 
 
+def test_ensure_schema_records_failure_reason(tmp_path):
+    """建表失败必须留下原文，否则排障只能看到「0/0 条」。
+
+    真实踩过的坑：数据目录对当前进程不可写时，SQLite 因为建不出 `-shm` 把连接降级成
+    只读，`CREATE VIRTUAL TABLE` 报 `attempt to write a readonly database`，而
+    `BEGIN IMMEDIATE` 却成功——只看返回值分不清「没编译 FTS5」和「库只读」。
+    """
+    path = tmp_path / "readonly.db"
+    conn = sqlite3.connect(str(path))
+    conn.execute("CREATE TABLE x(y)")
+    conn.commit()
+    conn.close()
+
+    reader = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True)
+    try:
+        assert topic_search.ensure_schema(reader) is False
+        assert topic_search.LAST_SCHEMA_ERROR is not None
+        assert "readonly" in topic_search.LAST_SCHEMA_ERROR.lower()
+    finally:
+        reader.close()
+
+
 def test_rebuild_backfills_existing_rows(tmp_path):
     path = str(tmp_path / "topics.db")
     db = ZSXQDatabase(path)
