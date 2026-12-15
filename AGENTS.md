@@ -529,7 +529,8 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 应用装配与启动编排（797 行）：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、仅剩的 7 条路由（`/`、`/api/health`、`/api/shutdown` 等），以及 `_download_topic_archive_response`/`remove_sqlite_file`/`_build_export_manifest`/`_group_storage_cache` 等仍被多域注入的共用能力 |
+| `backend/main.py` | 应用装配与启动编排（755 行）：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、仅剩的 7 条路由（`/`、`/api/health`、`/api/shutdown` 等），以及 `_download_topic_archive_response`/`remove_sqlite_file`/`_build_export_manifest`/`_group_storage_cache` 等仍被多域注入的共用能力 |
+| `backend/topic_time_progress.py` | 采集「话题时间是否推进」的唯一口径（零注入）：`_get_latest_topic_time`（只读话题库取 `MAX(create_time)`）、`capture_topic_time_baseline`（开跑前写 `topic_time_before`）、`check_topic_time_progress`（收尾判推进/回退/空库并写任务日志）、`topic_time_reached_window`（是否进入当前时段）。采集域/定时域/任务框架都经 main 的 `configure()` 转交；改这里会同时影响「这次到底采到新话题没有」的告警与定时补跑判定 |
 | `backend/config_routes.py` | 配置域 router（2 条路由 / 3 个对象）：`GET/POST /api/config`、`ConfigModel`；Cookie 落盘走 `secret_store.seal()`（DPAPI），改完配置 `crawler_registry.reset_crawler()` + `clear_account_detect_cache()` 强制重载。**零注入**，无 `configure()` |
 | `backend/group_admin_routes.py` | 群维护域 router（2 条路由 / 3 个对象）：`GET /api/groups/{id}/export`（单群 ZIP，挂 `require_export_license`）、`DELETE /api/groups/{id}`（删本地库 + 目录 + 图片缓存，带组任务互斥与 revision 修订）。注入 4 项：`build_manifest`、`remove_sqlite_file`、`_group_storage_cache` + 锁 |
 | `backend/group_catalog.py` | 群目录域（575 行 / 15 个对象 / **0 条路由** / 零注入）：本地群扫描 `scan_local_groups`（`LOCAL_OUTPUT_DIR`/`LOCAL_SCAN_LIMIT`/`_safe_listdir`/`_collect_numeric_dirs`）、平台群列表 `fetch_groups_from_api` + TTL 缓存/失败负缓存/按 Cookie 分锁、`fetch_home_groups`、`clear_home_groups_cache`、`get_local_group_meta`（读库 + 账号库回填）、`_persist_group_meta_local`、`_load_account_groups_meta_map`；自带 `data_dir` 解析块（`packaged_path.get_data_dir()`）。`_group_storage_cache` 与 `_invalidate_group_storage_cache` **故意留在 main**（按对象身份注入） |
