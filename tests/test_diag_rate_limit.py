@@ -87,3 +87,15 @@ def test_summary_shape(diag):
     assert summary["events"] == 2
     assert summary["hours"]["2026-12-15 08"] == 1
     assert summary["biggest_cluster"] == 1
+
+
+def test_same_second_mentions_count_once(diag):
+    """一次 1059 会被冷却登记、检测失败、降级提示各写一行，只应算一次风控。"""
+    lines = [
+        _line("11:31:44", "backend.main:_note_rate_limit:1 - 平台风控 code=1059（来源 groups）：进入 60 秒账号级冷却"),
+        _line("11:31:44", "backend.main:build_account_group_detection:2 - 账号群组检测失败: code=1059"),
+        _line("11:31:45", "backend.main:_report_account_groups_failure:3 - 已降级为本地群集合: 平台限流中（code 1059）"),
+    ]
+    report = diag.parse_lines(lines)
+    assert len(report.events) == 3
+    assert len(report.unique_events()) == 2  # 11:31:44 算一次，11:31:45 算一次

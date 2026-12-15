@@ -68,6 +68,20 @@ class Report:
             result[hour] = result.get(hour, 0) + 1
         return dict(sorted(result.items()))
 
+    def unique_events(self) -> List[RateLimitEvent]:
+        """同一次 1059 会被 2~3 行日志提到（冷却登记 + 检测失败 + 降级提示）。
+
+        按「同一秒」去重：一串连续引用只算一次风控。
+        """
+        seen = set()
+        unique = []
+        for event in self.events:
+            if event.clock in seen:
+                continue
+            seen.add(event.clock)
+            unique.append(event)
+        return unique
+
     def by_source(self) -> Dict[str, int]:
         result: Dict[str, int] = {}
         for event in self.events:
@@ -89,6 +103,7 @@ class Report:
         return {
             "total_lines": self.total_lines,
             "events": len(self.events),
+            "unique_events": len(self.unique_events()),
             "hours": self.by_hour(),
             "sources": self.by_source(),
             "clusters": len(clusters),
@@ -188,7 +203,8 @@ def format_report(report: Report, cluster_gap: float = 60.0) -> str:
     summary = report.summary(cluster_gap)
     lines = [
         f"总行数: {summary['total_lines']}",
-        f"1059 事件: {summary['events']}  风控簇: {summary['clusters']}  最大簇: {summary['biggest_cluster']}",
+        f"1059: {summary['unique_events']} 次风控（提及行 {summary['events']} 行）"
+        f"  风控簇: {summary['clusters']}  最大簇: {summary['biggest_cluster']}",
         "",
         "按小时:",
     ]
