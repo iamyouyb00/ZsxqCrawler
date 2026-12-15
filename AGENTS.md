@@ -197,6 +197,15 @@
   `completed/failed/cancelled`（`update_task` 收尾）、`/api/import/confirm*` 成功、删除群/话题/文件库、
   重置全部数据之后调用。`running` 之类的中间状态推进修订号等于没做优化（前端每轮都会刷新）。
   回归 `tests/test_overview_revision.py`（4 项）。
+- **后台刷新参数统一在 `[runtime]` 段**（`backend/runtime_settings.py`）：间隔毫秒、TTL 秒、
+  手动同步冷却、出网闸门开关。默认值必须等于历史写死的常量（`groups_cache_ttl=60`、
+  `groups_failure_ttl=30`、`account_detect_ttl=300`、`account_detect_failure_ttl=30`），否则升级会静默改变行为。
+  读取走 `load_runtime_settings()`（2 秒进程内缓存）；保存后必须调 `invalidate_runtime_settings_cache()`，
+  保证"不重启生效"。UI 唯一入口：采集中心 `CollectionPacingCards` →「后台刷新与探测」→ `RuntimeSettingsDialog`。
+- **出网闸门（`backend/request_gate.py`）three 条硬约束**：只让"最小间隔"、**不把采集长休眠算进去**
+  （否则概览页会被排过 12s 超时）；等待有上限，超时**降级放行**不报错；用户手动同步（`via_user=True`）不过闸门。
+  采集侧登记在 `CrawlPacer.next_delay()`，探测侧登记/等待在 `fetch_groups_from_api(via_user=)`。
+  默认关闭（`share_request_gate=false`）。回归 `tests/test_runtime_settings.py`（7 项）。
 
 ---
 

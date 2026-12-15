@@ -23,6 +23,8 @@ import os
 import random
 from typing import Any, Callable, Dict, Optional
 
+from . import request_gate
+
 # 配置项默认值（系统设置面板与服务端共用的唯一出处）
 CRAWL_SETTING_DEFAULTS: Dict[str, Any] = {
     "crawl_interval_min": 2.0,
@@ -188,7 +190,12 @@ class CrawlPacer:
         return int(self.settings["pages_per_batch"])
 
     def next_delay(self, historical: bool = False) -> float:
-        """单次请求后的随机等待（秒）。历史采集与默认逻辑一样取同区间。"""
+        """单次请求后的随机等待（秒）。历史采集与默认逻辑一样取同区间。
+
+        顺带登记一次"刚刚出网"：`[runtime] share_request_gate` 打开时，
+        后台探测会据此给采集让路（只让最小间隔，不把本函数后的长休眠算进去）。
+        """
+        request_gate.note_request()
         return random.uniform(self.interval_min, self.interval_max)
 
     def long_sleep_delay(self) -> float:

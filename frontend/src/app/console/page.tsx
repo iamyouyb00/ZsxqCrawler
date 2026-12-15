@@ -7,18 +7,15 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import ProductShell from '@/components/ProductShell';
-import { apiClient, DatabaseStats, Group, GroupStats, Task } from '@/lib/api';
+import { apiClient, DatabaseStats, Group, GroupStats, RUNTIME_SETTING_DEFAULTS, RuntimeSettings, Task } from '@/lib/api';
 import { getTaskStatusLabel } from '@/lib/task-utils';
 import { createSerialPoller } from '@/lib/serial-poller';
 
 // 概览页刷新节奏：有活跃任务时看数据推进，空闲时只保活。
 // 每轮先打 /api/overview/revision（后端内存计数，微秒级、不碰数据库），
 // revision 没变就不再去拉 /api/database/stats 和逐群统计。
+// 具体间隔与"隐藏时是否暂停"来自 [runtime]（采集中心 → 后台刷新与探测），不再写死在这里。
 // 平台侧群列表不参与轮询，只在进页面时探测一次（见 loadRemoteGroups）。
-const ACTIVE_TASKS_INTERVAL_MS = 5_000;
-const IDLE_TASKS_INTERVAL_MS = 30_000;
-const ACTIVE_REVISION_INTERVAL_MS = 5_000;
-const IDLE_REVISION_INTERVAL_MS = 30_000;
 const GROUP_STATS_LIMIT = 8;
 
 function formatDate(value?: string) {
@@ -63,6 +60,7 @@ export default function ConsolePage() {
   const [syncingRemote, setSyncingRemote] = useState(false);
   const [groupStats, setGroupStats] = useState<Record<string, GroupStats>>({});
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings>(RUNTIME_SETTING_DEFAULTS);
 
   const activeTaskRef = useRef(false);
   const statsFingerprintRef = useRef<string | null>(null);
@@ -114,11 +112,13 @@ export default function ConsolePage() {
     }
   }, []);
 
-  /** 出网探测：只在进页面时和用户点「同步账号信息」时调用，不参与轮询。 */
-  const loadRemoteGroups = useCallback(async (signal: AbortSignal, showIndicator = true) => {
-    if (showIndicator) setSyncingRemote(true);
+  /** 出网探测：进页面时走缓存路径（受后端 TTL 约束），用户点按钮时强制刷新。 */
+  const loadRemoteGroups = useCallback(async (signal: AbortSignal, forced = true) => {
+    setSyncingRemote(true);
     try {
-      const result = await apiClient.getGroups({ signal, timeoutMs: 12_000 });
+      const result = forced
+        ? await apiClient.syncGroupsNow({ signal, timeoutMs: 12_000 })
+        : await apiClient.getGroups({ signal, timeoutMs: 12_000 });
       if (signal.aborted) return;
       setRemoteGroups(result.groups || []);
       setRemoteError(null);
@@ -126,7 +126,7 @@ export default function ConsolePage() {
       if (signal.aborted) return;
       setRemoteError(error instanceof Error ? error.message : '账号侧信息同步失败');
     } finally {
-      if (!signal.aborted && showIndicator) setSyncingRemote(false);
+      if (!signal.aborted) setSyncingRemote(false);
     }
   }, []);
 
@@ -149,16 +149,32 @@ export default function ConsolePage() {
     statsFingerprintRef.current = null;
     revisionRef.current = null;
     const remoteController = new AbortController();
+    let cancelled = false;
+
+    // 刷新参数来自「采集中心 → 后台刷新与探测」（[runtime] 段），保存后无需重启。
+    void apiClient.getRuntimeSettings()
+      .then((value) => {
+        if (!cancelled) setRuntimeSettings(value);
+      })
+      .catch(() => undefined);
 
     const dataPoller = createSerialPoller({
-      intervalMs: () => (activeTaskRef.current ? ACTIVE_REVISION_INTERVAL_MS : IDLE_REVISION_INTERVAL_MS),
-      pauseWhenHidden: true,
+      intervalMs: () => (
+        activeTaskRef.current
+          ? runtimeSettings.ui_revision_active_interval
+          : runtimeSettings.ui_revision_idle_interval
+      ),
+      pauseWhenHidden: runtimeSettings.ui_pause_when_hidden,
       task: (signal) => pollRevision(signal),
       onError: () => undefined,
     });
     const tasksPoller = createSerialPoller({
-      intervalMs: () => (activeTaskRef.current ? ACTIVE_TASKS_INTERVAL_MS : IDLE_TASKS_INTERVAL_MS),
-      pauseWhenHidden: true,
+      intervalMs: () => (
+        activeTaskRef.current
+          ? runtimeSettings.ui_tasks_active_interval
+          : runtimeSettings.ui_tasks_idle_interval
+      ),
+      pauseWhenHidden: runtimeSettings.ui_pause_when_hidden,
       task: async (signal) => {
         const list = await apiClient.getTasks({ signal, timeoutMs: 12_000 });
         if (signal.aborted) return;
@@ -177,11 +193,12 @@ export default function ConsolePage() {
     void loadRemoteGroups(remoteController.signal, false);
 
     return () => {
+      cancelled = true;
       remoteController.abort();
       dataPoller.stop();
       tasksPoller.stop();
     };
-  }, [pollRevision, loadRemoteGroups, retrySignal]);
+  }, [pollRevision, loadRemoteGroups, retrySignal, runtimeSettings]);
 
   const groups = useMemo(() => {
     if (!remoteGroups || remoteGroups.length === 0) return localGroups;

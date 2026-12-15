@@ -202,6 +202,42 @@ export interface CrawlSettings {
   auto_save_images: boolean;
 }
 
+/**
+ * 后台刷新与探测参数（config.toml 的 [runtime] 段）。
+ * 间隔单位是毫秒，TTL/冷却单位是秒，与后端 backend/runtime_settings.py 一一对应。
+ */
+export interface RuntimeSettings {
+  ui_pause_when_hidden: boolean;
+  ui_revision_active_interval: number;
+  ui_revision_idle_interval: number;
+  ui_tasks_active_interval: number;
+  ui_tasks_idle_interval: number;
+  groups_cache_ttl: number;
+  groups_failure_ttl: number;
+  account_detect_ttl: number;
+  account_detect_failure_ttl: number;
+  user_refresh_cooldown: number;
+  share_request_gate: boolean;
+  gate_min_interval: number;
+  gate_wait_timeout: number;
+}
+
+export const RUNTIME_SETTING_DEFAULTS: RuntimeSettings = {
+  ui_pause_when_hidden: true,
+  ui_revision_active_interval: 5000,
+  ui_revision_idle_interval: 30000,
+  ui_tasks_active_interval: 5000,
+  ui_tasks_idle_interval: 30000,
+  groups_cache_ttl: 60,
+  groups_failure_ttl: 30,
+  account_detect_ttl: 300,
+  account_detect_failure_ttl: 30,
+  user_refresh_cooldown: 5,
+  share_request_gate: false,
+  gate_min_interval: 3,
+  gate_wait_timeout: 3,
+};
+
 export interface TopicImageStatus {
   topic_id: string;
   total: number;
@@ -1169,6 +1205,14 @@ class ApiClient {
     return this.request('/api/groups', options);
   }
 
+  /**
+   * 用户手动「同步账号信息」：跳过 TTL 立即出网，但受后端 `[runtime] user_refresh_cooldown` 约束。
+   * `user_initiated=true` 让后端知道这是人在等，不用排采集闸门。
+   */
+  async syncGroupsNow(options: RequestOptions = {}): Promise<{groups: Group[], total: number, local_only?: boolean}> {
+    return this.request('/api/groups?force=true&user_initiated=true', options);
+  }
+
   /** 只要本地目录群（毫秒级，不触发账号探测），用于社群页冷启动秒开。 */
   async getLocalGroups(options: RequestOptions = {}): Promise<{groups: Group[], total: number, local_only?: boolean}> {
     return this.request('/api/groups?include_remote=false', options);
@@ -1482,6 +1526,18 @@ class ApiClient {
 
   async getCrawlSettings(): Promise<CrawlSettings> {
     return this.request('/api/settings/crawl', { timeoutMs: 20_000 });
+  }
+
+  async getRuntimeSettings(): Promise<RuntimeSettings> {
+    return this.request('/api/settings/runtime', { timeoutMs: 10_000 });
+  }
+
+  async updateRuntimeSettings(settings: RuntimeSettings) {
+    return this.request('/api/settings/runtime', {
+      method: 'POST',
+      body: JSON.stringify(settings),
+      timeoutMs: 20_000,
+    });
   }
 
   async updateCrawlSettings(settings: CrawlSettings) {

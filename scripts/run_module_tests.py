@@ -88,6 +88,11 @@ MODULES: dict[str, dict] = {
         "files": ["test_overview_revision.py"],
         "hint": "只有任务终态/导入/删除/重置才 +1；running 推进修订号等于没做优化",
     },
+    "runtime": {
+        "label": "后台刷新参数与出网闸门",
+        "files": ["test_runtime_settings.py"],
+        "hint": "默认值必须等于历史常量 60/30/300/30；闸门等待超时必须降级放行而不是报错",
+    },
     "license": {
         "label": "授权与激活码",
         "files": ["test_license_signature.py"],

@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
+import RuntimeSettingsDialog from '@/components/RuntimeSettingsDialog';
 import { apiClient, CrawlSettings, DownloaderRuntimeSettings } from '@/lib/api';
 
 /**
@@ -15,6 +16,7 @@ import { apiClient, CrawlSettings, DownloaderRuntimeSettings } from '@/lib/api';
 export default function CollectionPacingCards() {
   const [crawlOpen, setCrawlOpen] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
+  const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [crawlSettings, setCrawlSettings] = useState<CrawlSettings>({
     crawl_interval_min: 2,
     crawl_interval_max: 5,
@@ -105,6 +107,17 @@ export default function CollectionPacingCards() {
             <Button variant="outline" onClick={() => setDownloadOpen(true)} disabled={loading}>编辑下载设置</Button>
           </CardContent>
         </Card>
+
+        <Card className="md:col-span-2">
+          <CardHeader><CardTitle className="flex items-center gap-2"><RefreshCw className="h-4 w-4" />后台刷新与探测</CardTitle></CardHeader>
+          <CardContent className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              页面轮询节奏（活跃 / 空闲）、窗口隐藏是否暂停、账号群列表与账号探测的缓存时长、手动同步冷却，
+              以及「探测是否给采集让路」的闸门开关。保存后立即生效，不用重启。
+            </p>
+            <Button variant="outline" onClick={() => setRuntimeOpen(true)} disabled={loading}>编辑后台刷新设置</Button>
+          </CardContent>
+        </Card>
       </div>
 
       <CrawlSettingsDialog
@@ -134,6 +147,12 @@ export default function CollectionPacingCards() {
         longSleepInterval={downloadSettings.long_delay_max}
         filesPerBatch={10}
         onSettingsChange={() => undefined}
+      />
+
+      <RuntimeSettingsDialog
+        open={runtimeOpen}
+        onOpenChange={setRuntimeOpen}
+        onSaved={() => setReloadKey((value) => value + 1)}
       />
     </div>
   );

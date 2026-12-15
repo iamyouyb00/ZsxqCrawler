@@ -34,11 +34,22 @@ test('社群详情页先渲染本地快照再补齐网络数据', () => {
 test('概览页用 revision 指纹轮询，平台探测只发生在进页面与手动同步', () => {
   const page = read('app/console/page.tsx');
   assert.ok(page.includes('getLocalGroups'), '概览页轮询未使用本地群列表');
-  assert.ok(page.includes('pauseWhenHidden: true'), '窗口隐藏时应暂停轮询');
   assert.ok(
-    page.includes('ACTIVE_REVISION_INTERVAL_MS') && page.includes('IDLE_REVISION_INTERVAL_MS'),
-    '缺少活跃/空闲分档的指纹轮询间隔',
+    page.includes('pauseWhenHidden: runtimeSettings.ui_pause_when_hidden'),
+    '窗口隐藏时应按设置暂停轮询',
   );
+  // 刷新节奏与"隐藏时暂停"来自 [runtime] 设置，不再写死在页面里
+  assert.ok(page.includes('getRuntimeSettings'), '概览页未读取后台刷新设置');
+  assert.ok(
+    page.includes('runtimeSettings.ui_revision_active_interval')
+      && page.includes('runtimeSettings.ui_revision_idle_interval'),
+    '指纹间隔必须来自设置里的活跃/空闲分档',
+  );
+  assert.ok(
+    page.includes('pauseWhenHidden: runtimeSettings.ui_pause_when_hidden'),
+    '是否暂停轮询应由设置决定',
+  );
+  assert.ok(page.includes('apiClient.syncGroupsNow'), '手动同步必须走强制刷新入口');
   assert.ok(page.includes('同步账号信息'), '缺少手动同步入口');
   assert.ok(page.includes('loadRemoteGroups'), '缺少独立的出网加载函数');
 

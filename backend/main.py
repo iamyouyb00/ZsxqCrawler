@@ -70,6 +70,14 @@ from .crawl_pacing import (
     parse_crawl_settings,
     parse_bool_setting,
 )
+from . import request_gate
+from .runtime_settings import (
+    RUNTIME_SETTING_DEFAULTS,
+    RUNTIME_SETTING_LIMITS,
+    invalidate_runtime_settings_cache,
+    load_runtime_settings,
+    parse_runtime_settings,
+)
 from .zsxq_database import ZSXQDatabase
 from .zsxq_file_database import ZSXQFileDatabase
 from .db_path_manager import get_db_path_manager
@@ -5661,10 +5669,12 @@ async def refresh_local_groups():
 
 # 首页 /api/groups 拉取「当前账号群列表」的短缓存。
 # 首页会周期刷新，而 Cookie 失效时每次请求都要等一次 1~10s 的网络往返；
-# 成功结果缓存 60s，失败结果负缓存 30s，既挡住重复探测又能较快恢复。
+# 成功结果缓存、失败结果负缓存，既挡住重复探测又能较快恢复。
+# 具体秒数来自 [runtime]（采集中心 → 后台刷新与探测），未配置时回落到下面这组默认值，
+# 与 backend/runtime_settings.py 的默认值保持一致。
 # 缓存按 Cookie 分桶：账号检测与首页共用同一份结果，避免同一个 Cookie 被探测多次。
-GROUPS_FETCH_CACHE_TTL_SECONDS = 60
-GROUPS_FETCH_FAILURE_TTL_SECONDS = 30
+GROUPS_FETCH_CACHE_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["groups_cache_ttl"])
+GROUPS_FETCH_FAILURE_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["groups_failure_ttl"])
 _groups_fetch_cache: Dict[str, Dict[str, Any]] = {}
 _groups_fetch_locks: Dict[str, threading.Lock] = {}
 _groups_fetch_meta_lock = threading.Lock()
@@ -5692,28 +5702,34 @@ def _lock_for_cookie(cookie: str) -> threading.Lock:
         return lock
 
 
-def fetch_home_groups(cookie: str, force_refresh: bool = False) -> List[dict]:
+def fetch_home_groups(cookie: str, force_refresh: bool = False, via_user: bool = False) -> List[dict]:
     """带 TTL / 负缓存 / 单飞的账号群列表拉取，首页与账号检测共用。
 
-    - 成功：GROUPS_FETCH_CACHE_TTL_SECONDS 内直接复用；
-    - 失败：GROUPS_FETCH_FAILURE_TTL_SECONDS 内直接抛出上次的错误，不再发网络请求；
-    - 同一 Cookie 并发调用只会有一条真正发出请求。
+    - 成功：`[runtime] groups_cache_ttl` 内直接复用；
+    - 失败：`[runtime] groups_failure_ttl` 内直接抛出上次的错误，不再发网络请求；
+    - 同一 Cookie 并发调用只会有一条真正发出请求；
+    - `via_user=True`（用户手动同步）跳过 TTL 并不过闸门。
     """
     if not cookie:
         return []
     if force_refresh:
+        _apply_probe_gate(via_user=via_user)
         return fetch_groups_from_api(cookie)
 
     lock = _lock_for_cookie(cookie)
     with lock:
         now_ts = time.time()
         entry = _groups_fetch_cache.get(cookie) or {}
-        if entry.get("groups") is not None and now_ts - entry.get("built_at", 0.0) < GROUPS_FETCH_CACHE_TTL_SECONDS:
+        settings = _runtime_settings()
+        cache_ttl = float(settings.get("groups_cache_ttl") or 0)
+        failure_ttl = float(settings.get("groups_failure_ttl") or 0)
+        if entry.get("groups") is not None and now_ts - entry.get("built_at", 0.0) < cache_ttl:
             return entry["groups"]
-        if entry.get("failed_at") and now_ts - entry["failed_at"] < GROUPS_FETCH_FAILURE_TTL_SECONDS:
+        if entry.get("failed_at") and now_ts - entry["failed_at"] < failure_ttl:
             raise RuntimeError(entry.get("error") or "账号群列表获取失败")
 
         try:
+            _apply_probe_gate(via_user=via_user)
             groups = fetch_groups_from_api(cookie)
         except Exception as exc:
             _groups_fetch_cache[cookie] = {
@@ -5735,6 +5751,35 @@ def fetch_home_groups(cookie: str, force_refresh: bool = False) -> List[dict]:
 
 # 「获取账号群」失败时的降噪状态：首页会周期刷新，同一原因只记一次日志。
 _account_groups_failure_state: Dict[str, Any] = {"reason": ""}
+
+# 手动「同步账号信息」的冷却：连点按钮不应该打出一串平台请求。
+_last_manual_groups_sync_at: float = 0.0
+
+
+def _runtime_settings() -> Dict[str, Any]:
+    """读取 [runtime] 后台刷新参数（带 2 秒缓存，页面轮询也不会反复读盘）。"""
+    return load_runtime_settings(load_config)
+
+
+def _apply_probe_gate(via_user: bool = False) -> None:
+    """后台探测出网前的闸门（`[runtime] share_request_gate`，默认关闭）。
+
+    - 用户手动触发（`via_user=True`）直接放行；
+    - 等待有上限，超时由 `request_gate` 降级放行，绝不把请求卡成超时错误。
+    """
+    if via_user:
+        return
+    try:
+        settings = _runtime_settings()
+        if not settings.get("share_request_gate"):
+            return
+        request_gate.wait_for_turn(
+            float(settings.get("gate_min_interval") or 0.0),
+            float(settings.get("gate_wait_timeout") or 0.0),
+        )
+    except Exception:
+        # 闸门是优化项，任何异常都不该影响真正的请求
+        return
 
 
 def _report_account_groups_failure(reason: str) -> None:
@@ -5916,17 +5961,33 @@ def get_local_group_meta(gid_int: int) -> Dict[str, Any]:
 
 
 @app.get("/api/groups")
-def get_groups(include_remote: bool = True):
+def get_groups(include_remote: bool = True, force: bool = False, user_initiated: bool = False):
     """获取群组列表：账号群 ∪ 本地目录群（去重合并）
 
     `include_remote=false` 时只返回本地目录群（纯本地 SQLite/文件读取，毫秒级），
     用于冷启动先把界面画出来；前端随后再请求完整版补上网络群。
     这样即使 Cookie 失效（每次网络探测要 1~10s），点进社群也不会先卡一段空白。
+
+    `force=true` + `user_initiated=true` 是用户点「同步账号信息」：跳过 TTL 立即出网，
+    但受 `[runtime] user_refresh_cooldown` 约束（连点不会打出一串平台请求），
+    且不过出网闸门——用户就在界面上等着。
     """
+    global _last_manual_groups_sync_at
+    if force and user_initiated:
+        cooldown = float(_runtime_settings().get("user_refresh_cooldown") or 0)
+        now_ts = time.time()
+        if cooldown > 0 and now_ts - _last_manual_groups_sync_at < cooldown:
+            # 冷却期内重复点击：走缓存，不重复出网
+            force = False
+        else:
+            _last_manual_groups_sync_at = now_ts
     try:
         # 自动构建群组→账号映射（多账号支持）
         # 该函数会按账号探测官方接口，是最慢的一环，本地优先时必须跳过。
-        group_account_map = build_account_group_detection() if include_remote else {}
+        group_account_map = (
+            build_account_group_detection(force_refresh=force, via_user=user_initiated)
+            if include_remote else {}
+        )
         # 本地目录索引与占用统计都按 TTL 缓存；写入类操作会主动失效，
         # 避免首页每次刷新都对每个群整目录 os.walk（图片/视频多时会把事件循环拖住）。
         local_ids = get_cached_local_group_ids(force_refresh=False)
@@ -5939,7 +6000,7 @@ def get_groups(include_remote: bool = True):
             try:
                 primary_cookie = get_primary_cookie()
                 if primary_cookie:
-                    groups_data = fetch_home_groups(primary_cookie)
+                    groups_data = fetch_home_groups(primary_cookie, force_refresh=force, via_user=user_initiated)
                     _account_groups_failure_state["reason"] = ""
             except Exception as e:
                 # 不阻断，降级为本地群集合。首页会周期性刷新，这里按「原因变化」去重，
@@ -8742,6 +8803,23 @@ _CRAWL_SETTING_LABELS = {
     "auto_save_images": "采集完成后自动入库图片（单次最多 300 张）",
 }
 
+# 后台刷新参数的中文名（报错文案用）
+_RUNTIME_SETTING_LABELS = {
+    "ui_pause_when_hidden": "窗口隐藏时暂停轮询",
+    "ui_revision_active_interval": "活跃时指纹间隔（毫秒）",
+    "ui_revision_idle_interval": "空闲时指纹间隔（毫秒）",
+    "ui_tasks_active_interval": "活跃时任务列表间隔（毫秒）",
+    "ui_tasks_idle_interval": "空闲时任务列表间隔（毫秒）",
+    "groups_cache_ttl": "账号群列表缓存（秒）",
+    "groups_failure_ttl": "账号群失败负缓存（秒）",
+    "account_detect_ttl": "账号探测缓存（秒）",
+    "account_detect_failure_ttl": "账号探测负缓存（秒）",
+    "user_refresh_cooldown": "手动同步冷却（秒）",
+    "share_request_gate": "探测与采集共用出网闸门",
+    "gate_min_interval": "闸门最小间隔（秒）",
+    "gate_wait_timeout": "闸门最长等待（秒）",
+}
+
 
 @app.get("/api/settings/crawl")
 def get_crawl_settings():
@@ -8793,6 +8871,61 @@ def update_crawl_settings(settings: dict):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"更新爬取设置失败: {str(e)}")
+
+
+@app.get("/api/settings/runtime")
+def get_runtime_settings():
+    """读取后台刷新与探测的时间参数（config.toml 的 [runtime]）。"""
+    try:
+        config = load_config() or {}
+        stored = config.get("runtime", {}) or {}
+        return parse_runtime_settings(stored)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"获取后台刷新设置失败: {str(e)}")
+
+
+@app.post("/api/settings/runtime")
+def update_runtime_settings(settings: dict):
+    """更新后台刷新参数并持久化到 config.toml 的 [runtime] 段（保存后立即生效）。"""
+    try:
+        payload = settings or {}
+        defaults = dict(RUNTIME_SETTING_DEFAULTS)
+        values: Dict[str, Any] = {}
+        for key, default in defaults.items():
+            raw_value = payload.get(key, default)
+            if isinstance(default, bool):
+                values[key] = parse_bool_setting(raw_value, default)
+                continue
+            try:
+                values[key] = type(default)(raw_value)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"{key} 不是有效数值")
+
+        for key, (low, high) in RUNTIME_SETTING_LIMITS.items():
+            if not low <= values[key] <= high:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{_RUNTIME_SETTING_LABELS.get(key, key)}需在 {low:g}~{high:g} 之间",
+                )
+        if values["ui_revision_active_interval"] > values["ui_revision_idle_interval"]:
+            raise HTTPException(status_code=400, detail="活跃时的指纹间隔不能大于空闲间隔")
+        if values["ui_tasks_active_interval"] > values["ui_tasks_idle_interval"]:
+            raise HTTPException(status_code=400, detail="活跃时的任务列表间隔不能大于空闲间隔")
+
+        config_path = _get_writable_config_path()
+        config_content = _read_config_text(config_path)
+        for key, value in values.items():
+            config_content = _upsert_toml_value(config_content, "runtime", key, value)
+        with open(config_path, "w", encoding="utf-8") as f:
+            f.write(config_content)
+
+        # 进程内缓存立刻失效：保存完下一次请求就按新节奏跑，不需要重启
+        invalidate_runtime_settings_cache()
+        return {"success": True, "message": "后台刷新设置已更新", "settings": values}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"更新后台刷新设置失败: {str(e)}")
 
 
 @app.get("/api/groups/{group_id}/columns/summary")
@@ -9850,10 +9983,10 @@ def update_downloader_settings(request: DownloaderSettingsRequest):
 # =========================
 # 自动账号匹配缓存与辅助函数
 # =========================
-ACCOUNT_DETECT_TTL_SECONDS = 300
+ACCOUNT_DETECT_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["account_detect_ttl"])
 # 失败（如 Cookie 失效 / 网络故障）时的短 TTL：避免每个页面请求都重跑一次
 # 数秒级网络探测，同时又能较快恢复（重新登录后最多等这么久）。
-ACCOUNT_DETECT_FAILURE_TTL_SECONDS = 30
+ACCOUNT_DETECT_FAILURE_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["account_detect_failure_ttl"])
 _account_detect_cache: Dict[str, Any] = {
     "built_at": 0,
     "group_to_account": {},
@@ -9926,7 +10059,7 @@ def _get_all_account_sources() -> List[Dict[str, Any]]:
         pass
     return sources
 
-def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict[str, Any]]:
+def build_account_group_detection(force_refresh: bool = False, via_user: bool = False) -> Dict[str, Dict[str, Any]]:
     """
     构建自动匹配映射：group_id -> 账号摘要
     遍历所有账号来源，调用官方 /v2/groups 获取其可访问群组进行比对。
@@ -9947,9 +10080,11 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
         if force_refresh:
             return None
         now_ts = time.time()
-        if cache.get("group_to_account") and now_ts - cache.get("built_at", 0) < ACCOUNT_DETECT_TTL_SECONDS:
+        detect_ttl = float(_runtime_settings().get("account_detect_ttl") or 0)
+        failure_ttl = float(_runtime_settings().get("account_detect_failure_ttl") or 0)
+        if cache.get("group_to_account") and now_ts - cache.get("built_at", 0) < detect_ttl:
             return cache["group_to_account"]
-        if cache.get("failed_at") and now_ts - cache["failed_at"] < ACCOUNT_DETECT_FAILURE_TTL_SECONDS:
+        if cache.get("failed_at") and now_ts - cache["failed_at"] < failure_ttl:
             return {}
         return None
 
@@ -9989,7 +10124,7 @@ def build_account_group_detection(force_refresh: bool = False) -> Dict[str, Dict
             if not cookie or cookie == "your_cookie_here" or not acc_id:
                 return None
             # 与首页共用同一份带 TTL 的结果：同一 Cookie 不会被重复探测
-            return acc_id, src, fetch_home_groups(cookie, force_refresh=force_refresh)
+            return acc_id, src, fetch_home_groups(cookie, force_refresh=force_refresh, via_user=via_user)
 
         if sources:
             with ThreadPoolExecutor(max_workers=min(ACCOUNT_DETECT_MAX_WORKERS, len(sources))) as pool:

@@ -1,0 +1,176 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Loader2 } from 'lucide-react';
+import { apiClient, RUNTIME_SETTING_DEFAULTS, RuntimeSettings } from '@/lib/api';
+import { toast } from 'sonner';
+
+interface RuntimeSettingsDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved?: () => void;
+}
+
+/** 数字输入保持字符串状态，便于清空重输；保存时再转成数字。 */
+type NumericKey =
+  | 'ui_revision_active_interval'
+  | 'ui_revision_idle_interval'
+  | 'ui_tasks_active_interval'
+  | 'ui_tasks_idle_interval'
+  | 'groups_cache_ttl'
+  | 'groups_failure_ttl'
+  | 'account_detect_ttl'
+  | 'account_detect_failure_ttl'
+  | 'user_refresh_cooldown'
+  | 'gate_min_interval'
+  | 'gate_wait_timeout';
+
+const NUMERIC_FIELDS: Array<{ key: NumericKey; label: string; hint: string; step?: number }> = [
+  { key: 'ui_revision_active_interval', label: '活跃时指纹间隔（毫秒）', hint: '有任务在跑时多久问一次「数据变了吗」' },
+  { key: 'ui_revision_idle_interval', label: '空闲时指纹间隔（毫秒）', hint: '没有任务时多久问一次，越长越省' },
+  { key: 'ui_tasks_active_interval', label: '活跃时任务列表间隔（毫秒）', hint: '有任务时任务列表的刷新节奏' },
+  { key: 'ui_tasks_idle_interval', label: '空闲时任务列表间隔（毫秒）', hint: '没有任务时的刷新节奏' },
+  { key: 'groups_cache_ttl', label: '账号群列表缓存（秒）', hint: '同一 Cookie 的成功结果复用多久' },
+  { key: 'groups_failure_ttl', label: '账号群失败负缓存（秒）', hint: '失败后多久不再重试，避免撞限流' },
+  { key: 'account_detect_ttl', label: '账号探测缓存（秒）', hint: '群→账号映射复用多久' },
+  { key: 'account_detect_failure_ttl', label: '账号探测负缓存（秒）', hint: '探测失败后的冷却' },
+  { key: 'user_refresh_cooldown', label: '手动同步冷却（秒）', hint: '连点「同步账号信息」时的最小间隔' },
+  { key: 'gate_min_interval', label: '闸门最小间隔（秒）', hint: '共用闸门时，两次出网至少隔多久', step: 0.5 },
+  { key: 'gate_wait_timeout', label: '闸门最长等待（秒）', hint: '探测最多为让路等多久，超时直接放行', step: 0.5 },
+];
+
+export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: RuntimeSettingsDialogProps) {
+  const [values, setValues] = useState<RuntimeSettings>(RUNTIME_SETTING_DEFAULTS);
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    apiClient.getRuntimeSettings()
+      .then((value) => {
+        if (!cancelled) setValues(value);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) setError(err instanceof Error ? err.message : '读取后台刷新设置失败');
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  const setNumber = (key: NumericKey, raw: string) => {
+    setValues((prev) => ({ ...prev, [key]: raw === '' ? 0 : Number(raw) }));
+  };
+
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await apiClient.updateRuntimeSettings(values);
+      toast.success('后台刷新设置已保存，已生效');
+      onSaved?.();
+      onOpenChange(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存后台刷新设置失败');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>后台刷新与探测</DialogTitle>
+          <DialogDescription>
+            这些参数决定「页面多久刷一次」和「后台探测多久出网一次」。保存后立即生效，不需要重启。
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="min-h-0 space-y-4 overflow-y-auto pr-1">
+          {loading ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" />正在读取…
+            </div>
+          ) : (
+            <>
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={values.ui_pause_when_hidden}
+                  onChange={(event) => setValues((prev) => ({ ...prev, ui_pause_when_hidden: event.target.checked }))}
+                />
+                <span>
+                  窗口隐藏时暂停轮询
+                  <span className="block text-xs text-muted-foreground">应用缩到托盘时不再刷新，恢复窗口立即补一次。</span>
+                </span>
+              </label>
+
+              <div className="grid gap-3 sm:grid-cols-2">
+                {NUMERIC_FIELDS.map((field) => (
+                  <div key={field.key} className="space-y-1">
+                    <Label htmlFor={field.key} className="text-xs">{field.label}</Label>
+                    <Input
+                      id={field.key}
+                      type="number"
+                      min={0}
+                      step={field.step ?? 1}
+                      value={String(values[field.key])}
+                      onChange={(event) => setNumber(field.key, event.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">{field.hint}</p>
+                  </div>
+                ))}
+              </div>
+
+              <label className="flex items-start gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={values.share_request_gate}
+                  onChange={(event) => setValues((prev) => ({ ...prev, share_request_gate: event.target.checked }))}
+                />
+                <span>
+                  探测与采集共用出网闸门
+                  <span className="block text-xs text-muted-foreground">
+                    打开后，后台探测会按「闸门最小间隔」给采集让路；只让最小间隔，不排采集的长休眠，等待超时就放行。
+                    用户手动同步不受影响。
+                  </span>
+                </span>
+              </label>
+
+              {error && <p className="text-sm text-destructive">{error}</p>}
+            </>
+          )}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={saving}>取消</Button>
+          <Button onClick={() => void save()} disabled={loading || saving}>
+            {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
+            保存
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
