@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from backend import db_path_manager as db_path_module
+from backend import file_routes
 from backend.zsxq_file_downloader import ZSXQFileDownloader
 
 
@@ -35,9 +36,10 @@ def backend_main(tmp_path_factory):
 @pytest.fixture
 def client(backend_main, monkeypatch):
     monkeypatch.setattr(backend_main, "API_TOKEN", "")
-    monkeypatch.setattr(backend_main, "create_task", Mock(return_value="task-test"))
+    # 文件域路由已搬到 file_routes（第十刀），任务五件套打实现模块才生效。
+    monkeypatch.setattr(file_routes, "create_task", Mock(return_value="task-test"))
     spawn = Mock()
-    monkeypatch.setattr(backend_main, "_spawn_task_worker", spawn)
+    monkeypatch.setattr(file_routes, "_spawn_task_worker", spawn)
     # 不进入 lifespan，避免启动调度器或执行任何真实采集。
     yield TestClient(backend_main.app), spawn
 
@@ -132,17 +134,17 @@ def mock_download_task(backend_main, monkeypatch):
         "get_db_path_manager",
         Mock(return_value=SimpleNamespace(get_files_db_path=Mock(return_value="unused.db"))),
     )
-    monkeypatch.setattr(backend_main, "get_cookie_for_group", Mock(return_value="test-cookie"))
-    monkeypatch.setattr(backend_main, "update_task", Mock())
-    monkeypatch.setattr(backend_main, "add_task_log", Mock())
-    monkeypatch.setattr(backend_main, "is_task_stopped", Mock(return_value=False))
+    monkeypatch.setattr(file_routes, "get_cookie_for_group", Mock(return_value="test-cookie"))
+    monkeypatch.setattr(file_routes, "update_task", Mock())
+    monkeypatch.setattr(file_routes, "add_task_log", Mock())
+    monkeypatch.setattr(file_routes, "is_task_stopped", Mock(return_value=False))
     return downloader
 
 
 def test_none_mode_skips_collection_and_passes_filters(backend_main, monkeypatch):
     downloader = mock_download_task(backend_main, monkeypatch)
 
-    backend_main.run_file_download_task(
+    file_routes.run_file_download_task(
         "task-none", "123", None, "create_time",
         collect_mode="none", status_filter="failed", file_ids=["102", "103"],
     )
@@ -163,7 +165,7 @@ def test_none_mode_skips_collection_and_passes_filters(backend_main, monkeypatch
 def test_default_task_mode_keeps_incremental_collection(backend_main, monkeypatch):
     downloader = mock_download_task(backend_main, monkeypatch)
 
-    backend_main.run_file_download_task("task-default", "123", None, "download_count")
+    file_routes.run_file_download_task("task-default", "123", None, "download_count")
 
     downloader.collect_incremental_files.assert_called_once_with()
     assert downloader.download_files_from_database.call_args.kwargs["status_filter"] == "pending"
@@ -229,22 +231,22 @@ def test_download_endpoint_rejects_invalid_collect_mode(client):
 
 
 def test_download_request_keeps_string_ids_and_rejects_invalid_values(backend_main):
-    request = backend_main.FileDownloadRequest(
+    request = file_routes.FileDownloadRequest(
         collect_mode="none", status_filter="failed", file_ids=[" 82811852151825212 "]
     )
     assert request.collect_mode == "none"
     assert request.status_filter == "failed"
     assert request.file_ids == ["82811852151825212"]
-    assert backend_main.FileDownloadRequest().collect_mode is None
-    assert backend_main.FileDownloadRequest().status_filter == "pending"
-    assert backend_main.FileDownloadRequest().file_ids is None
+    assert file_routes.FileDownloadRequest().collect_mode is None
+    assert file_routes.FileDownloadRequest().status_filter == "pending"
+    assert file_routes.FileDownloadRequest().file_ids is None
 
     with pytest.raises(ValidationError):
-        backend_main.FileDownloadRequest(file_ids=[82811852151825212])
+        file_routes.FileDownloadRequest(file_ids=[82811852151825212])
     with pytest.raises(ValidationError):
-        backend_main.FileDownloadRequest(file_ids=[""])
+        file_routes.FileDownloadRequest(file_ids=[""])
     with pytest.raises(ValidationError):
-        backend_main.FileDownloadRequest(status_filter="failed OR 1=1")
+        file_routes.FileDownloadRequest(status_filter="failed OR 1=1")
 
 
 def test_download_endpoint_forwards_new_filters(client):

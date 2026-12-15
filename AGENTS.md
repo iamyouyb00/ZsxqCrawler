@@ -403,7 +403,10 @@
    `download_topic_archive_response`、`remove_sqlite_file`——这两个都是 main 侧其它路由
    （群导出、删除群）在用的共用函数，不能跟着搬；注入同样用晚绑定 lambda）。
    **搬移时先跑「域内外引用收敛」**：用 AST 取顶层对象与互相引用，把「只被域内引用」的闭包整体搬走，
-   任何被域外调用点引用的名字停下来走 `configure()`。按此法 `main.py` 已从 12322 行降到 3975 行。
+   任何被域外调用点引用的名字停下来走 `configure()`。按此法 `main.py` 已从 12322 行降到 3290 行。
+   文件域（`file_routes` 8 条路由 + 11 个对象：文件列表/采集/批量下载/单文件下载/状态/统计/清空，
+   含 `FileDownloadRequest`、`run_file_download_task`、`run_single_file_download_task_with_info`，
+   只注入 1 项 `remove_sqlite_file`——它与「删除群」「清空话题库」共用同一份清理逻辑）。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -477,6 +480,7 @@
 | `backend/columns_routes.py` | 专栏域 router（10 条路由：列表/详情/评论/摘要/采集任务/导出/统计/删除）+ `_fetch_columns_task`/`_download_column_file`/`_hydrate_column_topic_detail`；注入 2 项 `download_topic_archive_response`、`trigger_crawl_image_backfill`，未装配即抛 `RuntimeError` |
 | `backend/image_routes.py` | 图片入库域 router + 实现（43 个函数 / 6 组常量与状态）：`run_image_backfill_task`、`trigger_crawl_image_backfill`、`resume_incomplete_image_backfills`、话题图片状态/保存/删除、`/api/proxy-image` 安全代理、`/api/images/*`；`_topic_image_jobs`/`_topic_image_locks`/`_topic_image_generations`/`_auto_backfill_active` 的唯一份在这里，对 main 暴露 `active_topic_image_jobs(group_id)` 访问器；注入 2 项 `fetch_home_groups`、`get_local_group_meta`（晚绑定 lambda，保证测试 patch main 仍生效） |
 | `backend/topic_routes.py` | 话题域 router + 实现（15 条路由 / 20 个对象）：话题列表 `GET /api/topics`、详情、`export-md`、`export-pdf`+`export-pdf-task`+`/api/pdf-exports/{id}/download`、`refresh`、`fetch-comments`、`DELETE` 单帖、`fetch-single`、标签两条、`GET/DELETE /api/groups/{id}/topics`、`POST /api/topics/clear/{id}`；含 `_build_export_document`/`_fetch_article_markdown`/`_resolve_pdf_topic_ids`/`run_pdf_export_task`/`TopicsPdfExportRequest`；注入 2 项 `download_topic_archive_response`、`remove_sqlite_file`（晚绑定 lambda） |
+| `backend/file_routes.py` | 文件域 router + 实现（8 条路由 / 11 个对象）：`POST /api/files/collect|download|download-single`、`GET /api/files/status|check-local|stats/{group_id}`、`GET /api/files/{group_id}`、`POST /api/files/clear/{group_id}`；含 `FileDownloadRequest`、`run_file_download_task`、`run_single_file_download_task_with_info`；注入 1 项 `remove_sqlite_file`（与删除群/清空话题库共用，晚绑定 lambda）；下载并发闸 `file_downloader_instances` 仍取自 `runtime_state`，模块内不复制状态 |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
 | `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |

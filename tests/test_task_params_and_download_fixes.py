@@ -110,7 +110,8 @@ def test_create_task_without_params_does_not_write_row(backend_main, monkeypatch
 def test_pydantic_model_params_are_json_serializable(backend_main):
     """传模型对象也应能落库（内部统一转 dict）。"""
     from backend import task_params_store
-    from backend.main import FileDownloadRequest
+    # 文件域已搬到 file_routes（第十刀）
+    from backend.file_routes import FileDownloadRequest
 
     ok = task_params_store.save_task_params(
         "task_params_demo_model",
@@ -157,8 +158,10 @@ def test_skipped_counts_as_downloaded(backend_main, tmp_path, monkeypatch):
     db.conn.commit()
     db.close()
 
-    monkeypatch.setattr(backend_main, "_open_local_files_db", lambda gid: ZSXQFileDatabase(db_path))
-    stats = backend_main.get_file_stats("1")["download_stats"]
+    from backend import file_routes
+
+    monkeypatch.setattr(file_routes, "_open_local_files_db", lambda gid: ZSXQFileDatabase(db_path))
+    stats = file_routes.get_file_stats("1")["download_stats"]
 
     assert stats["total_files"] == 4
     assert stats["downloaded"] == 2  # completed + skipped
