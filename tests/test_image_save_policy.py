@@ -13,6 +13,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from backend import image_routes
 from backend import image_blob_store
 from backend.zsxq_database import ZSXQDatabase
 
@@ -40,38 +41,38 @@ def backend_main(tmp_path_factory):
 def test_crawl_image_backfill_respects_global_switch(backend_main, monkeypatch):
     calls = []
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "load_crawl_settings",
         lambda _loader: {"auto_save_images": False},
     )
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "trigger_auto_image_backfill",
         lambda *args, **kwargs: calls.append((args, kwargs)) or "task-1",
     )
 
-    assert backend_main.trigger_crawl_image_backfill("123", source_task_id="crawl-1") is None
+    assert image_routes.trigger_crawl_image_backfill("123", source_task_id="crawl-1") is None
     assert calls == []
 
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "load_crawl_settings",
         lambda _loader: {"auto_save_images": True},
     )
-    assert backend_main.trigger_crawl_image_backfill("123", source_task_id="crawl-1") == "task-1"
+    assert image_routes.trigger_crawl_image_backfill("123", source_task_id="crawl-1") == "task-1"
     assert calls == [(("123",), {"source_task_id": "crawl-1", "log_callback": None})]
 
 
 def test_proxy_image_browsing_does_not_backfill_blob(backend_main, monkeypatch):
     backfill = Mock()
-    monkeypatch.setattr(backend_main, "_backfill_blob_from_url", backfill)
+    monkeypatch.setattr(image_routes, "_backfill_blob_from_url", backfill)
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "_load_proxy_image_sync",
         lambda _url, _group_id: (b"image-bytes", "image/png", "MISS"),
     )
 
-    response = asyncio.run(backend_main.proxy_image("https://images.zsxq.com/a.png", "123"))
+    response = asyncio.run(image_routes.proxy_image("https://images.zsxq.com/a.png", "123"))
 
     assert response.body == b"image-bytes"
     assert response.headers["X-Cache-Status"] == "MISS"
@@ -168,21 +169,21 @@ def topic_save_env(backend_main, monkeypatch, tmp_path):
     conn.close()
 
     key = ("123", 456)
-    backend_main._topic_image_jobs.clear()
-    backend_main._topic_image_generations.clear()
-    backend_main._topic_image_locks.clear()
-    monkeypatch.setattr(backend_main, "_validate_topic_image_topic", lambda _gid, _tid: key)
-    monkeypatch.setattr(backend_main, "_topic_image_db_paths", lambda _gid: [str(db_path)])
+    image_routes._topic_image_jobs.clear()
+    image_routes._topic_image_generations.clear()
+    image_routes._topic_image_locks.clear()
+    monkeypatch.setattr(image_routes, "_validate_topic_image_topic", lambda _gid, _tid: key)
+    monkeypatch.setattr(image_routes, "_topic_image_db_paths", lambda _gid: [str(db_path)])
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "get_image_cache_manager",
         lambda _gid: SimpleNamespace(get_cached_path=lambda _url: None),
     )
-    monkeypatch.setattr(backend_main, "_spawn_task_worker", lambda *_args: None)
+    monkeypatch.setattr(image_routes, "_spawn_task_worker", lambda *_args: None)
 
     stopped = []
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "_request_topic_image_save_stop",
         lambda task_id: stopped.append(task_id),
     )
@@ -203,27 +204,27 @@ def topic_save_env(backend_main, monkeypatch, tmp_path):
         }
         return task_id
 
-    monkeypatch.setattr(backend_main, "create_task", fake_create_task)
+    monkeypatch.setattr(image_routes, "create_task", fake_create_task)
     yield SimpleNamespace(
         key=key,
         db_path=str(db_path),
         created=created,
         stopped=stopped,
-        request=backend_main.TopicImageSaveRequest,
+        request=image_routes.TopicImageSaveRequest,
     )
     for task_id in created:
         backend_main.current_tasks.pop(task_id, None)
-    backend_main._topic_image_jobs.clear()
-    backend_main._topic_image_generations.clear()
-    backend_main._topic_image_locks.clear()
+    image_routes._topic_image_jobs.clear()
+    image_routes._topic_image_generations.clear()
+    image_routes._topic_image_locks.clear()
 
 
 def test_topic_save_deduplicates_and_disable_deletes_local_images(
     backend_main, topic_save_env
 ):
     enabled = topic_save_env.request(enabled=True)
-    first = backend_main.set_topic_image_save("123", "456", enabled)
-    second = backend_main.set_topic_image_save("123", "456", enabled)
+    first = image_routes.set_topic_image_save("123", "456", enabled)
+    second = image_routes.set_topic_image_save("123", "456", enabled)
 
     assert first["saving"] is True
     assert second["deduplicated"] is True
@@ -237,14 +238,14 @@ def test_topic_save_deduplicates_and_disable_deletes_local_images(
     conn.commit()
     conn.close()
 
-    disabled = backend_main.set_topic_image_save(
+    disabled = image_routes.set_topic_image_save(
         "123", "456", topic_save_env.request(enabled=False)
     )
 
     assert disabled["enabled"] is False
     assert disabled["saving"] is False
     assert topic_save_env.stopped == [first["task_id"]]
-    assert topic_save_env.key not in backend_main._topic_image_jobs
+    assert topic_save_env.key not in image_routes._topic_image_jobs
 
     conn = sqlite3.connect(topic_save_env.db_path)
     rows = conn.execute(
@@ -264,15 +265,15 @@ def test_topic_save_worker_start_failure_cleans_job_mapping(
     def fail_to_start(*_args):
         raise RuntimeError("worker start failed")
 
-    monkeypatch.setattr(backend_main, "_spawn_task_worker", fail_to_start)
+    monkeypatch.setattr(image_routes, "_spawn_task_worker", fail_to_start)
 
     with pytest.raises(backend_main.HTTPException) as exc_info:
-        backend_main.set_topic_image_save(
+        image_routes.set_topic_image_save(
             "123", "456", topic_save_env.request(enabled=True)
         )
 
     assert exc_info.value.status_code == 500
-    assert topic_save_env.key not in backend_main._topic_image_jobs
+    assert topic_save_env.key not in image_routes._topic_image_jobs
 
 
 def test_topic_save_close_waits_for_task_creation_and_cancels_it(
@@ -297,7 +298,7 @@ def test_topic_save_close_waits_for_task_creation_and_cancels_it(
 
     def enable():
         try:
-            backend_main.set_topic_image_save(
+            image_routes.set_topic_image_save(
                 "123", "456", topic_save_env.request(enabled=True)
             )
         except Exception as exc:  # pragma: no cover - 线程异常需要显式带出
@@ -305,7 +306,7 @@ def test_topic_save_close_waits_for_task_creation_and_cancels_it(
 
     def disable():
         try:
-            backend_main.set_topic_image_save(
+            image_routes.set_topic_image_save(
                 "123", "456", topic_save_env.request(enabled=False)
             )
         except Exception as exc:  # pragma: no cover
@@ -330,4 +331,4 @@ def test_topic_save_close_waits_for_task_creation_and_cancels_it(
     assert close_done.is_set()
     assert len(topic_save_env.created) == 1
     assert topic_save_env.stopped == topic_save_env.created
-    assert topic_save_env.key not in backend_main._topic_image_jobs
+    assert topic_save_env.key not in image_routes._topic_image_jobs

@@ -7,11 +7,7 @@ from unittest.mock import patch
 
 import requests
 
-from backend.main import (
-    _collect_image_urls_from_node,
-    _fetch_topic_image_urls,
-    _topic_refresh_failure_detail,
-)
+from backend.image_routes import _collect_image_urls_from_node, _fetch_topic_image_urls, _topic_refresh_failure_detail
 
 
 class _Response:
@@ -27,7 +23,7 @@ class _Response:
 
 
 class TopicImageRefreshTest(unittest.TestCase):
-    @patch("backend.main.retry_wait_seconds", return_value=0)
+    @patch("backend.image_routes.retry_wait_seconds", return_value=0)
     @patch("backend.main.requests.get")
     def test_real_1059_is_rate_limited_for_int_and_string_codes(self, get, _wait):
         for code in (1059, "1059"):
@@ -44,7 +40,7 @@ class TopicImageRefreshTest(unittest.TestCase):
                 # 1059 是瞬时风控：一次命中不能直接判失败，必须重试到上限
                 self.assertGreater(get.call_count, 1)
 
-    @patch("backend.main.retry_wait_seconds", return_value=0)
+    @patch("backend.image_routes.retry_wait_seconds", return_value=0)
     @patch("backend.main.requests.get")
     def test_1059_then_success_recovers_in_same_refresh(self, get, _wait):
         get.side_effect = [
@@ -63,7 +59,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.urls, {"7": "https://x/a"})
         self.assertEqual(get.call_count, 2)
 
-    @patch("backend.main.retry_wait_seconds", return_value=0)
+    @patch("backend.image_routes.retry_wait_seconds", return_value=0)
     @patch("backend.main.requests.get")
     def test_1059_retry_is_bounded_by_global_limit(self, get, _wait):
         from backend.zsxq_retry import GLOBAL_API_MAX_RETRIES
@@ -106,7 +102,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.http_status, 401)
         self.assertEqual(result.error_type, "HTTP 401")
 
-    @patch("backend.main.retry_wait_seconds", return_value=0)
+    @patch("backend.image_routes.retry_wait_seconds", return_value=0)
     @patch("backend.main.requests.get")
     def test_timeout_preserves_exception_type(self, get, _wait):
         get.side_effect = requests.Timeout("timeout")
@@ -117,7 +113,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertIsNone(result.http_status)
         self.assertEqual(result.error_type, "Timeout")
 
-    @patch("backend.main.retry_wait_seconds", return_value=0)
+    @patch("backend.image_routes.retry_wait_seconds", return_value=0)
     @patch("backend.main.requests.get")
     def test_invalid_json_and_payload_are_not_rate_limited(self, get, _wait):
         get.return_value = _Response(json_error=ValueError("invalid json"))

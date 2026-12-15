@@ -17,6 +17,7 @@ import os
 import sqlite3
 
 import pytest
+from backend import image_routes
 from backend import crawler_registry  # noqa: E402
 
 
@@ -92,7 +93,7 @@ def test_probe_marks_401_as_invalid(backend_main, monkeypatch):
         raise Exception("API返回失败: code=401, Unauthorized")
 
     monkeypatch.setattr(backend_main, "fetch_home_groups", fake_fetch)
-    assert backend_main.probe_cookie_health("some-cookie") == backend_main.COOKIE_HEALTH_INVALID
+    assert image_routes.probe_cookie_health("some-cookie") == image_routes.COOKIE_HEALTH_INVALID
 
 
 def test_probe_keeps_network_error_unknown(backend_main, monkeypatch):
@@ -100,14 +101,14 @@ def test_probe_keeps_network_error_unknown(backend_main, monkeypatch):
         raise Exception("Connection reset by peer")
 
     monkeypatch.setattr(backend_main, "fetch_home_groups", fake_fetch)
-    assert backend_main.probe_cookie_health("some-cookie") == backend_main.COOKIE_HEALTH_UNKNOWN
+    assert image_routes.probe_cookie_health("some-cookie") == image_routes.COOKIE_HEALTH_UNKNOWN
 
 
 def test_probe_ok_when_groups_fetched(backend_main, monkeypatch):
     monkeypatch.setattr(
         backend_main, "fetch_home_groups", lambda cookie, force_refresh=False: [{"group_id": 1}]
     )
-    assert backend_main.probe_cookie_health("some-cookie") == backend_main.COOKIE_HEALTH_OK
+    assert image_routes.probe_cookie_health("some-cookie") == image_routes.COOKIE_HEALTH_OK
 
 
 def test_probe_uses_known_invalid_cache_without_request(backend_main, monkeypatch):
@@ -120,7 +121,7 @@ def test_probe_uses_known_invalid_cache_without_request(backend_main, monkeypatc
         raise AssertionError("已确认失效的 Cookie 不应再探测")
 
     monkeypatch.setattr(backend_main, "fetch_home_groups", fail_fetch)
-    assert backend_main.probe_cookie_health("dead-cookie") == backend_main.COOKIE_HEALTH_INVALID
+    assert image_routes.probe_cookie_health("dead-cookie") == image_routes.COOKIE_HEALTH_INVALID
     backend_main.clear_account_detect_cache()
 
 
@@ -141,9 +142,9 @@ def test_backfill_stops_immediately_on_invalid_cookie(
 
     def fake_probe(cookie, force_refresh=False):
         calls.append("probe")
-        return backend_main.COOKIE_HEALTH_INVALID
+        return image_routes.COOKIE_HEALTH_INVALID
 
-    monkeypatch.setattr(backend_main, "probe_cookie_health", fake_probe)
+    monkeypatch.setattr(image_routes, "probe_cookie_health", fake_probe)
 
     fetched = []
 
@@ -159,7 +160,7 @@ def test_backfill_stops_immediately_on_invalid_cookie(
 
     m.current_tasks.clear()
     task_id = m.create_task("image_backfill", f"图片入库 ({group_id}，测试)", group_id)
-    m.run_image_backfill_task(task_id, group_id, limit=0)
+    image_routes.run_image_backfill_task(task_id, group_id, limit=0)
 
     assert calls == ["probe"]
     assert fetched == [], "Cookie 已失效时不应发起任何图片下载"

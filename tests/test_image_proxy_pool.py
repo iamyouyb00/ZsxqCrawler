@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """图片代理执行器隔离与失败负缓存。
 
+from backend import image_routes
 对应缺陷：页面翻到图片多的一页后，本地 BLOB 图片迟迟不加载。
 根因是远程图片代理（最长 20s）占满了 sync 端点共用的默认线程池，
 本地 BLOB 读库排在队尾。这里验证代理下载确实走独立执行器，
@@ -8,6 +9,8 @@
 """
 
 from __future__ import annotations
+
+from backend import image_routes
 
 import asyncio
 import importlib
@@ -61,9 +64,9 @@ def test_proxy_image_runs_inside_dedicated_executor(backend_main, monkeypatch):
         observed["thread"] = threading.current_thread().name
         return b"bytes", "image/png", "MISS"
 
-    monkeypatch.setattr(backend_main, "_load_proxy_image_sync", fake_load)
+    monkeypatch.setattr(image_routes, "_load_proxy_image_sync", fake_load)
 
-    response = asyncio.run(backend_main.proxy_image("https://images.zsxq.com/a.png", "123"))
+    response = asyncio.run(image_routes.proxy_image("https://images.zsxq.com/a.png", "123"))
 
     assert response.body == b"bytes"
     assert observed["thread"].startswith("img-proxy"), observed["thread"]
@@ -96,22 +99,22 @@ def test_load_proxy_image_fast_fails_without_second_download(backend_main, monke
     fake_manager = Mock()
     fake_manager.is_cached.return_value = False
     fake_manager.download_and_cache = download
-    monkeypatch.setattr(backend_main, "get_image_cache_manager", lambda _gid: fake_manager)
+    monkeypatch.setattr(image_routes, "get_image_cache_manager", lambda _gid: fake_manager)
 
     with pytest.raises(HTTPException) as first:
-        backend_main._load_proxy_image_sync("https://images.zsxq.com/a.png", "123")
+        image_routes._load_proxy_image_sync("https://images.zsxq.com/a.png", "123")
     assert first.value.status_code == 404
     assert download.call_count == 1
 
     # 第二次直接命中负缓存，不再排队等一次超时
     with pytest.raises(HTTPException) as second:
-        backend_main._load_proxy_image_sync("https://images.zsxq.com/a.png", "123")
+        image_routes._load_proxy_image_sync("https://images.zsxq.com/a.png", "123")
     assert second.value.status_code == 404
     assert download.call_count == 1
 
     # 其它群组不受影响（Cookie 不同，结果可能不同）
     with pytest.raises(HTTPException):
-        backend_main._load_proxy_image_sync("https://images.zsxq.com/a.png", "456")
+        image_routes._load_proxy_image_sync("https://images.zsxq.com/a.png", "456")
     assert download.call_count == 2
 
 
@@ -125,12 +128,12 @@ def test_success_clears_negative_cache(backend_main, monkeypatch, tmp_path):
     fake_manager = Mock()
     fake_manager.is_cached.return_value = True
     fake_manager.get_cached_path.return_value = image_file
-    monkeypatch.setattr(backend_main, "get_image_cache_manager", lambda _gid: fake_manager)
+    monkeypatch.setattr(image_routes, "get_image_cache_manager", lambda _gid: fake_manager)
 
     key = image_request_pool.proxy_failure_key("123", "https://images.zsxq.com/a.png")
     image_request_pool.remember_proxy_failure(key, "上次失败", now=0.0)
 
-    content, content_type, status = backend_main._load_proxy_image_sync(
+    content, content_type, status = image_routes._load_proxy_image_sync(
         "https://images.zsxq.com/a.png", "123"
     )
 

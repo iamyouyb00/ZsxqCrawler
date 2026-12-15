@@ -388,7 +388,16 @@
    `_open_local_topics_db`、`_open_local_files_db`、`_validate_public_https_url`、`_async_get_public_https`、
    `_download_markdown_response`，纯 import 无需注入）、
    专栏域（`columns_routes` 10 条路由 + 专栏采集任务/导出/摘要，只注入 2 项：
-   `download_topic_archive_response`、`trigger_crawl_image_backfill`）。
+   `download_topic_archive_response`、`trigger_crawl_image_backfill`）、
+   图片入库域（`image_routes` 43 个函数 + 6 组常量/状态：BLOB 入库回填、话题图片保存/删除/
+   状态、`/api/proxy-image` 安全代理、7 条 `/api/images/*` 与 2 条话题图片路由，只注入 2 项：
+   `fetch_home_groups`、`get_local_group_meta`）。
+   **图片域的锁与 dict 必须跟着域一起搬**：`_topic_image_jobs` / `_topic_image_locks` /
+   `_topic_image_generations` / `_auto_backfill_active` 及各自锁只能有一份，main 侧不得保留副本，
+   否则「关开话题图片保存」的并发保护会分裂。main 的群话题列表要读运行中的保存状态时，
+   走 `image_routes.active_topic_image_jobs(group_id)` 访问器，不要直接碰 dict。
+   注入一律用**晚绑定 lambda**（`fetch_home_groups=lambda *a, **k: fetch_home_groups(*a, **k)`）：
+   早绑定会让测试 patch `main.fetch_home_groups` 打不中。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -460,6 +469,7 @@
 | `backend/schedule_routes.py` | 定时调度域 router（`/api/settings/schedule` GET/POST、`/api/schedule/run-now`、`/api/schedule/skip-current`）+ `run_scheduled_cycle_task`/`trigger_scheduled_cycle`；注入 `get_schedule_manager`（晚绑定 lambda 读 main 的 `_schedule_manager`）、`_topic_time_reached_window`、`capture_topic_time_baseline`、`check_topic_time_progress`、`scan_local_groups`、`trigger_crawl_image_backfill` |
 | `backend/crawl_helpers.py` | 通用出网/缓存/打开数据库工具（第八刀 1/3 从 main 抽出）：`async_requests_get`、`build_stealth_headers`、页面出网缓存 `_page_cache_get/_put`/`clear_page_outbound_cache`、`_runtime_settings`/`_note_rate_limit`/`_apply_probe_gate`、`_open_local_topics_db`/`_open_local_files_db`、`_validate_public_https_url`/`_async_get_public_https`/`_download_markdown_response`；只依赖独立模块，不需要 configure 注入，main 与各路由域共用同一份缓存对象 |
 | `backend/columns_routes.py` | 专栏域 router（10 条路由：列表/详情/评论/摘要/采集任务/导出/统计/删除）+ `_fetch_columns_task`/`_download_column_file`/`_hydrate_column_topic_detail`；注入 2 项 `download_topic_archive_response`、`trigger_crawl_image_backfill`，未装配即抛 `RuntimeError` |
+| `backend/image_routes.py` | 图片入库域 router + 实现（43 个函数 / 6 组常量与状态）：`run_image_backfill_task`、`trigger_crawl_image_backfill`、`resume_incomplete_image_backfills`、话题图片状态/保存/删除、`/api/proxy-image` 安全代理、`/api/images/*`；`_topic_image_jobs`/`_topic_image_locks`/`_topic_image_generations`/`_auto_backfill_active` 的唯一份在这里，对 main 暴露 `active_topic_image_jobs(group_id)` 访问器；注入 2 项 `fetch_home_groups`、`get_local_group_meta`（晚绑定 lambda，保证测试 patch main 仍生效） |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
 | `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |

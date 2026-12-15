@@ -57,7 +57,7 @@ IS_WIN = os.name == "nt"
 # 第七刀 2/3 把统计域（reset_all_local_data / get_database_stats）搬进 stats_routes 后
 # 再降到 141——原来那两段里的未标注局部变量随代码一起搬走并被新模块标注补齐。
 # 这个数字是棘轮：只能往下调，新增必须在本轮改掉或单独评审后调整基线。
-MYPY_BASELINE_ERRORS = 141
+MYPY_BASELINE_ERRORS = 140
 
 
 class Result:

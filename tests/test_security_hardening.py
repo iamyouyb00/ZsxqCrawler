@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from backend import image_routes
 from backend import columns_routes  # 专栏域与通用出网工具都已搬出 main，patch 必须打实现模块
 from backend import crawl_helpers
 from backend import image_cache_manager
@@ -291,9 +292,9 @@ def test_article_fetch_rejects_private_dns_and_strips_credentials(backend_main, 
 
 def test_proxy_cache_cannot_bypass_url_validation(backend_main, monkeypatch):
     manager = Mock()
-    monkeypatch.setattr(backend_main, "get_image_cache_manager", Mock(return_value=manager))
+    monkeypatch.setattr(image_routes, "get_image_cache_manager", Mock(return_value=manager))
     with pytest.raises(ValueError):
-        backend_main._load_proxy_image_sync("https://evil.example/a.png", "1")
+        image_routes._load_proxy_image_sync("https://evil.example/a.png", "1")
     manager.is_cached.assert_not_called()
 
 
@@ -464,8 +465,8 @@ def test_auto_backfill_inherits_parent_group_lease(backend_main, monkeypatch):
         entered.set()
         release.wait(2)
 
-    monkeypatch.setattr(backend_main, "run_image_backfill_task", run_backfill)
-    child_id = backend_main.trigger_auto_image_backfill("667788", source_task_id=parent_id, limit=1)
+    monkeypatch.setattr(image_routes, "run_image_backfill_task", run_backfill)
+    child_id = image_routes.trigger_auto_image_backfill("667788", source_task_id=parent_id, limit=1)
     try:
         assert entered.wait(2)
         child_done = backend_main._task_worker_events[child_id]

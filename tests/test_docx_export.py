@@ -5,6 +5,7 @@ import io
 import sqlite3
 import zipfile
 
+from backend import image_routes
 from backend import image_blob_store
 from backend.zsxq_docx_exporter import build_topics_docx, clean_text
 
@@ -130,7 +131,6 @@ def test_no_topics_produces_valid_document():
 
 def test_blob_lookup_prefers_database_over_remote(tmp_path, monkeypatch):
     """图片解析器必须先查数据库 BLOB，命中时不应发起远程下载。"""
-    from backend import main as backend_main
 
     db_path = tmp_path / "zsxq_topics_888.db"
     conn = sqlite3.connect(str(db_path))
@@ -165,10 +165,10 @@ def test_blob_lookup_prefers_database_over_remote(tmp_path, monkeypatch):
             remote_calls.append(url)
             return False, None, "should not be called"
 
-    monkeypatch.setattr(backend_main, "get_db_path_manager", lambda: _PathManager())
-    monkeypatch.setattr(backend_main, "get_image_cache_manager", lambda _gid: _Cache())
+    monkeypatch.setattr(image_routes, "get_db_path_manager", lambda: _PathManager())
+    monkeypatch.setattr(image_routes, "get_image_cache_manager", lambda _gid: _Cache())
 
-    resolver = backend_main._topic_image_bytes_resolver("888")
+    resolver = image_routes._topic_image_bytes_resolver("888")
     result = resolver({"image_id": 42, "original": {"url": "https://x/42.png"}})
 
     assert result is not None
@@ -180,7 +180,6 @@ def test_blob_lookup_prefers_database_over_remote(tmp_path, monkeypatch):
 
 def test_remote_fallback_used_when_blob_missing(tmp_path, monkeypatch):
     """BLOB 未命中时回退远程，并复用本地缓存文件。"""
-    from backend import main as backend_main
 
     image_file = tmp_path / "cached.png"
     image_file.write_bytes(_png_bytes())
@@ -202,10 +201,10 @@ def test_remote_fallback_used_when_blob_missing(tmp_path, monkeypatch):
             remote_calls.append(url)
             return True, str(image_file), None
 
-    monkeypatch.setattr(backend_main, "get_db_path_manager", lambda: _PathManager())
-    monkeypatch.setattr(backend_main, "get_image_cache_manager", lambda _gid: _Cache())
+    monkeypatch.setattr(image_routes, "get_db_path_manager", lambda: _PathManager())
+    monkeypatch.setattr(image_routes, "get_image_cache_manager", lambda _gid: _Cache())
 
-    resolver = backend_main._topic_image_bytes_resolver("888")
+    resolver = image_routes._topic_image_bytes_resolver("888")
     result = resolver({"image_id": 99, "original": {"url": "https://x/99.png"}})
 
     assert result is not None

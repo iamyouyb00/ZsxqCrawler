@@ -69,7 +69,7 @@ add_task_log: Callable[..., None] = _not_configured("add_task_log")
 is_task_stopped: Callable[[str], bool] = _not_configured("is_task_stopped")
 complete_crawl_task: Callable[..., None] = _not_configured("complete_crawl_task")
 spawn_task_worker: Callable[..., None] = _not_configured("spawn_task_worker")
-trigger_crawl_image_backfill: Callable[..., None] = _not_configured("trigger_crawl_image_backfill")
+trigger_crawl_image_backfill: Callable[..., Any] = _not_configured("trigger_crawl_image_backfill")
 
 
 def configure(
@@ -84,7 +84,7 @@ def configure(
     is_task_stopped: Callable[[str], bool],
     complete_crawl_task: Callable[..., None],
     spawn_task_worker: Callable[..., None],
-    trigger_crawl_image_backfill: Callable[..., None],
+    trigger_crawl_image_backfill: Callable[..., Any],
 ) -> None:
     """装配 main 侧能力；在 ``app.include_router`` 之后、首请求之前调用一次。"""
     globals().update(

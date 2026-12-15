@@ -1,3 +1,4 @@
+from backend import image_routes
 # -*- coding: utf-8 -*-
 """图片入库「中断可续跑 + 完成度可验证」的回归测试。
 
@@ -128,10 +129,10 @@ def test_mark_stopped_excluded_from_resume(progress_store, backend_main, monkeyp
 
     started = []
     monkeypatch.setattr(
-        backend_main, "trigger_auto_image_backfill",
+        image_routes, "trigger_auto_image_backfill",
         lambda group_id, **kw: started.append(group_id) or "task_x",
     )
-    backend_main.resume_incomplete_image_backfills()
+    image_routes.resume_incomplete_image_backfills()
     assert "909" not in started
 
 
@@ -186,12 +187,12 @@ def test_resume_enqueues_incomplete_groups(backend_main, progress_store, monkeyp
 
     started = []
     monkeypatch.setattr(
-        backend_main,
+        image_routes,
         "trigger_auto_image_backfill",
         lambda group_id, label="", limit=None, **kw: started.append((group_id, limit)) or "task_x",
     )
 
-    resumed = backend_main.resume_incomplete_image_backfills()
+    resumed = image_routes.resume_incomplete_image_backfills()
 
     ids = {item[0] for item in started}
     assert "777" in ids
@@ -205,10 +206,10 @@ def test_resume_ignores_non_numeric_group(backend_main, progress_store, monkeypa
     progress_store.mark_running("not-a-group", pending=1)
     started = []
     monkeypatch.setattr(
-        backend_main, "trigger_auto_image_backfill",
+        image_routes, "trigger_auto_image_backfill",
         lambda group_id, **kw: started.append(group_id),
     )
-    backend_main.resume_incomplete_image_backfills()
+    image_routes.resume_incomplete_image_backfills()
     assert "not-a-group" not in started
 
 
@@ -229,9 +230,9 @@ def test_count_pending_images_matches_query(backend_main, tmp_path):
     conn.commit()
     conn.close()
 
-    assert backend_main._count_pending_images([("topics", db_path)]) == 1
+    assert image_routes._count_pending_images([("topics", db_path)]) == 1
 
 
 def test_count_pending_images_zero_for_missing_db(backend_main):
-    assert backend_main._count_pending_images([("topics", "")]) == 0
-    assert backend_main._count_pending_images([("topics", "/nonexistent/x.db")]) == 0
+    assert image_routes._count_pending_images([("topics", "")]) == 0
+    assert image_routes._count_pending_images([("topics", "/nonexistent/x.db")]) == 0
