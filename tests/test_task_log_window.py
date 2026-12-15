@@ -168,6 +168,22 @@ def test_success_summary_dict_is_not_error(backend_main):
     )
 
 
+def test_retry_progress_line_is_warning(backend_main):
+    """1059 重试过程播报含「错误」二字，但它是节流过程，不能写成 ERROR。"""
+    assert (
+        task_runtime._infer_task_log_level(
+            "  [采集]    ⚠️ 命中全局重试错误码 1059，等待2秒后重试 (第1/10次)"
+        )
+        == "WARNING"
+    )
+    assert (
+        task_runtime._infer_task_log_level("  [采集]    ✅ 全局重试成功: 第2次尝试获取到 20 个话题")
+        == "INFO"
+    )
+    # 带 ❌ 的真失败仍必须是 ERROR
+    assert task_runtime._infer_task_log_level("❌ 重试 3 次仍失败") == "ERROR"
+
+
 def test_no_new_topic_round_is_warning(backend_main):
     """「时间未推进…请检查」含「异常」，但没新帖是正常现象，只记 WARNING。"""
     assert (

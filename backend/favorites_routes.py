@@ -170,10 +170,20 @@ def sync_platform_favorites(group_id: int):
             if _page_index and rate_limit_guard.wait_seconds() <= 0:
                 wait_or_stop(FAVORITE_PAGE_INTERVAL_SECONDS)
             if rate_limit_guard.should_defer():
+                remaining = int(max(1, rate_limit_guard.wait_seconds()))
                 log_warning(
                     f"平台收藏翻页遇到风控冷却，本次按不完整处理: group={group_id}, "
-                    f"剩余冷却 {int(rate_limit_guard.wait_seconds())} 秒"
+                    f"剩余冷却 {remaining} 秒"
                 )
+                if _page_index == 0:
+                    # 首屏就撞上冷却：一条都没拉到，绝不能返回「同步成功 0 条」，
+                    # 那会让用户以为平台收藏真被清空了。直接告诉前端还要等多久。
+                    raise HTTPException(
+                        status_code=429,
+                        detail=(
+                            f"平台风控冷却中，约 {remaining} 秒后再同步（本次未改动本地缓存）"
+                        ),
+                    )
                 break
             params: Dict[str, Any] = {"count": FAVORITE_PAGE_SIZE}
             if begin_time:
@@ -197,6 +207,16 @@ def sync_platform_favorites(group_id: int):
                 code = payload.get("code") if isinstance(payload, dict) else None
                 if normalize_error_code(code) == 1059:
                     note_rate_limit("favorites")
+                    remaining = int(max(1, rate_limit_guard.wait_seconds()))
+                    # 1059 是账号级风控，不是服务端故障：回 502 会让前端当「后端挂了」，
+                    # 用户连点两次就会连吃两个 502。改成 429 + 明确的等待秒数。
+                    raise HTTPException(
+                        status_code=429,
+                        detail=(
+                            f"平台风控中（code=1059），约 {remaining} 秒后再同步；"
+                            "本次未改动本地缓存"
+                        ),
+                    )
                 text = (
                     payload.get("error_message")
                     or payload.get("error")

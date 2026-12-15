@@ -354,6 +354,14 @@ _COUNTED_FAILURE_PATTERN = re.compile(
     r"(?:失败|错误|failed)\s*[:：='\"]{0,3}\s*(\d+)", re.IGNORECASE
 )
 
+# 「正在重试」的过程播报：``⚠️ 命中全局重试错误码 1059，等待2秒后重试 (第1/10次)``
+# 含「错误」二字，但它是过程信息不是终态失败。判据是「重试次数不是终态表述」：
+# 命中全局重试 / 等待 N 秒后重试 / 重试成功 / 第 x/y 次。
+_RETRY_PROGRESS_PATTERN = re.compile(
+    r"(?:命中全局重试|等待\s*\d+\s*秒?\s*后\s*重试|重试成功|第\s*\d+\s*/\s*\d+\s*次)",
+    re.IGNORECASE,
+)
+
 
 def _infer_task_log_level(log_message: str) -> str:
     """根据任务日志内容推断日志级别，便于错误文件聚合。
@@ -380,8 +388,22 @@ def _infer_task_log_level(log_message: str) -> str:
         has_error = not only_zero_counts
     if has_error and any(marker in message for marker in ("未推进", "未获取到新话题")):
         has_error = False
+    # 「重试过程播报」不是终态失败：1059 等待重试那类行会被上面判成软错误，
+    # 但它只是节流过程，记 ERROR 会让 error.log 被正常任务刷满。
+    # 带 ❌ / traceback 的仍按真错误处理。
+    if (
+        has_error
+        and _RETRY_PROGRESS_PATTERN.search(message)
+        and "❌" not in message
+        and "traceback" not in lowered
+    ):
+        has_error = False
     if has_error:
         return "ERROR"
+    # 重试最终成功是正常路径（``✅ 全局重试成功: 第2次尝试…``），
+    # 不能因为含「重试」二字就长期挂在 WARNING 里。
+    if "重试成功" in message:
+        return "INFO"
     if any(marker in message for marker in ("⚠️", "警告", "重试")) or any(
         marker in lowered for marker in ("warning", "retry")
     ):

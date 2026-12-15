@@ -323,6 +323,10 @@
 - **收藏只缓存 ID，正文靠补采**：`platform_favorites` 不存正文（同步时逐条拉正文必被 1059）。
   `GET /api/groups/{id}/favorites/missing` 查缺失，`POST .../fetch-missing` 按采集节奏逐条补；
   不要在同步收藏的循环里加"顺手拉正文"。
+- **收藏同步遇 1059 回 429，不回 502**：1059 是账号级风控不是服务端故障，回 502 会让前端
+  当「后端挂了」、用户连点就连吃两个 502；首屏就撞冷却时也必须 429，不能返回「同步成功 0 条」
+  （那看起来像平台收藏被清空）。两条路径都在写库之前拦下，文案带剩余冷却秒数与「本次未改动本地缓存」。
+  回归 `tests/test_favorites_sync_rate_limit.py`。
 - 判断是否真的入库，看库里的行数与 `pending`，不看任务状态——见 1.1。
 
 回归：`tests/test_rate_limit_and_partial_failure.py`（8 项）、
