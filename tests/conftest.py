@@ -118,3 +118,19 @@ def _cleanup() -> None:
 
 
 atexit.register(_cleanup)
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limit_guard():
+    """每个用例前后清空账号级 1059 冷却。
+
+    冷却状态是进程级全局量：某个用例里模拟一次 1059，就会让后面的用例
+    看到「正在限流」，从而静默走本地回退分支，产生难查的连锁失败。
+    """
+    from backend import rate_limit_guard
+
+    rate_limit_guard.reset()
+    yield
+    rate_limit_guard.reset()

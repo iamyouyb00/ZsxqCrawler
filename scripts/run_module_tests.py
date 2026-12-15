@@ -48,6 +48,7 @@ MODULES: dict[str, dict] = {
             "test_image_skip_mark_persistence.py",
             "test_image_proxy_pool.py",
             "test_topic_import_atomicity.py",
+            "test_rate_limit_and_partial_failure.py",
         ],
         "hint": "失败时先看第 4 节专项验证：pending 口径、游标、Cookie 预检",
     },

@@ -37,12 +37,22 @@ def ensure_global_max_retries(max_retries: Optional[int] = None) -> int:
 
 
 def retry_wait_seconds(retry_index: int) -> int:
-    """统一的递增等待策略，retry_index 为 0 基。"""
+    """统一的递增等待策略，retry_index 为 0 基。
+
+    1059 是账号级风控，冷却窗口通常是分钟级：原来最长只等 10 秒，10 次重试累计
+    约 60 秒，等于在被拦之后继续每 2~10 秒敲一次，反而把限流期拉长。这里改成
+    2 → 5 → 10 → 20 → 30 秒递增，单次仍不超过 30 秒（保证「停止任务」不会等太久），
+    更长时长的等待交给 ``rate_limit_guard`` 的账号级冷却。
+    """
     if retry_index < 3:
         return 2
-    if retry_index < 6:
+    if retry_index < 5:
         return 5
-    return 10
+    if retry_index < 7:
+        return 10
+    if retry_index < 9:
+        return 20
+    return 30
 
 
 def should_retry_api_code(error_code: Any, retry_index: int, max_retries: Optional[int] = None) -> bool:

@@ -763,6 +763,16 @@ class ZSXQInteractiveCrawler:
             return empty_stats
 
         if not data or not data.get('succeeded'):
+            # 平台明确返回未成功（code 1059 / 401 / 拦截页顶替）以前会静默返回空统计，
+            # 调用方只看到「新增 0」，无法区分「真的没有新帖」和「平台拒绝了本次请求」。
+            # 这里必须计入 errors 并写日志，否则任务会显示成功但实际一条都没入库。
+            if isinstance(data, dict) and data:
+                code = data.get('code')
+                text = data.get('error_message') or data.get('error') or data.get('message') or ''
+                empty_stats['errors'] = 1
+                self.log(
+                    f"   ❌ 平台未返回成功（code={code}{'，' + str(text) if text else ''}），本批未入库"
+                )
             return empty_stats
 
         topics = data.get('resp_data', {}).get('topics', [])

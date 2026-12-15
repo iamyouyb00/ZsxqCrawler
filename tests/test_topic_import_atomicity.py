@@ -108,3 +108,26 @@ def test_non_atomic_import_keeps_lenient_semantics(db):
     assert db.import_topic_data(_topic(444), atomic=False) is True
     db.conn.commit()
     assert db.conn.execute("SELECT COUNT(*) FROM topics WHERE topic_id=444").fetchone()[0] == 1
+
+
+def test_store_batch_counts_platform_refusal_as_error(db, tmp_path):
+    """平台返回未成功（1059/401/拦截页）不能再静默返回「新增 0」。"""
+    logs = []
+    crawler = ZSXQInteractiveCrawler("fake-cookie", "999", str(tmp_path / "topics.db"), logs.append)
+    crawler.db = db
+
+    stats = crawler.store_batch_data({"succeeded": False, "code": 1059, "error": "请求过于频繁"})
+
+    assert stats["errors"] == 1, "平台拒绝必须计入 errors，否则任务会显示完成却没入库"
+    assert stats["new_topics"] == 0
+    assert any("1059" in line for line in logs), "日志里要能看到平台返回的业务码"
+
+
+def test_empty_page_is_not_an_error(db, tmp_path):
+    """空页只是「没有更多」，不能算失败，否则翻页结束会被误报成错误。"""
+    crawler = ZSXQInteractiveCrawler("fake-cookie", "999", str(tmp_path / "topics.db"), lambda m: None)
+    crawler.db = db
+
+    stats = crawler.store_batch_data({"succeeded": True, "resp_data": {"topics": []}})
+
+    assert stats["errors"] == 0

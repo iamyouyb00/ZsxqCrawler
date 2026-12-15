@@ -10,6 +10,12 @@
 ## [未发布]
 
 ### 新增
+- 账号级 1059 冷却（`backend/rate_limit_guard.py`）：1059 是账号级风控，此前只有图片回填感知（`IMAGE_REFRESH_BLOCK_LIMIT`），采集/下载/收藏/页面探测互不知情。现在任何入口命中 1059 都登记同一份冷却（60→120→300→600 秒递增，连续 3 次成功衰减一档），后台自动请求在冷却期让路、有旧缓存就用旧缓存，用户手动动作不受限。接入点：话题详情刷新、账号群列表、群详情、专栏摘要、平台收藏、账号自我信息；新增只读接口 `GET /api/runtime/rate-limit` 暴露冷却快照。回归 `tests/test_rate_limit_and_partial_failure.py`（8 项）
+- 图片刷新重试可中断：`_fetch_topic_image_urls` 的退避从 `time.sleep` 改为 `_wait_or_stop(should_stop=...)`，「停止任务」立即生效；`retry_wait_seconds` 曲线改为 2→5→10→20→30 秒（原来最长 10 秒，10 次重试约 60 秒，等于被拦后继续每 2~10 秒敲一次）
+- 图片链接批量回写：一次话题详情刷新拿到的是该话题**全部**图片的新签名，新增 `image_blob_store.update_image_urls_bulk()` 一次性写回，避免同一话题排在轮次外的图片下次还要再刷一次详情
+- 页面出网 TTL 缓存：`GET /api/groups/{id}/info`（5 分钟）与 `GET /api/groups/{id}/columns/summary`（10 分钟）走进程内缓存，翻几个群不再是一串即时平台请求；缓存只在内存，页面读路径不写库
+- 平台收藏翻页加 3 秒最小间隔；命中冷却按「不完整」处理，保留旧缓存只做增量写入
+- 采集任务部分失败可见：`complete_crawl_task` 读 `result['errors']`，>0 时消息追加「⚠️ N 条未入库，可重试」并置 `partial=True`；`store_batch_data` 遇到 `succeeded=false` 不再静默返回「新增 0」，而是计 `errors=1` 并打印平台业务码（空页仍视为正常收敛）
 - 授权体系从「本地自签」改为**非对称验签**：激活码 `ZSXQ2.<payload>.<signature>`，RSA-2048 + PKCS#1 v1.5 + SHA-256（纯标准库 `backend/license_signing.py`，不引入新依赖以免破坏离线打包）。客户端只内置公钥（`backend/license_keys.py`），私钥在发行方机器 `secrets/license_private_key.json`（已 gitignore）；签发工具 `scripts/issue_license.py`（`genkey`/`issue`/`verify`/`keys`）。激活时校验签名 + 机器绑定 + 到期日，读状态时对库里的激活码重新验签；旧 v1 激活码（任意 8 字符即可激活）全部失效。导出类 11 个接口挂 `require_export_license` 闸门，打包版默认开启（`ZSXQ_LICENSE_ENFORCE` 可覆盖）。回归 `tests/test_license_signature.py`（18 项）
 - 凭据落盘加密：新增 `backend/secret_store.py`，Windows 走 DPAPI（前缀 `dpapi:v1:`，附加应用 entropy）。`config.toml [auth] cookie` 在保存时加密、读取时解密，历史明文在首次 `load_config()` 时就地改写；账号库 `accounts.cookie` 在写入时加密、读取时解密，启动时自动迁移历史明文行。非 Windows 平台明确降级为明文并告警。回归 `tests/test_secret_store.py`（11 项）
 - 建立 CI 门禁 `.github/workflows/ci.yml`：后端全量 pytest、ruff、mypy 基线对比；前端 `tsc`/`node --test`/`eslint`；Electron 与构建脚本 `node --test`；`scripts/static_check.py` 全量静态门禁。此前这些检查只写在文档里靠人自觉

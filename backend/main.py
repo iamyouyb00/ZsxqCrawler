@@ -18,7 +18,7 @@ import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import zipfile
-from typing import Dict, Any, Iterable, Optional, List, Literal, NamedTuple, Tuple
+from typing import Dict, Any, Iterable, Optional, List, Literal, NamedTuple, Tuple, Callable
 from datetime import datetime
 from contextlib import asynccontextmanager
 import json
@@ -155,6 +155,7 @@ from .zsxq_retry import (
     retry_wait_seconds,
     should_retry_api_code,
 )
+from . import rate_limit_guard
 from .zsxq_request_profiles import (
     build_zsxq_file_stream_headers,
     build_zsxq_mobile_headers,
@@ -1316,12 +1317,26 @@ def complete_crawl_task(
     message: str,
     result: Optional[Dict[str, Any]] = None,
 ) -> None:
-    """统一收口采集任务完成状态，并把最新话题时间检查结果写入任务结果。"""
+    """统一收口采集任务完成状态，并把最新话题时间检查结果写入任务结果。
+
+    有话题整体回滚（``errors > 0``）时不能只说「完成」：调用方以前无条件标记
+    completed，用户看到「采集完成」，实际有话题没入库，属于观测缺口。这里把
+    失败条数写进任务结果与消息，前端据此提示「可重试」。
+    """
     warning = check_topic_time_progress(task_id, group_id)
     task = current_tasks.get(task_id, {})
     merged_result = dict(result or {})
     merged_result["latest_topic_time_before"] = task.get("topic_time_before")
     merged_result["latest_topic_time_after"] = task.get("topic_time_after")
+    errors = 0
+    try:
+        errors = int(merged_result.get("errors") or 0)
+    except (TypeError, ValueError):
+        errors = 0
+    if errors > 0:
+        merged_result["partial"] = True
+        merged_result["errors"] = errors
+        message = f"{message}（⚠️ {errors} 条未入库，可重试）"
     if warning:
         merged_result["latest_topic_warning"] = warning
         message = f"{message}（⚠️ 最新话题时间未推进）"
@@ -3744,7 +3759,10 @@ def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict
         resp.raise_for_status()
         data = resp.json()
         if not data.get('succeeded'):
+            if normalize_error_code(data.get('code')) == 1059:
+                _note_rate_limit("account_self")
             return None
+        rate_limit_guard.mark_success()
 
         rd = data.get('resp_data', {}) or {}
         user = rd.get('user', {}) or {}
@@ -4930,12 +4948,16 @@ def fetch_groups_from_api(cookie: str) -> List[dict]:
         if not isinstance(resp_data, dict):
             raise Exception("响应格式异常: resp_data 不是对象")
         groups = resp_data.get('groups')
+        rate_limit_guard.mark_success()
         return groups if isinstance(groups, list) else []
 
     # 失败分支：官方在不同错误下返回的字段并不一致（如 401 只给 code/error），
     # 之前只读 error_message，导致一律显示「未知错误」，无法判断是 Cookie 失效
     # 还是风控 / 服务端异常。这里按优先级把 code 与可用的描述一起带出来。
     error_code = data.get('code') or data.get('error_code') or response.status_code
+    if normalize_error_code(error_code) == 1059:
+        # 账号级风控：登记冷却，让后台探测/页面请求一起让路
+        _note_rate_limit("groups")
     error_text = (
         data.get('error_message')
         or data.get('error')
@@ -5683,6 +5705,37 @@ _groups_fetch_meta_lock = threading.Lock()
 HOME_GROUPS_CACHE_TTL_SECONDS = GROUPS_FETCH_CACHE_TTL_SECONDS
 HOME_GROUPS_FAILURE_TTL_SECONDS = GROUPS_FETCH_FAILURE_TTL_SECONDS
 
+# 页面级出网的短 TTL 缓存。
+# 群详情（名称/简介/人数）与「是否有专栏」变化极慢，但原来每次进群都打一次平台接口，
+# 翻几个群就是一串不受控的请求——这也是 1059 的来源。缓存只放内存，不落库：
+# 页面读路径写库会与采集写入抢锁（1.43 GB 的库上任何写事务都会被放大成秒级占用）。
+GROUP_INFO_CACHE_TTL_SECONDS = 300.0
+GROUP_COLUMNS_SUMMARY_CACHE_TTL_SECONDS = 600.0
+_page_outbound_cache: Dict[str, Dict[str, Any]] = {}
+_page_outbound_cache_lock = threading.Lock()
+
+
+def _page_cache_get(kind: str, key: str, ttl: float) -> Optional[Dict[str, Any]]:
+    """取页面出网缓存；过期或不存在返回 None。"""
+    with _page_outbound_cache_lock:
+        entry = _page_outbound_cache.get(f"{kind}:{key}")
+        if not entry:
+            return None
+        if time.time() - float(entry.get("at", 0.0)) >= ttl:
+            return None
+        return entry.get("value")
+
+
+def _page_cache_put(kind: str, key: str, value: Dict[str, Any]) -> None:
+    with _page_outbound_cache_lock:
+        _page_outbound_cache[f"{kind}:{key}"] = {"value": value, "at": time.time()}
+
+
+def clear_page_outbound_cache() -> None:
+    """测试/重新登录后清空页面出网缓存。"""
+    with _page_outbound_cache_lock:
+        _page_outbound_cache.clear()
+
 # 账号探测并发度：多账号时顺序探测会让首屏等 N 个网络往返。
 ACCOUNT_DETECT_MAX_WORKERS = 4
 
@@ -5723,6 +5776,13 @@ def fetch_home_groups(cookie: str, force_refresh: bool = False, via_user: bool =
         settings = _runtime_settings()
         cache_ttl = float(settings.get("groups_cache_ttl") or 0)
         failure_ttl = float(settings.get("groups_failure_ttl") or 0)
+        # 账号级 1059 冷却中：有旧缓存就先用旧缓存（哪怕已过期），
+        # 没有再明确报「限流中，X 秒后自动重试」，绝不继续往平台上打。
+        if rate_limit_guard.should_defer(via_user=via_user):
+            if entry.get("groups") is not None:
+                return entry["groups"]
+            remaining = int(rate_limit_guard.wait_seconds())
+            raise RuntimeError(f"平台限流中（code 1059），约 {remaining} 秒后自动重试")
         if entry.get("groups") is not None and now_ts - entry.get("built_at", 0.0) < cache_ttl:
             return entry["groups"]
         if entry.get("failed_at") and now_ts - entry["failed_at"] < failure_ttl:
@@ -5759,6 +5819,15 @@ _last_manual_groups_sync_at: float = 0.0
 def _runtime_settings() -> Dict[str, Any]:
     """读取 [runtime] 后台刷新参数（带 2 秒缓存，页面轮询也不会反复读盘）。"""
     return load_runtime_settings(load_config)
+
+
+def _note_rate_limit(source: str) -> None:
+    """登记一次 1059 并写一条可追溯的日志（哪个入口触发了冷却）。"""
+    seconds = rate_limit_guard.mark_1059(source)
+    log_warning(
+        f"平台风控 code=1059（来源 {source}）：进入 {int(seconds)} 秒账号级冷却，"
+        f"后台探测与页面请求在冷却期内让路"
+    )
 
 
 def _apply_probe_gate(via_user: bool = False) -> None:
@@ -6962,6 +7031,8 @@ def get_topics_by_tag(group_id: int, tag_id: int, page: int = 1, per_page: int =
 # 平台收藏是分页接口，单页最多 20 条；最多翻这么多页，避免异常数据导致长循环。
 FAVORITE_PAGE_SIZE = 20
 MAX_FAVORITE_PAGES = 50
+# 收藏翻页之间的最小间隔：一页 20 条，连翻 10 页就是一串连发请求
+FAVORITE_PAGE_INTERVAL_SECONDS = 3.0
 
 
 @app.get("/api/groups/{group_id}/favorites/count")
@@ -7022,7 +7093,17 @@ def sync_platform_favorites(group_id: int):
         # 被 1059 打断、整页重复、达到翻页上限都属于不完整，此时不能拿它覆盖缓存。
         fetch_complete = False
         # 分页拉取：接口用 begin_time 向后翻页，直到返回不足一页或重复
-        for _ in range(MAX_FAVORITE_PAGES):
+        for _page_index in range(MAX_FAVORITE_PAGES):
+            # 翻页之间插最小间隔：一页 20 条、连翻 10 页就是一串连发请求，
+            # 这正是收藏同步最容易踩 1059 的地方。
+            if _page_index and rate_limit_guard.wait_seconds() <= 0:
+                _wait_or_stop(FAVORITE_PAGE_INTERVAL_SECONDS)
+            if rate_limit_guard.should_defer():
+                log_warning(
+                    f"平台收藏翻页遇到风控冷却，本次按不完整处理: group={group_id}, "
+                    f"剩余冷却 {int(rate_limit_guard.wait_seconds())} 秒"
+                )
+                break
             params: Dict[str, Any] = {"count": FAVORITE_PAGE_SIZE}
             if begin_time:
                 params["begin_time"] = begin_time
@@ -7043,6 +7124,8 @@ def sync_platform_favorites(group_id: int):
 
             if not isinstance(payload, dict) or not payload.get("succeeded"):
                 code = payload.get("code") if isinstance(payload, dict) else None
+                if normalize_error_code(code) == 1059:
+                    _note_rate_limit("favorites")
                 text = (
                     payload.get("error_message")
                     or payload.get("error")
@@ -7056,6 +7139,7 @@ def sync_platform_favorites(group_id: int):
                     )
                 raise HTTPException(status_code=502, detail=f"平台收藏接口失败: code={code}, {text}")
 
+            rate_limit_guard.mark_success()
             favorites = ((payload.get("resp_data") or {}) if isinstance(payload.get("resp_data"), dict) else {}).get("favorites") or []
             if not favorites:
                 # 空页：平台明确表示没有更多（含"收藏已清空"），这是唯一能认定完整的空结果
@@ -7404,6 +7488,18 @@ def _interruptible_sleep(task_id: str, seconds: float) -> bool:
         time.sleep(min(0.5, remaining))
 
 
+def _wait_or_stop(seconds: float, should_stop: Optional[Callable[[], bool]] = None) -> bool:
+    """可被停止标志打断的固定等待；返回 False 表示调用方应停止本轮。"""
+    deadline = time.time() + max(float(seconds), 0.0)
+    while True:
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return True
+        if should_stop is not None and should_stop():
+            return False
+        time.sleep(min(0.5, remaining))
+
+
 def _image_url_expired(url: str) -> bool:
     """判断图片签名 URL 的 e 参数是否已过期（无法解析时按未过期处理）。"""
     try:
@@ -7517,7 +7613,11 @@ def _is_transient_refresh_failure(result: TopicImageRefreshResult) -> bool:
     return True
 
 
-def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResult:
+def _fetch_topic_image_urls(
+    topic_id: str,
+    cookie: str,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> TopicImageRefreshResult:
     """重新拉取话题详情并区分真实 1059、删除、网络和业务失败。
 
     话题详情是图片链接刷新的唯一入口，平台对它的风控（code 1059）与网络抖动
@@ -7525,18 +7625,28 @@ def _fetch_topic_image_urls(topic_id: str, cookie: str) -> TopicImageRefreshResu
     ``rate_limited`` 与系统级临时故障退避重试，避免一次抖动就白白失败一张图、
     并把话题计入熔断；重试耗尽后临时故障返回 ``transient``，调用方只计数、
     绝不写 blob_skip_at，下一轮还能救回。
+
+    ``should_stop`` 让退避等待可被「停止任务」打断：重试曲线最长单次 30 秒，
+    不可中断的 ``time.sleep`` 会让停止按钮失效、任务看起来卡死。
     """
     if not topic_id:
         return TopicImageRefreshResult({}, "deleted")
     retry_index = 0
     while True:
+        if should_stop is not None and should_stop():
+            return TopicImageRefreshResult({}, "stopped")
         result = _fetch_topic_image_urls_once(topic_id, cookie)
         if result.status == "rate_limited":
             if not should_retry_api_code(result.error_code, retry_index):
                 return result
         elif not _is_transient_refresh_failure(result):
             return result
-        time.sleep(retry_wait_seconds(retry_index))
+        # 单话题内的退避只按曲线走，不再叠加账号级冷却时长：
+        # 两层叠加会让单张图等上十几分钟，「停止」也无从感知。账号级冷却的
+        # 作用是让**其它出网路径**在这一轮让路，见 rate_limit_guard.should_defer()。
+        wait_seconds = retry_wait_seconds(retry_index)
+        if not _wait_or_stop(wait_seconds, should_stop):
+            return TopicImageRefreshResult({}, "stopped")
         retry_index += 1
         if retry_index >= GLOBAL_API_MAX_RETRIES:
             if result.status == "blocked":
@@ -7574,12 +7684,16 @@ def _fetch_topic_image_urls_once(topic_id: str, cookie: str) -> TopicImageRefres
         if error_code in TOPIC_GONE_ERROR_CODES:
             return TopicImageRefreshResult({}, "deleted", http_status, error_code, "APIError")
         status = "rate_limited" if is_global_retry_code(error_code) else "blocked"
+        if status == "rate_limited":
+            # 账号级风控：登记冷却，其它出网线程据此让路（不再只有图片回填知道）
+            _note_rate_limit("topic_detail")
         return TopicImageRefreshResult({}, status, http_status, error_code, "APIError")
 
     resp_data = payload.get("resp_data")
     topic = resp_data.get("topic") if isinstance(resp_data, dict) else None
     if not isinstance(topic, dict) or not topic:
         return TopicImageRefreshResult({}, "blocked", http_status, None, "InvalidPayload")
+    rate_limit_guard.mark_success()
     urls: Dict[str, str] = {}
     _collect_image_urls_from_node(topic, urls)
     return TopicImageRefreshResult(urls, "", http_status)
@@ -7962,10 +8076,14 @@ def run_image_backfill_task(
             if cached is None:
                 if not wait_between_requests():
                     return "", "stopped"
-                cached = _fetch_topic_image_urls(topic_id, backfill_cookie or "")
+                cached = _fetch_topic_image_urls(
+                    topic_id,
+                    backfill_cookie or "",
+                    should_stop=lambda: is_task_stopped(task_id),
+                )
                 if cached.status == "":
                     refreshed_topic_count += 1
-                elif cached.status != "deleted":
+                elif cached.status not in ("deleted", "stopped"):
                     if cached.status == "rate_limited":
                         label = "风控拦截"
                     elif cached.status == "transient":
@@ -7978,6 +8096,12 @@ def run_image_backfill_task(
                         f"{_topic_refresh_failure_detail(cached)}",
                     )
                 topic_refresh[topic_id] = cached
+                if cached.status == "" and cached.urls:
+                    # 一次刷新拿到的是整个话题的新签名：全部回写，别只记住当前这张
+                    try:
+                        image_blob_module.update_image_urls_bulk(conn, cached.urls)
+                    except Exception:
+                        pass
             if cached.status:
                 return "", cached.status
             return cached.urls.get(str(image_id), ""), ""
@@ -8884,6 +9008,15 @@ def get_runtime_settings():
         raise HTTPException(status_code=500, detail=f"获取后台刷新设置失败: {str(e)}")
 
 
+@app.get("/api/runtime/rate-limit")
+def get_rate_limit_state():
+    """账号级风控冷却快照：是否在冷却、剩余秒数、累计命中次数与来源。
+
+    只读、不触发任何平台请求，供调试页/日志排查「为什么这段时间不发请求」。
+    """
+    return rate_limit_guard.state()
+
+
 @app.post("/api/settings/runtime")
 def update_runtime_settings(settings: dict):
     """更新后台刷新参数并持久化到 config.toml 的 [runtime] 段（保存后立即生效）。"""
@@ -8952,6 +9085,20 @@ def get_group_columns_summary(group_id: str):
             finally:
                 db.close()
 
+        cached_summary = _page_cache_get(
+            "columns", group_id, GROUP_COLUMNS_SUMMARY_CACHE_TTL_SECONDS
+        )
+        if cached_summary is not None:
+            return dict(cached_summary, source="cache")
+
+        # 账号级 1059 冷却中：不发请求，按「无专栏」回退（本地库已在上方优先命中）
+        if rate_limit_guard.should_defer():
+            return {
+                "has_columns": False,
+                "title": None,
+                "error": "平台限流中，稍后自动重试",
+            }
+
         # 自动匹配该群组所属账号，获取对应Cookie
         cookie = get_cookie_for_group(group_id)
         
@@ -8979,11 +9126,16 @@ def get_group_columns_summary(group_id: str):
             data = response.json()
             if data.get('succeeded'):
                 resp_data = data.get('resp_data', {})
-                return {
+                rate_limit_guard.mark_success()
+                summary = {
                     "has_columns": resp_data.get('has_columns', False),
                     "title": resp_data.get('title', None)
                 }
+                _page_cache_put("columns", group_id, summary)
+                return dict(summary)
             else:
+                if normalize_error_code(data.get('code')) == 1059:
+                    _note_rate_limit("columns_summary")
                 return {
                     "has_columns": False,
                     "title": None,
@@ -9048,6 +9200,15 @@ def get_group_info(group_id: str):
                 result["note"] = note
             return result
 
+        # 5 分钟内的群详情直接用缓存，避免每次进群都打一次平台接口
+        cached_info = _page_cache_get("group_info", group_id, GROUP_INFO_CACHE_TTL_SECONDS)
+        if cached_info is not None:
+            return dict(cached_info, source="cache")
+
+        # 账号级 1059 冷却中：不发请求，直接本地回退
+        if rate_limit_guard.should_defer():
+            return build_fallback(note="rate_limited")
+
         # 自动匹配该群组所属账号，获取对应Cookie
         cookie = get_cookie_for_group(group_id)
 
@@ -9072,7 +9233,8 @@ def get_group_info(group_id: str):
             data = response.json()
             if data.get('succeeded'):
                 group_data = data.get('resp_data', {}).get('group', {})
-                return {
+                rate_limit_guard.mark_success()
+                info = {
                     "group_id": group_data.get('group_id'),
                     "name": group_data.get('name'),
                     "description": group_data.get('description'),
@@ -9081,7 +9243,11 @@ def get_group_info(group_id: str):
                     "account": get_account_summary_for_group_auto(group_id),
                     "source": "remote"
                 }
+                _page_cache_put("group_info", group_id, info)
+                return dict(info)
             # 官方返回非 succeeded，也走回退
+            if normalize_error_code(data.get('code')) == 1059:
+                _note_rate_limit("group_info")
             return build_fallback(note="remote_response_failed")
         else:
             # 授权失败/权限不足 → 使用本地回退（200返回，减少前端告警）

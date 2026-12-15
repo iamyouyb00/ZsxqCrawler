@@ -269,6 +269,39 @@
 
 ---
 
+---
+
+## 1.10 平台风控（1059）与出网节奏
+
+1059 是**账号级**风控，不是单次请求失败。历史上它只被图片回填感知（`IMAGE_REFRESH_BLOCK_LIMIT`），
+采集/下载/收藏/页面探测互不知情，于是回填刚躺下，探测线程照样打，账号被按在限流区。
+
+- **冷却只有一个入口**：`backend/rate_limit_guard.py`。任何路径拿到 1059 调 `_note_rate_limit(source)`
+  （`main.py` 包了一层写日志），档位 60→120→300→600 秒递增，连续成功 3 次衰减一档。
+- **冷却与 `request_gate` 不能合并**：`request_gate` 的语义是「等不到就放行」，
+  冷却必须能拦住请求，两者语义冲突。`request_gate` 继续只管最小间隔。
+- **冷却只拦后台自动请求**：用户点按钮的动作传 `via_user=True` 直接放行，
+  把人挂在 10 分钟冷却里毫无意义。
+- **退避必须可中断**：`_fetch_topic_image_urls` 的等待走 `_wait_or_stop(should_stop=...)`，
+  `retry_wait_seconds` 单次上限 30 秒。加长等待前先确认「停止任务」还能立刻生效。
+- **单话题退避不叠加账号冷却**：两层叠加会让单张图等十几分钟，冷却的职责是让其它路径让路。
+- **页面出网要缓存**：`get_group_info`（5 分钟）、`get_group_columns_summary`（10 分钟）走
+  `_page_outbound_cache`；缓存只在内存，页面读路径**不写库**（1.43 GB 的库上写事务会被放大成秒级锁）。
+- **1059 永不写 `blob_skip_at`**，只累计失败计数，见 1.2。
+
+### 1.10.1 「采集完成」不等于「全部入库」
+
+- `complete_crawl_task` 必须看 `result['errors']`：>0 时消息追加「⚠️ N 条未入库，可重试」
+  并置 `partial=True`，状态仍是 completed（不打断既有前端状态机）。
+- `store_batch_data` 遇到 `succeeded=false` 返回 `errors=1` 并打日志；空 `topics`
+  仍返回空统计（空页是合法的翻页结束，不能算错）。
+- 判断是否真的入库，看库里的行数与 `pending`，不看任务状态——见 1.1。
+
+回归：`tests/test_rate_limit_and_partial_failure.py`（8 项）、
+`tests/test_topic_import_atomicity.py::test_store_batch_counts_platform_refusal_as_error`。
+
+---
+
 ## 2. 改动与验证惯例
 
 1. **先跑模块测试再跑全量**：

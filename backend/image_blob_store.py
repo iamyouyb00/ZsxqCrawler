@@ -881,6 +881,39 @@ def update_image_url(conn: sqlite3.Connection, image_id: int, url: str, table: s
         return False
 
 
+def update_image_urls_bulk(
+    conn: sqlite3.Connection,
+    urls: Dict[str, str],
+    table: str = "images",
+) -> int:
+    """按 ``{image_id: url}`` 批量回写最新签名链接，只提交一次。
+
+    刷新话题详情一次会拿到该话题**全部**图片的新签名，但下载是按图片逐张推进的；
+    如果只回写当前这一张，同一话题里排在轮次之外的图片下次还得再刷新一遍详情。
+    批量回写把「一次刷新换全部链接」真正落实，直接减少平台请求量（也是 1059 的来源之一）。
+    """
+    if not urls:
+        return 0
+    updated = 0
+    try:
+        for raw_id, url in urls.items():
+            if not url:
+                continue
+            try:
+                image_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            cursor = conn.execute(
+                f"UPDATE {table} SET original_url=? WHERE image_id=?",
+                (url, image_id),
+            )
+            updated += max(cursor.rowcount, 0)
+        conn.commit()
+        return updated
+    except sqlite3.Error:
+        return 0
+
+
 def find_image_ids_by_url(conn: sqlite3.Connection, url: str, table: str = "images") -> List[int]:
     """按 URL（original/large/thumbnail 任一）查找尚未入库的图片 ID。"""
     if not url:
