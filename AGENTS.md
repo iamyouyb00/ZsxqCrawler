@@ -561,12 +561,23 @@
     `scripts/static_check.py --only version` 校验；该检查同时要求 `CHANGELOG.md` 有对应
     `## [x.y.z]` 段（或「未发布」段）且 `docs/*.md` 的「适用版本」一致。发版同步四处：
     `package.json`、`backend/version.py`、`CHANGELOG.md`、`docs/*.md`。
-11. **节奏默认值只有一处真值**：`CRAWL_SETTING_DEFAULTS`（`backend/crawl_pacing.py`）。
-    前端占位值统一从 `frontend/src/lib/crawl-defaults.ts` 取（不要在各组件里写数字），
-    两份文档参数表与应用内手册是纯文本副本。`static_check.py --only defaults` 会把
-    这三类副本与后端常量逐项比对，任一处漏改直接 FAIL——所以改默认值只需改常量 +
-    `crawl-defaults.ts`，再跑这一项确认文档是否需要跟。`GET /api/settings/crawler`
-    未初始化时的兜底也走这个常量（历史上它另写了一份 2.0/5.0/15）。
+11. **可调参数只有一处真值，副本由门禁兜住**。真值全在后端，前端常量与文档只是副本：
+    - 采集/下载节奏：`CRAWL_SETTING_DEFAULTS` + `CRAWL_SETTING_LIMITS`（`backend/crawl_pacing.py`）
+      ↔ `frontend/src/lib/crawl-defaults.ts` 的 `CRAWL_DEFAULTS` / `CRAWL_LIMITS`
+    - 后台刷新与探测：`RUNTIME_SETTING_DEFAULTS` + `RUNTIME_SETTING_LIMITS`（`backend/runtime_settings.py`）
+      ↔ `frontend/src/lib/api.ts` 的同名两个常量
+    - 定时采集：`backend/schedule_routes.py` 的 `Field(ge=, le=)` 与 `default=`
+      ↔ `frontend/src/lib/schedule-defaults.ts` 的 `SCHEDULE_LIMITS` ↔ `SchedulePanel.tsx` 的 `DEFAULT_SETTINGS`
+    - 文档参数表（`docs/使用手册.md`、`docs/维护手册.md` §4）与应用内手册 `manual-content.ts` 是纯文本副本。
+
+    `static_check.py --only defaults` 把这些副本逐项比对（当前 57 处），任一处漏改直接 FAIL
+    并指出文件与正确值。改参数只需改后端常量 + 对应前端常量，再跑这一项确认文档是否需要跟。
+    两条易踩的坑：① 下载的长休眠与采集**共用** `long_sleep_interval_*` 一个字段，下载面板
+    的初值/兜底必须是 300–600，历史上这里写过 30–60 与 60–120 两套值，用户清空输入框保存
+    就会把采集节奏改快；② 后端对越界值是**静默回退默认**（不报错），所以前端必须用
+    `*_LIMITS` 给输入框设 min/max 并在保存前夹住，否则用户会看到「保存成功」但值没变。
+    `GET /api/settings/crawler` 未初始化时的兜底也走 `CRAWL_SETTING_DEFAULTS`
+    （历史上它另写了一份 2.0/5.0/15）。
 
 ---
 

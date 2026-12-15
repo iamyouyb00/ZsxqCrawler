@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Loader2 } from 'lucide-react';
 import { apiClient } from '@/lib/api';
+import { CRAWL_DEFAULTS, DOWNLOAD_PRESETS } from '@/lib/crawl-defaults';
 import { toast } from 'sonner';
 
 interface DownloadSettingsDialogProps {
@@ -45,11 +46,13 @@ export default function DownloadSettingsDialog({
   const [, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
   // 「每批文件数」在后端只对应 download_files_per_batch 一个字段（long_delay_interval），
   // 因此不再单独维护一份状态，避免出现「改了不生效」的重复控件。
-  const [downloadIntervalMin, setDownloadIntervalMin] = useState<number | ''>(15);
-  const [downloadIntervalMax, setDownloadIntervalMax] = useState<number | ''>(30);
-  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(30);
-  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(60);
-  const [longDelayInterval, setLongDelayInterval] = useState<number>(filesPerBatch || 10);
+  // 初值统一取自 CRAWL_DEFAULTS（后端 CRAWL_SETTING_DEFAULTS 的镜像），不要在这里另写字面量：
+  // 长休眠与采集共用 config 的 long_sleep_interval_*，写错就会把采集的 300–600 秒改成别的值。
+  const [downloadIntervalMin, setDownloadIntervalMin] = useState<number | ''>(CRAWL_DEFAULTS.download_interval_min);
+  const [downloadIntervalMax, setDownloadIntervalMax] = useState<number | ''>(CRAWL_DEFAULTS.download_interval_max);
+  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(CRAWL_DEFAULTS.long_sleep_interval_min);
+  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(CRAWL_DEFAULTS.long_sleep_interval_max);
+  const [longDelayInterval, setLongDelayInterval] = useState<number>(filesPerBatch || CRAWL_DEFAULTS.download_files_per_batch);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('fast');
   const [saving, setSaving] = useState(false);
@@ -61,7 +64,7 @@ export default function DownloadSettingsDialog({
     setSaveError(null);
     setLocalDownloadInterval(downloadInterval);
     setLocalLongSleepInterval(longSleepInterval);
-    setLongDelayInterval(filesPerBatch || 10);
+    setLongDelayInterval(filesPerBatch || CRAWL_DEFAULTS.download_files_per_batch);
 
     let cancelled = false;
     apiClient.getDownloaderSettings()
@@ -84,13 +87,16 @@ export default function DownloadSettingsDialog({
   }, [open, downloadInterval, longSleepInterval, filesPerBatch]);
 
   const handleSave = async () => {
-    // 确保所有值都有默认值
-    const finalDownloadIntervalMin = Number(downloadIntervalMin || 15);
-    const finalDownloadIntervalMax = Number(downloadIntervalMax || 30);
-    // 长休眠下限可能来自配置（允许低至 10 秒），不能用 30 覆盖
-    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 60);
-    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 120);
-    const finalFilesPerBatch = Math.min(Math.max(Number(longDelayInterval || 10), 1), 100);
+    // 兜底同样取自 CRAWL_DEFAULTS：输入框被清空时不能退回另一套「看起来合理」的数字，
+    // 否则一次误清空就会把采集/下载共用的长休眠改掉。
+    const finalDownloadIntervalMin = Number(downloadIntervalMin || CRAWL_DEFAULTS.download_interval_min);
+    const finalDownloadIntervalMax = Number(downloadIntervalMax || CRAWL_DEFAULTS.download_interval_max);
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || CRAWL_DEFAULTS.long_sleep_interval_min);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || CRAWL_DEFAULTS.long_sleep_interval_max);
+    const finalFilesPerBatch = Math.min(
+      Math.max(Number(longDelayInterval || CRAWL_DEFAULTS.download_files_per_batch), 1),
+      100,
+    );
 
     if (finalDownloadIntervalMin >= finalDownloadIntervalMax) {
       toast.error('随机下载间隔的最小值必须小于最大值');
@@ -144,36 +150,20 @@ export default function DownloadSettingsDialog({
     // 重置为原始值
     setLocalDownloadInterval(downloadInterval);
     setLocalLongSleepInterval(longSleepInterval);
-    setLongDelayInterval(filesPerBatch || 10);
+    setLongDelayInterval(filesPerBatch || CRAWL_DEFAULTS.download_files_per_batch);
     onOpenChange(false);
   };
 
+  // 三档的数字只在 DOWNLOAD_PRESETS 里维护一份，见 crawl-defaults.ts 的注释。
   const setPreset = (preset: 'fast' | 'standard' | 'safe') => {
     setUseRandomInterval(true);
     setSelectedPreset(preset);
-    switch (preset) {
-      case 'fast':
-        setDownloadIntervalMin(15);
-        setDownloadIntervalMax(30);
-        setLongSleepIntervalMin(30);
-        setLongSleepIntervalMax(60);
-        setLongDelayInterval(30);
-        break;
-      case 'standard':
-        setDownloadIntervalMin(30);
-        setDownloadIntervalMax(60);
-        setLongSleepIntervalMin(60);
-        setLongSleepIntervalMax(180);
-        setLongDelayInterval(15);
-        break;
-      case 'safe':
-        setDownloadIntervalMin(60);
-        setDownloadIntervalMax(180);
-        setLongSleepIntervalMin(180);
-        setLongSleepIntervalMax(300);
-        setLongDelayInterval(5);
-        break;
-    }
+    const values = DOWNLOAD_PRESETS[preset];
+    setDownloadIntervalMin(values.download_interval_min);
+    setDownloadIntervalMax(values.download_interval_max);
+    setLongSleepIntervalMin(values.long_sleep_interval_min);
+    setLongSleepIntervalMax(values.long_sleep_interval_max);
+    setLongDelayInterval(values.download_files_per_batch);
   };
 
   return (
@@ -401,7 +391,7 @@ export default function DownloadSettingsDialog({
               </Button>
             </div>
             <div className="text-xs text-gray-500 space-y-1">
-              <div>• 快速: 15-30秒间隔, 30秒-1分钟长休眠, 30个文件/批次</div>
+              <div>• 快速: 15-30秒间隔, 1-2分钟长休眠, 30个文件/批次</div>
               <div>• 标准: 30秒-1分钟间隔, 1-3分钟长休眠, 15个文件/批次</div>
               <div>• 安全: 1-3分钟间隔, 3-5分钟长休眠, 5个文件/批次</div>
             </div>

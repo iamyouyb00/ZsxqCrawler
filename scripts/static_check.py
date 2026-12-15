@@ -353,22 +353,62 @@ def _norm_dash(text: str) -> str:
     return re.sub(r"\s*[-–—~～]\s*", "–", text.strip())
 
 
-def check_crawl_defaults() -> Result:
-    """采集节奏默认值的单一出处检查。
+def _ts_block(text: str, start_marker: str) -> str:
+    """取出 `export const X = {` 到配对的 `};` 之间的内容；找不到返回空串。"""
+    idx = text.find(start_marker)
+    if idx < 0:
+        return ""
+    end = text.find("\n};", idx)
+    if end < 0:
+        end = text.find("} as const", idx)
+    if end < 0:
+        return text[idx:]
+    return text[idx:end]
 
-    真值只有一个：`backend/crawl_pacing.py` 的 `CRAWL_SETTING_DEFAULTS`。其余位置
-    （前端占位值、两份文档的参数表、应用内手册）都是副本，这里把它们放在一起比对，
-    任一处漏改直接 FAIL——比手工记得改六处可靠。
+
+def _parse_span(text: str) -> tuple[float, float] | None:
+    """把「15–30 秒」「1–2 分钟」「30 秒 – 1 分钟」解析成秒区间；解析不出返回 None。"""
+    normalized = _norm_dash(text).replace("–", "|")
+    segments = [s.strip() for s in normalized.split("|")]
+    if len(segments) != 2:
+        return None
+    parsed: list[tuple[float, str | None]] = []
+    for segment in segments:
+        match = re.match(r"([0-9.]+)\s*(秒|分钟)?", segment)
+        if not match:
+            return None
+        parsed.append((float(match.group(1)), match.group(2)))
+    unit = parsed[0][1] or parsed[1][1]
+    if unit is None:
+        return None
+
+    def to_seconds(value: float, own_unit: str | None) -> float:
+        return value * 60 if (own_unit or unit) == "分钟" else value
+
+    return (to_seconds(*parsed[0]), to_seconds(*parsed[1]))
+
+
+def check_crawl_defaults() -> Result:
+    """可调参数默认值与允许范围的单一出处检查。
+
+    真值都在后端：`backend/crawl_pacing.py` 的 `CRAWL_SETTING_DEFAULTS` /
+    `CRAWL_SETTING_LIMITS`、`backend/runtime_settings.py` 的 `RUNTIME_SETTING_DEFAULTS`、
+    `backend/schedule_routes.py` 的 Pydantic 字段约束。前端常量、两份文档的参数表、
+    应用内手册都是副本，这里把它们放在一起比对，任一处漏改直接 FAIL。
     """
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     try:
         import importlib
 
-        module = importlib.import_module("backend.crawl_pacing")
-        defaults = dict(module.CRAWL_SETTING_DEFAULTS)
+        crawl_module = importlib.import_module("backend.crawl_pacing")
+        defaults = dict(crawl_module.CRAWL_SETTING_DEFAULTS)
+        limits = {k: tuple(v) for k, v in crawl_module.CRAWL_SETTING_LIMITS.items()}
+        runtime_module = importlib.import_module("backend.runtime_settings")
+        runtime_defaults = dict(runtime_module.RUNTIME_SETTING_DEFAULTS)
+        runtime_limits = {k: tuple(v) for k, v in runtime_module.RUNTIME_SETTING_LIMITS.items()}
     except Exception as exc:  # noqa: BLE001 - 门禁要报告原因而不是抛栈
-        return Result("节奏默认值", False, f"无法读取 backend/crawl_pacing.py：{exc}")
+        return Result("参数默认值", False, f"无法读取后端参数常量：{exc}")
 
     interval = _norm_dash(
         f"{_fmt_num(defaults['crawl_interval_min'])}–{_fmt_num(defaults['crawl_interval_max'])} 秒"
@@ -383,29 +423,61 @@ def check_crawl_defaults() -> Result:
 
     problems: list[str] = []
     checked = 0
+    notes: list[str] = []
 
-    # 1) 前端占位值：frontend/src/lib/crawl-defaults.ts
+    # 1) 前端占位值：frontend/src/lib/crawl-defaults.ts（10 个字段）
     ts_file = ROOT / "frontend" / "src" / "lib" / "crawl-defaults.ts"
     if not ts_file.is_file():
         problems.append("缺少 frontend/src/lib/crawl-defaults.ts（前端占位值的唯一出处）")
     else:
         text = ts_file.read_text(encoding="utf-8", errors="replace")
-        for key in (
-            "crawl_interval_min",
-            "crawl_interval_max",
-            "long_sleep_interval_min",
-            "long_sleep_interval_max",
-            "pages_per_batch",
-        ):
-            match = re.search(rf"{key}\s*:\s*([0-9.]+)", text)
-            if not match:
-                problems.append(f"crawl-defaults.ts 缺少 {key}")
-            elif float(match.group(1)) != float(defaults[key]):
-                problems.append(
-                    f"crawl-defaults.ts 的 {key}={match.group(1)} ≠ 后端 {_fmt_num(defaults[key])}"
+        block = _ts_block(text, "export const CRAWL_DEFAULTS")
+        if not block:
+            problems.append("crawl-defaults.ts 找不到 CRAWL_DEFAULTS 对象")
+        else:
+            for key, want in defaults.items():
+                if isinstance(want, bool):
+                    continue
+                match = re.search(rf"\b{key}\s*:\s*([0-9.]+)", block)
+                if not match:
+                    problems.append(f"crawl-defaults.ts 缺少 {key}")
+                elif float(match.group(1)) != float(want):
+                    problems.append(
+                        f"crawl-defaults.ts 的 {key}={match.group(1)} ≠ 后端 {_fmt_num(want)}"
+                    )
+                else:
+                    checked += 1
+
+        # 1b) 允许范围：CRAWL_LIMITS 必须与 CRAWL_SETTING_LIMITS 的同一项一致
+        limit_block = _ts_block(text, "export const CRAWL_LIMITS")
+        if not limit_block:
+            problems.append("crawl-defaults.ts 找不到 CRAWL_LIMITS 对象")
+        else:
+            # 后端字段名 -> 前端 CRAWL_LIMITS 的键
+            limit_map = {
+                "crawl_interval_min": "crawl_interval",
+                "long_sleep_interval_min": "long_sleep_interval",
+                "pages_per_batch": "pages_per_batch",
+                "light_sync_days": "light_sync_days",
+                "download_interval_min": "download_interval_min",
+                "download_interval_max": "download_interval_max",
+                "download_files_per_batch": "download_files_per_batch",
+            }
+            for backend_key, ts_key in limit_map.items():
+                low, high = limits[backend_key]
+                match = re.search(
+                    rf"\b{ts_key}\s*:\s*\{{\s*min:\s*([0-9.]+)\s*,\s*max:\s*([0-9.]+)\s*\}}",
+                    limit_block,
                 )
-            else:
-                checked += 1
+                if not match:
+                    problems.append(f"crawl-defaults.ts 的 CRAWL_LIMITS 缺少 {ts_key}")
+                elif (float(match.group(1)), float(match.group(2))) != (float(low), float(high)):
+                    problems.append(
+                        f"crawl-defaults.ts 的 CRAWL_LIMITS.{ts_key} 是 "
+                        f"{match.group(1)}–{match.group(2)}，后端是 {_fmt_num(low)}–{_fmt_num(high)}"
+                    )
+                else:
+                    checked += 1
 
     # 2) 两份文档的参数表：| 请求间隔 | 5–10 秒 | ...
     for md_name in ("docs/使用手册.md", "docs/维护手册.md"):
@@ -442,9 +514,200 @@ def check_crawl_defaults() -> Result:
                 else:
                     checked += 1
 
+    # 4) 后台刷新参数：frontend/src/lib/api.ts 的 RUNTIME_SETTING_DEFAULTS
+    api_file = ROOT / "frontend" / "src" / "lib" / "api.ts"
+    if not api_file.is_file():
+        problems.append("缺少 frontend/src/lib/api.ts")
+    else:
+        text = api_file.read_text(encoding="utf-8", errors="replace")
+        block = _ts_block(text, "export const RUNTIME_SETTING_DEFAULTS")
+        if not block:
+            problems.append("api.ts 找不到 RUNTIME_SETTING_DEFAULTS")
+        else:
+            for key, want in runtime_defaults.items():
+                if isinstance(want, bool):
+                    match = re.search(rf"\b{key}\s*:\s*(true|false)", block)
+                    got_ok = match is not None and (match.group(1) == "true") == bool(want)
+                else:
+                    match = re.search(rf"\b{key}\s*:\s*([0-9.]+)", block)
+                    got_ok = match is not None and float(match.group(1)) == float(want)
+                if match is None:
+                    problems.append(f"api.ts 的 RUNTIME_SETTING_DEFAULTS 缺少 {key}")
+                elif not got_ok:
+                    problems.append(
+                        f"api.ts 的 {key}={match.group(1)} ≠ 后端 "
+                        f"{'true' if want is True else 'false' if want is False else _fmt_num(want)}"
+                    )
+                else:
+                    checked += 1
+            notes.append(f"后台刷新 {len(runtime_defaults)} 项")
+
+            # 4b) 范围：api.ts 的 RUNTIME_SETTING_LIMITS
+            limit_block = _ts_block(text, "export const RUNTIME_SETTING_LIMITS")
+            if not limit_block:
+                problems.append("api.ts 找不到 RUNTIME_SETTING_LIMITS")
+            else:
+                for key, (low, high) in runtime_limits.items():
+                    match = re.search(
+                        rf"\b{key}\s*:\s*\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]",
+                        limit_block,
+                    )
+                    if not match:
+                        problems.append(f"api.ts 的 RUNTIME_SETTING_LIMITS 缺少 {key}")
+                    elif (float(match.group(1)), float(match.group(2))) != (float(low), float(high)):
+                        problems.append(
+                            f"api.ts 的 {key} 范围是 {match.group(1)}–{match.group(2)}，"
+                            f"后端是 {_fmt_num(low)}–{_fmt_num(high)}"
+                        )
+                    else:
+                        checked += 1
+                notes.append(f"后台刷新范围 {len(runtime_limits)} 项")
+
+    # 5) 定时采集：SCHEDULE_LIMITS 与后端 Field(ge, le)、SchedulePanel 占位值
+    schedule_route = ROOT / "backend" / "schedule_routes.py"
+    schedule_ts = ROOT / "frontend" / "src" / "lib" / "schedule-defaults.ts"
+    panel_ts = ROOT / "frontend" / "src" / "components" / "SchedulePanel.tsx"
+    if not (schedule_route.is_file() and schedule_ts.is_file() and panel_ts.is_file()):
+        problems.append("缺少 schedule_routes.py / schedule-defaults.ts / SchedulePanel.tsx 之一")
+    else:
+        route_text = schedule_route.read_text(encoding="utf-8", errors="replace")
+        ts_text = schedule_ts.read_text(encoding="utf-8", errors="replace")
+        panel_text = panel_ts.read_text(encoding="utf-8", errors="replace")
+        limit_block = _ts_block(ts_text, "export const SCHEDULE_LIMITS")
+        panel_block = _ts_block(panel_text, "const DEFAULT_SETTINGS: ScheduleSettings")
+        if not limit_block:
+            problems.append("schedule-defaults.ts 找不到 SCHEDULE_LIMITS")
+        if not panel_block:
+            problems.append("SchedulePanel.tsx 找不到 DEFAULT_SETTINGS")
+        # 后端字段 -> (前端范围键, 占位值字段)
+        pairs = (
+            ("interval_min", "interval_minutes"),
+            ("interval_max", "interval_minutes"),
+            ("runs_per_window", "runs_per_window"),
+        )
+        for backend_key, ts_key in pairs:
+            match = re.search(
+                rf"{backend_key}:\s*int\s*=\s*Field\(\s*default=([0-9]+),\s*ge=([0-9]+),\s*le=([0-9]+)",
+                route_text,
+            )
+            if not match:
+                problems.append(f"schedule_routes.py 找不到 {backend_key} 的 Field(ge, le)")
+                continue
+            default_value, low, high = match.groups()
+            range_match = re.search(
+                rf"\b{ts_key}\s*:\s*\{{\s*min:\s*([0-9.]+)\s*,\s*max:\s*([0-9.]+)\s*\}}",
+                limit_block,
+            )
+            if not range_match:
+                problems.append(f"schedule-defaults.ts 的 SCHEDULE_LIMITS 缺少 {ts_key}")
+            elif (float(range_match.group(1)), float(range_match.group(2))) != (float(low), float(high)):
+                problems.append(
+                    f"schedule-defaults.ts 的 {ts_key} 是 "
+                    f"{range_match.group(1)}–{range_match.group(2)}，后端是 {low}–{high}"
+                )
+            else:
+                checked += 1
+            value_match = re.search(rf"\b{backend_key}\s*:\s*([0-9]+)", panel_block)
+            if value_match is None:
+                problems.append(f"SchedulePanel.tsx 的 DEFAULT_SETTINGS 缺少 {backend_key}")
+            elif value_match.group(1) != default_value:
+                problems.append(
+                    f"SchedulePanel.tsx 的 {backend_key}={value_match.group(1)} ≠ 后端默认 {default_value}"
+                )
+            else:
+                checked += 1
+        notes.append("定时范围 2 组")
+
+    # 6) 下载三档预设：DOWNLOAD_PRESETS（唯一真值）必须落在允许范围内，
+    #    应用内手册的预设表必须与它一致（历史上「快速」档把长休眠写成 30–60 秒）。
+    preset_file = ROOT / "frontend" / "src" / "lib" / "crawl-defaults.ts"
+    if preset_file.is_file():
+        text = preset_file.read_text(encoding="utf-8", errors="replace")
+        preset_block = _ts_block(text, "export const DOWNLOAD_PRESETS")
+        manual_file = ROOT / "frontend" / "src" / "lib" / "manual-content.ts"
+        manual_text = manual_file.read_text(encoding="utf-8", errors="replace") if manual_file.is_file() else ""
+        labels = {"fast": "快速", "standard": "标准", "safe": "安全"}
+        preset_values: dict[str, dict[str, float]] = {}
+        for preset_key, zh_label in labels.items():
+            match = re.search(rf"{preset_key}\s*:\s*\{{(.*?)\n\s*\}}", preset_block, re.S)
+            if not match:
+                problems.append(f"crawl-defaults.ts 的 DOWNLOAD_PRESETS 缺少 {preset_key}")
+                continue
+            body = match.group(1)
+            fields: dict[str, float] = {}
+            for field in (
+                "download_interval_min",
+                "download_interval_max",
+                "long_sleep_interval_min",
+                "long_sleep_interval_max",
+                "download_files_per_batch",
+            ):
+                field_match = re.search(rf"\b{field}\s*:\s*([0-9.]+)", body)
+                if not field_match:
+                    problems.append(f"DOWNLOAD_PRESETS.{preset_key} 缺少 {field}")
+                else:
+                    fields[field] = float(field_match.group(1))
+                    checked += 1
+            preset_values[preset_key] = fields
+            # 6a) 范围：下载间隔 / 长休眠 / 每批文件数
+            for field, range_key in (
+                ("download_interval_min", "download_interval_min"),
+                ("download_interval_max", "download_interval_max"),
+                ("long_sleep_interval_min", "long_sleep_interval_min"),
+                ("long_sleep_interval_max", "long_sleep_interval_max"),
+                ("download_files_per_batch", "download_files_per_batch"),
+            ):
+                if field not in fields:
+                    continue
+                low, high = limits[range_key]
+                if not low <= fields[field] <= high:
+                    problems.append(
+                        f"DOWNLOAD_PRESETS.{preset_key}.{field}={_fmt_num(fields[field])} "
+                        f"超出允许范围 {_fmt_num(low)}–{_fmt_num(high)}（后端会静默回退，界面却提示已保存）"
+                    )
+            # 6b) 手册表：['快速', '15–30 秒', '1–2 分钟', '30']
+            if manual_text:
+                row = re.search(
+                    rf"\['{zh_label}',\s*'([^']+)',\s*'([^']+)',\s*'([0-9]+)'\]",
+                    manual_text,
+                )
+                if not row:
+                    problems.append(f"manual-content.ts 找不到「{zh_label}」预设行")
+                else:
+                    interval_span = _parse_span(row.group(1))
+                    sleep_span = _parse_span(row.group(2))
+                    want_interval = (fields.get("download_interval_min"), fields.get("download_interval_max"))
+                    want_sleep = (fields.get("long_sleep_interval_min"), fields.get("long_sleep_interval_max"))
+                    files_per_batch = float(row.group(3))
+                    if interval_span != want_interval:
+                        problems.append(
+                            f"manual-content.ts 的「{zh_label}」下载间隔写的是 {row.group(1)}，"
+                            f"预设是 {_fmt_num(want_interval[0])}–{_fmt_num(want_interval[1])} 秒"
+                        )
+                    else:
+                        checked += 1
+                    if sleep_span != want_sleep:
+                        problems.append(
+                            f"manual-content.ts 的「{zh_label}」长休眠写的是 {row.group(2)}，"
+                            f"预设是 {_fmt_num(want_sleep[0])}–{_fmt_num(want_sleep[1])} 秒"
+                        )
+                    else:
+                        checked += 1
+                    if files_per_batch != fields.get("download_files_per_batch"):
+                        problems.append(
+                            f"manual-content.ts 的「{zh_label}」每批文件数写的是 {row.group(3)}，"
+                            f"预设是 {_fmt_num(fields['download_files_per_batch'])}"
+                        )
+                    else:
+                        checked += 1
+        notes.append("下载预设 3 档")
+
     if problems:
-        return Result("节奏默认值", False, "\n".join(problems))
-    return Result("节奏默认值", True, f"{summary}；{checked} 处一致")
+        return Result("参数默认值", False, "\n".join(problems))
+    detail = f"{summary}；{checked} 处一致"
+    if notes:
+        detail += "（含 " + "、".join(notes) + "）"
+    return Result("参数默认值", True, detail)
 
 
 # ---------------------------------------------------------------- 入口

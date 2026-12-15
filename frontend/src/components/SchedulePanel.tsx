@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { cn } from '@/lib/utils';
+import { SCHEDULE_LIMITS } from '@/lib/schedule-defaults';
 import { createSerialPoller } from '@/lib/serial-poller';
 
 interface SchedulePanelProps {
@@ -314,8 +315,8 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 <span className="text-sm">最小</span>
                 <Input
                   type="number"
-                  min={1}
-                  max={1440}
+                  min={SCHEDULE_LIMITS.interval_minutes.min}
+                  max={SCHEDULE_LIMITS.interval_minutes.max}
                   value={settings.interval_min}
                   onChange={(e) => setSettings((prev) => ({ ...prev, interval_min: Number(e.target.value) }))}
                   className="w-24"
@@ -325,8 +326,8 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
                 <span className="text-sm">最大</span>
                 <Input
                   type="number"
-                  min={1}
-                  max={1440}
+                  min={SCHEDULE_LIMITS.interval_minutes.min}
+                  max={SCHEDULE_LIMITS.interval_minutes.max}
                   value={settings.interval_max}
                   onChange={(e) => setSettings((prev) => ({ ...prev, interval_max: Number(e.target.value) }))}
                   className="w-24"
@@ -341,8 +342,8 @@ export default function SchedulePanel({ groups: groupsProp, embedded = false }: 
             <div className="flex items-center gap-2">
               <Input
                 type="number"
-                min={1}
-                max={100}
+                min={SCHEDULE_LIMITS.runs_per_window.min}
+                max={SCHEDULE_LIMITS.runs_per_window.max}
                 value={settings.runs_per_window}
                 onChange={(e) => setSettings((prev) => ({ ...prev, runs_per_window: Number(e.target.value) }))}
                 className="w-24"

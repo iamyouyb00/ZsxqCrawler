@@ -15,6 +15,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { FolderOpen, Loader2, Wrench } from 'lucide-react';
 import { apiClient, AppConfigUpdate, CrawlerRuntimeSettings } from '@/lib/api';
+import { CRAWL_DEFAULTS, CRAWL_LIMITS } from '@/lib/crawl-defaults';
 import { toast } from 'sonner';
 
 interface DebugSettingsDialogProps {
@@ -23,10 +24,12 @@ interface DebugSettingsDialogProps {
   triggerLabel?: string;
 }
 
+// 加载完成前的占位值取自 CRAWL_DEFAULTS（与采集中心同一套真值），不要再写 2/5/15。
+// timestamp_offset_ms 没有对应的采集字段，是独立项，保持字面量。
 const DEFAULT_RUNTIME_SETTINGS: CrawlerRuntimeSettings = {
-  min_delay: 2,
-  max_delay: 5,
-  long_delay_interval: 15,
+  min_delay: CRAWL_DEFAULTS.crawl_interval_min,
+  max_delay: CRAWL_DEFAULTS.crawl_interval_max,
+  long_delay_interval: CRAWL_DEFAULTS.pages_per_batch,
   timestamp_offset_ms: 1,
   debug_mode: false,
 };
@@ -205,6 +208,9 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                   <h3 className="text-sm font-semibold">爬虫运行参数</h3>
                   <p className="text-xs text-muted-foreground">
                     这里是进程内立即生效的底层参数；采集节奏（请求间隔、长休眠、每批页数）在「采集中心 → 采集设置」统一调整。
+                    <span className="block mt-1 text-amber-600">
+                      批量采集任务启动时会按采集中心的值覆盖这两项，因此改这里只影响单帖补采等未走采集节奏的临时请求。
+                    </span>
                   </p>
                 </div>
                 <div className="grid gap-3 sm:grid-cols-2">
@@ -213,8 +219,8 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                     <Input
                       id="debug-min-delay"
                       type="number"
-                      min={0.5}
-                      max={10}
+                      min={CRAWL_LIMITS.crawl_interval.min}
+                      max={CRAWL_LIMITS.crawl_interval.max}
                       step={0.5}
                       value={runtime.min_delay}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, min_delay: Number(e.target.value) }))}
@@ -226,8 +232,8 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                     <Input
                       id="debug-max-delay"
                       type="number"
-                      min={1}
-                      max={20}
+                      min={CRAWL_LIMITS.crawl_interval.min}
+                      max={CRAWL_LIMITS.crawl_interval.max}
                       step={0.5}
                       value={runtime.max_delay}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, max_delay: Number(e.target.value) }))}
@@ -239,8 +245,8 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                     <Input
                       id="debug-long-interval"
                       type="number"
-                      min={5}
-                      max={100}
+                      min={CRAWL_LIMITS.pages_per_batch.min}
+                      max={CRAWL_LIMITS.pages_per_batch.max}
                       value={runtime.long_delay_interval}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, long_delay_interval: Number(e.target.value) }))}
                     />

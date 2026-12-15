@@ -13,7 +13,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Loader2 } from 'lucide-react';
-import { apiClient, RUNTIME_SETTING_DEFAULTS, RuntimeSettings } from '@/lib/api';
+import { apiClient, RUNTIME_SETTING_DEFAULTS, RUNTIME_SETTING_LIMITS, RuntimeSettings } from '@/lib/api';
 import { toast } from 'sonner';
 
 interface RuntimeSettingsDialogProps {
@@ -82,11 +82,32 @@ export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: R
     setValues((prev) => ({ ...prev, [key]: raw === '' ? 0 : Number(raw) }));
   };
 
+  /** 按后端允许范围夹住每个数字项；返回被夹住的字段名，用于提示用户「不是你填的值」。 */
+  const clampValues = (source: RuntimeSettings) => {
+    const next = { ...source };
+    const adjusted: string[] = [];
+    for (const field of NUMERIC_FIELDS) {
+      const [lo, hi] = RUNTIME_SETTING_LIMITS[field.key];
+      const raw = Number(next[field.key]);
+      const clamped = Math.min(Math.max(Number.isFinite(raw) ? raw : lo, lo), hi);
+      if (clamped !== raw) {
+        next[field.key] = clamped;
+        adjusted.push(field.label);
+      }
+    }
+    return { next, adjusted };
+  };
+
   const save = async () => {
+    const { next, adjusted } = clampValues(values);
+    if (adjusted.length > 0) {
+      setValues(next);
+      toast.warning(`以下参数超出允许范围，已按边界值修正：${adjusted.join('、')}`, { duration: 6000 });
+    }
     setSaving(true);
     setError(null);
     try {
-      await apiClient.updateRuntimeSettings(values);
+      await apiClient.updateRuntimeSettings(next);
       toast.success('后台刷新设置已保存，已生效');
       onSaved?.();
       onOpenChange(false);
@@ -135,7 +156,8 @@ export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: R
                     <Input
                       id={field.key}
                       type="number"
-                      min={0}
+                      min={RUNTIME_SETTING_LIMITS[field.key][0]}
+                      max={RUNTIME_SETTING_LIMITS[field.key][1]}
                       step={field.step ?? 1}
                       value={String(values[field.key])}
                       onChange={(event) => setNumber(field.key, event.target.value)}

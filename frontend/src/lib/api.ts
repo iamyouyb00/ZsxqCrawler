@@ -240,6 +240,26 @@ export const RUNTIME_SETTING_DEFAULTS: RuntimeSettings = {
   max_platform_tasks: 1,
 };
 
+/**
+ * [runtime] 各数字项的允许范围，镜像后端 `RUNTIME_SETTING_LIMITS`。
+ * 后端对越界值会静默回退成默认值，所以界面必须自己先夹住，否则用户会看到
+ * 「保存成功」但值没变。`static_check.py --only defaults` 会逐项比对。
+ */
+export const RUNTIME_SETTING_LIMITS: Record<string, [number, number]> = {
+  ui_revision_active_interval: [2000, 60000],
+  ui_revision_idle_interval: [5000, 600000],
+  ui_tasks_active_interval: [2000, 60000],
+  ui_tasks_idle_interval: [5000, 600000],
+  groups_cache_ttl: [0, 3600],
+  groups_failure_ttl: [0, 3600],
+  account_detect_ttl: [0, 86400],
+  account_detect_failure_ttl: [0, 3600],
+  user_refresh_cooldown: [0, 120],
+  gate_min_interval: [0.5, 60],
+  gate_wait_timeout: [0, 30],
+  max_platform_tasks: [1, 4],
+};
+
 export interface TopicImageStatus {
   topic_id: string;
   total: number;
