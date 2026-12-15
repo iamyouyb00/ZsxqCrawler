@@ -1,6 +1,3 @@
-from backend import image_routes
-from backend import runtime_state  # 任务表/日志窗口的唯一真值在 runtime_state
-from backend import task_api_routes  # 停止任务 → 图片进度标记的实现在 task_api_routes（第十四刀）
 # -*- coding: utf-8 -*-
 """图片入库「中断可续跑 + 完成度可验证」的回归测试。
 
@@ -24,6 +21,11 @@ import os
 import sqlite3
 
 import pytest
+
+from backend import db_path_manager  # 路径管理器是独立模块，不要在 main 上取
+from backend import image_routes
+from backend import runtime_state  # 任务表/日志窗口的唯一真值在 runtime_state
+from backend import task_api_routes  # 停止任务 → 图片进度标记的实现在 task_api_routes（第十四刀）
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +75,7 @@ def progress_store(backend_main):
 
 
 def test_table_is_created(backend_main, progress_store):
-    conn = sqlite3.connect(backend_main.get_db_path_manager().get_config_db_path())
+    conn = sqlite3.connect(db_path_manager.get_db_path_manager().get_config_db_path())
     try:
         progress_store.mark_running("111", pending=10)
         tables = {row[0] for row in conn.execute(

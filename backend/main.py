@@ -7,17 +7,14 @@ import os
 import sys
 import asyncio
 import shutil
-import posixpath
 import threading
 from typing import Dict, Any, Optional, List
 from datetime import datetime
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, FileResponse
-from pydantic import BaseModel, Field
-from starlette.background import BackgroundTask
 import uvicorn
 import random
 import secrets
@@ -38,17 +35,12 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 # 导入现有的业务逻辑模块
-from .zsxq_interactive_crawler import load_config
-from .db_path_manager import get_db_path_manager
 from . import accounts_sql_manager as accounts_sql_module
 from . import account_info_db as account_info_module
 from . import image_cache_manager as image_cache_module
 from . import image_request_pool as image_request_pool
 from . import image_backfill_progress as image_backfill_progress
-from . import secret_store
 from .runtime_state import (
-    _local_groups_cache,
-    # 回归用例从 main 读组任务租约表（校验互斥/继承），保留别名。
     _active_group_tasks,  # noqa: F401
     _background_asyncio_task_ids,
     _background_asyncio_tasks,
@@ -67,27 +59,17 @@ from .runtime_state import (
 
 # 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
 # set_export_state 已随导出域搬到 export_routes，这里不再保留别名。
-from .runtime_state import (  # noqa: E402
-    bump_data_revision,
-)
 # 爬虫单例与账号 / Cookie 解析在 backend/crawler_registry.py：它决定「用哪个 Cookie、
 # 哪个爬虫实例、哪个群归哪个账号」，是首页、采集、下载、导出清单的共同入口。
 # 账号探测要拉群列表（走出网层），通过 crawler_registry.configure() 注入 fetch_home_groups。
 from . import crawler_registry  # noqa: E402
 from .crawler_registry import (  # noqa: E402
-    clear_account_detect_cache,
     get_crawler_safe,
     heal_config_cookie as _heal_config_cookie,
-    is_configured,
 )
 # 归档包（导出/导入）共用工具层在 backend/archive_utils.py：路径安全、群元信息合并、
 # manifest 组装与 zip 打包。main 内保留原名别名，调用点不变。
 from . import archive_utils  # noqa: E402
-from .archive_utils import (  # noqa: E402
-    get_output_dir as _get_output_dir,
-    is_safe_zip_path as _is_safe_zip_path,
-    zip_directory_with_manifest as _zip_directory_with_manifest,
-)
 # 使用SQL账号管理器
 from .logger_config import (
     bind_context,
@@ -121,7 +103,6 @@ from . import task_runtime  # noqa: E402
 from .task_runtime import (  # noqa: E402
     # 回归用例从 main 读这份白名单（校验 scheduled_cycle 之类不进队列），保留别名。
     _OUTBOUND_TASK_TYPES,  # noqa: F401
-    _ensure_no_active_group_task,
     _restore_task_logs_from_disk,
     _spawn_background_task,
     _spawn_task_worker,
@@ -139,11 +120,6 @@ from .zsxq_markdown_exporter import (
     safe_filename,
     topic_detail_to_markdown,
     write_temp_topic_archive,
-)
-from .config_writer import (
-    get_writable_config_path as _get_writable_config_path,
-    read_config_text as _read_config_text,
-    upsert_toml_value as _upsert_toml_value,
 )
 from .schedule_manager import (
     ScheduleManager,
@@ -211,7 +187,7 @@ app = FastAPI(
 )
 
 from .cache_routes import router as cache_router  # noqa: E402
-from .license_routes import require_export_license, router as license_router  # noqa: E402
+from .license_routes import router as license_router  # noqa: E402
 from . import export_routes  # noqa: E402
 from .mcp_routes import router as mcp_router  # noqa: E402
 from .settings_routes import router as settings_router  # noqa: E402
@@ -244,7 +220,6 @@ from . import columns_routes  # noqa: E402
 app.include_router(columns_routes.router)
 from . import image_routes  # noqa: E402
 from .image_routes import (  # noqa: E402
-    _clear_group_image_cache,
     _topic_image_downloader,
     _wait_or_stop,
     resume_incomplete_image_backfills,
@@ -267,6 +242,12 @@ from .schedule_routes import trigger_scheduled_cycle  # noqa: E402
 # 导出域路由在 export_routes；它需要的两处 main 侧能力（后台协程登记、出网清单）
 # 在 _build_export_manifest 定义之后通过 configure 注入，见该函数处的说明。
 app.include_router(export_routes.router)
+# 配置域（`/api/config` GET/POST）只需独立模块，零注入。
+from . import config_routes  # noqa: E402
+app.include_router(config_routes.router)
+# 群维护域：单群导出、删除群本地数据；4 项 main 侧能力在文件末尾 configure 注入。
+from . import group_admin_routes  # noqa: E402
+app.include_router(group_admin_routes.router)
 
 # Electron 启动时通过环境变量注入随机令牌；直接运行后端未设置令牌时保持兼容。
 API_TOKEN = os.getenv("ZSXQ_API_TOKEN", "").strip()
@@ -365,11 +346,6 @@ def _invalidate_group_storage_cache() -> None:
 
 
 # Pydantic模型定义
-class ConfigModel(BaseModel):
-    cookie: Optional[str] = Field(default=None, description="知识星球Cookie；留空表示不修改")
-    group_id: Optional[str] = Field(default=None, description="命令行模式群组ID；留空表示不修改")
-    download_dir: Optional[str] = Field(default=None, description="下载目录")
-    database_path: Optional[str] = Field(default=None, description="自定义数据库路径；空字符串表示恢复自动管理")
 
 
 # config.toml 读写（_toml_literal / _upsert_toml_value / _get_writable_config_path
@@ -584,116 +560,6 @@ async def shutdown_api(request: Request):
 # MCP 提示词模板已移到 backend/mcp_routes.py 的 build_mcp_install_prompt()。
 
 
-@app.get("/api/groups/{group_id}/export", dependencies=[Depends(require_export_license)])
-async def export_group_folder(group_id: str):
-    try:
-        if not group_id.isdigit():
-            raise HTTPException(status_code=400, detail="社群 ID 格式不正确")
-
-        path_manager = get_db_path_manager()
-        candidate_dirs = [
-            os.path.join(path_manager.base_dir, group_id),
-            os.path.join(_get_output_dir(), group_id),
-        ]
-        group_dir = next((path for path in candidate_dirs if os.path.isdir(path)), None)
-        if not group_dir:
-            raise HTTPException(status_code=404, detail=f"社群 {group_id} 本地文件夹不存在")
-
-        archive_root = os.path.relpath(group_dir, data_dir).replace("\\", "/")
-        if not _is_safe_zip_path(archive_root):
-            archive_root = posixpath.join("output", "databases", group_id)
-        manifest = _build_export_manifest(
-            "single_group",
-            group_dir,
-            archive_root,
-            [{"group_id": group_id, "path": group_dir}],
-        )
-        zip_path = await asyncio.to_thread(_zip_directory_with_manifest, group_dir, archive_root, manifest)
-        filename = f"zsxq_group_{group_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
-        return FileResponse(
-            zip_path,
-            media_type="application/zip",
-            filename=filename,
-            background=BackgroundTask(lambda: os.path.exists(zip_path) and os.remove(zip_path)),
-        )
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"导出社群文件夹失败: {str(e)}")
-
-
-@app.get("/api/config")
-def get_config():
-    """获取当前配置"""
-    try:
-        config = load_config() or {}
-        auth_config = config.get('auth', {}) or {}
-        download_config = config.get('download', {}) or {}
-        database_config = config.get('database', {}) or {}
-        cookie = str(auth_config.get('cookie') or '')
-        group_id = str(auth_config.get('group_id') or '')
-
-        configured = is_configured()
-
-        # Cookie 保持脱敏；其它可编辑字段返回真实值供设置界面回显。
-        return {
-            "configured": configured,
-            "auth": {
-                "cookie": "***" if cookie and cookie != "your_cookie_here" else "未配置",
-                "group_id": "" if group_id == "your_group_id_here" else group_id,
-            },
-            "database": {"path": str(database_config.get('path') or '')},
-            "download": {"dir": str(download_config.get('dir') or 'downloads')}
-        }
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取配置失败: {str(e)}")
-
-@app.post("/api/config")
-def update_config(config: ConfigModel):
-    """更新配置（字段级合并，避免覆盖未提交的隐藏配置）"""
-    try:
-        config_path = _get_writable_config_path()
-        config_content = _read_config_text(config_path)
-
-        if config.cookie is not None:
-            cookie = config.cookie.strip()
-            if cookie and cookie not in ("***", "未配置", "your_cookie_here"):
-                # 落盘前用 DPAPI 加密：Cookie 等价于账号完全控制权，
-                # 不能以明文躺在用户目录里（见 backend/secret_store.py）。
-                config_content = _upsert_toml_value(
-                    config_content, "auth", "cookie", secret_store.seal(cookie)
-                )
-
-        if config.group_id is not None:
-            group_id = config.group_id.strip()
-            config_content = _upsert_toml_value(config_content, "auth", "group_id", group_id)
-
-        if config.download_dir is not None:
-            download_dir = config.download_dir.strip() or "downloads"
-            config_content = _upsert_toml_value(config_content, "download", "dir", download_dir)
-
-        if config.database_path is not None:
-            database_path = config.database_path.strip()
-            config_content = _upsert_toml_value(
-                config_content,
-                "database",
-                "path",
-                database_path,
-                comment_if_empty=True,
-            )
-
-        with open(config_path, 'w', encoding='utf-8') as f:
-            f.write(config_content)
-
-        # 重置爬虫实例，强制重新加载配置
-        crawler_registry.reset_crawler()
-        clear_account_detect_cache()
-
-        return {"message": "配置更新成功", "success": True}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"更新配置失败: {str(e)}")
-
-
 def _ensure_no_active_tasks() -> None:
     with task_state_lock:
         active = [
@@ -801,62 +667,6 @@ def _resolve_ffmpeg_path() -> str:
 # =========================
 
 
-def _delete_group_local_sync(group_id: str) -> Dict[str, Any]:
-    """在线程中删除群组目录，避免文件 IO 阻塞事件循环。"""
-    details = {
-        "topics_db_removed": False, "files_db_removed": False, "columns_db_removed": False,
-        "downloads_dir_removed": False, "images_cache_removed": False, "group_dir_removed": False,
-    }
-    path_manager = get_db_path_manager()
-    group_dir = path_manager.get_group_dir(group_id)
-    for key, db_path in (
-        ("topics_db_removed", path_manager.get_topics_db_path(group_id)),
-        ("files_db_removed", path_manager.get_files_db_path(group_id)),
-        ("columns_db_removed", path_manager.get_columns_db_path(group_id)),
-    ):
-        try:
-            details[key] = remove_sqlite_file(db_path)
-        except PermissionError as exc:
-            raise HTTPException(status_code=409, detail=f"数据库被占用，无法删除: {exc}")
-    _clear_group_image_cache(group_id)
-    details["images_cache_removed"] = True
-    if os.path.isdir(group_dir):
-        try:
-            shutil.rmtree(group_dir)
-            details["group_dir_removed"] = True
-            details["downloads_dir_removed"] = True
-        except PermissionError as exc:
-            raise HTTPException(status_code=409, detail=f"群组目录被占用，无法删除: {exc}")
-    return details
-
-
-@app.delete("/api/groups/{group_id}")
-async def delete_group_local(group_id: str):
-    """删除指定社群的本地数据；任务活跃或删除期间拒绝新任务。"""
-    _ensure_no_active_group_task(group_id)
-    try:
-        details = await asyncio.to_thread(_delete_group_local_sync, group_id)
-        gid_int = int(group_id)
-        with _group_storage_cache_lock:
-            _group_storage_cache.get("sizes", {}).pop(gid_int, None)
-        if gid_int in _local_groups_cache.get("ids", set()):
-            _local_groups_cache["ids"].discard(gid_int)
-            _local_groups_cache["scanned_at"] = time.time()
-        return {
-            "success": True,
-            "message": f"群组 {group_id} 本地数据" + ("已删除" if any(details.values()) else "不存在"),
-            "details": details,
-        }
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"删除群组本地数据失败: {exc}")
-    finally:
-        with task_state_lock:
-            _group_mutations_in_progress.discard(group_id)
-        bump_data_revision()
-
-
 # =========================
 # 专栏相关 API
 # =========================
@@ -959,6 +769,16 @@ crawl_routes.configure(
 # 装配群详情域：本地群元信息读取与导入域、采集/群列表域共用同一份实现。
 group_routes.configure(
     get_local_group_meta=lambda *args, **kwargs: get_local_group_meta(*args, **kwargs),
+)
+
+
+# 装配群维护域：导出清单必须带账号侧元信息（与全量导出共用同一份 _build_export_manifest），
+# sqlite 清理与清空话题库/文件库共用同一份实现；体积缓存 dict 与锁按对象身份绑定。
+group_admin_routes.configure(
+    build_manifest=lambda *args, **kwargs: _build_export_manifest(*args, **kwargs),
+    remove_sqlite_file=lambda *args, **kwargs: remove_sqlite_file(*args, **kwargs),
+    group_storage_cache=_group_storage_cache,
+    group_storage_cache_lock=_group_storage_cache_lock,
 )
 
 

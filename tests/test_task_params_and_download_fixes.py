@@ -13,6 +13,7 @@ P2-6 非法时间格式直接拒绝，而不是静默退化成默认区间
 from backend import crawl_routes
 from backend import runtime_state  # 任务表/日志元数据的唯一真值在 runtime_state
 from backend import task_api_routes  # 任务详情端点的实现已搬到 task_api_routes（第十四刀）
+from backend import db_path_manager
 import importlib
 import os
 import sqlite3
@@ -46,7 +47,7 @@ def backend_main(tmp_path_factory):
 def test_task_params_table_is_created(backend_main):
     from backend import task_params_store
 
-    conn = sqlite3.connect(backend_main.get_db_path_manager().get_config_db_path())
+    conn = sqlite3.connect(db_path_manager.get_db_path_manager().get_config_db_path())
     try:
         task_params_store.ensure_schema(conn)
         tables = {row[0] for row in conn.execute(

@@ -103,7 +103,7 @@ def test_success_without_groups_key_returns_empty(backend_main, monkeypatch):
 
 def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monkeypatch):
     """失效账号要写出可读原因，且不能被选作兜底 Cookie。"""
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
 
     accounts = [
         {"id": "acc_old", "name": "旧账号", "cookie": "old-cookie", "created_at": "2026-10-16"},
@@ -131,7 +131,7 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
     assert any("acc_old" in w and "401" in w for w in warnings)
 
     # 兜底 Cookie 跳过失效账号，取最新可用账号
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
     monkeypatch.setattr(
         crawler_registry, "get_accounts_sql_manager",
         lambda: type("M", (), {"get_accounts": lambda self, mask_cookie=False: accounts})(),

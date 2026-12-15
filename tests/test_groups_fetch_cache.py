@@ -41,10 +41,10 @@ def backend_main(tmp_path_factory):
 @pytest.fixture(autouse=True)
 def _clean_caches(backend_main):
     group_catalog.clear_home_groups_cache()
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
     yield
     group_catalog.clear_home_groups_cache()
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
 
 
 def test_home_and_detection_share_one_fetch(backend_main, monkeypatch):

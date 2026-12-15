@@ -6,6 +6,7 @@ import sqlite3
 import pytest
 
 from backend.zsxq_database import ZSXQDatabase
+from backend import db_path_manager
 
 
 def test_readonly_connection_skips_schema_init(tmp_path):
@@ -68,7 +69,7 @@ def test_page_entry_uses_readonly_connection(tmp_path, monkeypatch):
     """_open_local_topics_db(readonly=True) 必须返回只读连接。"""
     from backend import main as main_mod
 
-    manager = main_mod.get_db_path_manager()
+    manager = db_path_manager.get_db_path_manager()
     db_path = manager.get_topics_db_path("123")
     from pathlib import Path
 

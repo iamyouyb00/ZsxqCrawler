@@ -17,8 +17,9 @@ import os
 import sqlite3
 
 import pytest
-from backend import image_routes
 from backend import crawler_registry  # noqa: E402
+from backend import db_path_manager  # 路径管理器是独立模块，不要在 main 上取
+from backend import image_routes
 
 
 @pytest.fixture(scope="module")
@@ -113,7 +114,7 @@ def test_probe_ok_when_groups_fetched(backend_main, monkeypatch):
 
 def test_probe_uses_known_invalid_cache_without_request(backend_main, monkeypatch):
     """账号检测已确认 401 的 Cookie 不应再发一次网络请求确认。"""
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
     crawler_registry._account_detect_cache["cookie_by_account"] = {"acc1": "dead-cookie"}
     crawler_registry._account_detect_cache["invalid_accounts"] = {"acc1"}
 
@@ -122,7 +123,7 @@ def test_probe_uses_known_invalid_cache_without_request(backend_main, monkeypatc
 
     monkeypatch.setattr(backend_main, "fetch_home_groups", fail_fetch)
     assert image_routes.probe_cookie_health("dead-cookie") == image_routes.COOKIE_HEALTH_INVALID
-    backend_main.clear_account_detect_cache()
+    crawler_registry.clear_account_detect_cache()
 
 
 def test_backfill_stops_immediately_on_invalid_cookie(
@@ -130,7 +131,7 @@ def test_backfill_stops_immediately_on_invalid_cookie(
 ):
     """预检失效：不发图片请求、任务判 failed、进度仍保留 running 以便续跑。"""
     group_id = "999"
-    path_manager = backend_main.get_db_path_manager()
+    path_manager = db_path_manager.get_db_path_manager()
     monkeypatch.setattr(
         path_manager, "get_topics_db_path", lambda gid: pending_topic_db
     )

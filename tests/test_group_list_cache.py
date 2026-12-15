@@ -11,6 +11,7 @@ import pytest
 from backend import crawl_routes
 from backend import image_routes
 from backend import topic_routes
+from backend import runtime_state  # 本地群 ID 缓存的唯一真值在 runtime_state
 
 
 @pytest.fixture(scope="module")
@@ -38,8 +39,8 @@ def test_local_group_scan_is_cached_within_ttl(backend_main, monkeypatch):
 
     def fake_scan(output_dir=None, limit=None):
         calls.append(1)
-        backend_main._local_groups_cache["ids"] = {1}
-        backend_main._local_groups_cache["scanned_at"] = time.time()
+        runtime_state._local_groups_cache["ids"] = {1}
+        runtime_state._local_groups_cache["scanned_at"] = time.time()
         return {1}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
@@ -55,28 +56,28 @@ def test_local_group_scan_refreshes_after_ttl(backend_main, monkeypatch):
 
     def fake_scan(output_dir=None, limit=None):
         calls.append(1)
-        backend_main._local_groups_cache["ids"] = {1}
-        backend_main._local_groups_cache["scanned_at"] = time.time()
+        runtime_state._local_groups_cache["ids"] = {1}
+        runtime_state._local_groups_cache["scanned_at"] = time.time()
         return {1}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
     crawl_routes.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
     crawl_routes.get_cached_local_group_ids(force_refresh=True)
-    backend_main._local_groups_cache["scanned_at"] = time.time() - 120
+    runtime_state._local_groups_cache["scanned_at"] = time.time() - 120
     crawl_routes.get_cached_local_group_ids()
     assert len(calls) == 2
 
 
 def test_cached_ids_cannot_be_mutated_by_caller(backend_main, monkeypatch):
     def fake_scan(output_dir=None, limit=None):
-        backend_main._local_groups_cache["ids"] = {1, 2}
-        backend_main._local_groups_cache["scanned_at"] = time.time()
+        runtime_state._local_groups_cache["ids"] = {1, 2}
+        runtime_state._local_groups_cache["scanned_at"] = time.time()
         return {1, 2}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
     ids = crawl_routes.get_cached_local_group_ids(force_refresh=True)
     ids.clear()
-    assert backend_main._local_groups_cache["ids"] == {1, 2}
+    assert runtime_state._local_groups_cache["ids"] == {1, 2}
 
 
 def test_storage_sizes_cached_until_invalidated(backend_main, monkeypatch):

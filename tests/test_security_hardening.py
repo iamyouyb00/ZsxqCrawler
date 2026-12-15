@@ -236,10 +236,10 @@ def test_delete_barrier_rejects_active_and_reserves_group(backend_main, monkeypa
     group_id = "223344"
     backend_main.current_tasks["active-delete-test"] = {"group_id": group_id, "status": "running"}
     with pytest.raises(HTTPException) as exc:
-        backend_main._ensure_no_active_group_task(group_id)
+        task_runtime._ensure_no_active_group_task(group_id)
     assert exc.value.status_code == 409
     backend_main.current_tasks.clear()
-    backend_main._ensure_no_active_group_task(group_id)
+    task_runtime._ensure_no_active_group_task(group_id)
     with pytest.raises(HTTPException) as exc:
         backend_main.create_task("collect_files", "blocked", group_id)
     assert exc.value.status_code == 409

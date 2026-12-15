@@ -442,6 +442,16 @@
    `_invalidate_group_storage_cache`（原地清空同一 dict）。模块自带的 `data_dir` 解析块
    （`packaged_path.get_data_dir()`，ImportError 回退仓库根）必须保留——`LOCAL_OUTPUT_DIR`
    在 import 期就要拼绝对路径，少了它 ruff 直接报 F821。
+   配置域（`config_routes` 2 条路由 + 3 个对象：`/api/config` GET/POST，含 `ConfigModel`、
+   `get_config`、`update_config`，约 110 行）**零注入**：`config_writer`（就地改字段）、
+   `secret_store`（Cookie 落盘 DPAPI 加密）、`crawler_registry`（`is_configured` 判定 +
+   `reset_crawler` 强制重载）、`zsxq_interactive_crawler.load_config` 全是独立模块。
+   群维护域（`group_admin_routes` 2 条路由 + 3 个对象：`GET /api/groups/{id}/export`、
+   `DELETE /api/groups/{id}`，含 `_delete_group_local_sync`，约 175 行），注入 4 项：
+   `build_manifest`（**必须与 `export_routes` 共用 main 的 `_build_export_manifest`**，
+   它带账号侧元信息；各写一份会让单群导出与全量导出的清单口径分叉）、`remove_sqlite_file`
+   （与清空话题库/文件库共用）、`_group_storage_cache` 与锁（**按对象身份**，只删本群体积条目）。
+   正文沿用 main 私有名，模块内用同名占位符承接，`configure()` 用 `globals().update()` 替换。
    **ruff --fix 会吃掉「只被测试 patch 的 re-export」**：第十三刀搬完 main 里 `_page_cache_put`/
    `get_cookie_for_group` 变成未使用导入被自动删除，`tests/test_image_backfill_cookie_precheck.py`
    与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；第十四刀同一坑再犯一次：
@@ -490,7 +500,9 @@
    **每刀收尾的自检清单（四道门禁之外，必须逐项过）**：① 路由集合对比——用 AST 抓
    `app./router.` 装饰器，比对拆前拆后的 `(method, path)` 集合，必须一模一样（实测
    120 路径 / 131 方法-路径对）；搬的是**能力层**（如 `group_catalog`、`crawl_helpers`、
-   `crawler_registry`）时这一项自然为 0 差异，仍要跑一遍证明「没顺手带走路由」；② 正文逐函数对比——把拆前 main 的每个顶层函数与拆后
+   `crawler_registry`）时这一项自然为 0 差异，仍要跑一遍证明「没顺手带走路由」；
+   搬走后 main 仍留 7 条路由（`/`、`/api/health`、`/api/shutdown` + 中间件），
+   比 `static_check.py` 的 120 条少的部分全在各 `*_routes.py`，对账别只数 main；② 正文逐函数对比——把拆前 main 的每个顶层函数与拆后
    实现模块同名函数做归一化比对（`@app.`→`@router.`、去私有下划线前缀、剔掉为避开循环依赖
    新增的函数内 import），差异只允许「注入改名的调用点」；③ 运行时状态身份——`current_tasks`/
    `task_logs`/`_group_storage_cache`/`_local_groups_cache`/`file_downloader_instances` 必须
@@ -513,7 +525,9 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 应用装配与启动编排（977 行）：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、`/`、`/api/health`、`/api/shutdown`、`/api/config` GET/POST、`/api/groups/{id}/export`、`DELETE /api/groups/{id}`，以及 `_download_topic_archive_response`/`remove_sqlite_file`/`_group_storage_cache` 等仍被多域注入的共用能力 |
+| `backend/main.py` | 应用装配与启动编排（797 行）：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、仅剩的 7 条路由（`/`、`/api/health`、`/api/shutdown` 等），以及 `_download_topic_archive_response`/`remove_sqlite_file`/`_build_export_manifest`/`_group_storage_cache` 等仍被多域注入的共用能力 |
+| `backend/config_routes.py` | 配置域 router（2 条路由 / 3 个对象）：`GET/POST /api/config`、`ConfigModel`；Cookie 落盘走 `secret_store.seal()`（DPAPI），改完配置 `crawler_registry.reset_crawler()` + `clear_account_detect_cache()` 强制重载。**零注入**，无 `configure()` |
+| `backend/group_admin_routes.py` | 群维护域 router（2 条路由 / 3 个对象）：`GET /api/groups/{id}/export`（单群 ZIP，挂 `require_export_license`）、`DELETE /api/groups/{id}`（删本地库 + 目录 + 图片缓存，带组任务互斥与 revision 修订）。注入 4 项：`build_manifest`、`remove_sqlite_file`、`_group_storage_cache` + 锁 |
 | `backend/group_catalog.py` | 群目录域（575 行 / 15 个对象 / **0 条路由** / 零注入）：本地群扫描 `scan_local_groups`（`LOCAL_OUTPUT_DIR`/`LOCAL_SCAN_LIMIT`/`_safe_listdir`/`_collect_numeric_dirs`）、平台群列表 `fetch_groups_from_api` + TTL 缓存/失败负缓存/按 Cookie 分锁、`fetch_home_groups`、`clear_home_groups_cache`、`get_local_group_meta`（读库 + 账号库回填）、`_persist_group_meta_local`、`_load_account_groups_meta_map`；自带 `data_dir` 解析块（`packaged_path.get_data_dir()`）。`_group_storage_cache` 与 `_invalidate_group_storage_cache` **故意留在 main**（按对象身份注入） |
 | `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |

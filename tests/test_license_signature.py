@@ -311,7 +311,8 @@ class LicenseRouterTest(unittest.TestCase):
 
     def test_export_routes_require_license_dependency(self):
         """导出类接口必须挂授权闸门，否则「到期拦截」是空的。"""
-        from backend.main import app, require_export_license
+        from backend.license_routes import require_export_license
+        from backend.main import app
 
         guarded = []
         unguarded = []
