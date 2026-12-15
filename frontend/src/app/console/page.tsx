@@ -67,6 +67,25 @@ export default function ConsolePage() {
   const hasLoadedRef = useRef(false);
   const revisionRef = useRef<number | null>(null);
 
+  /**
+   * 只在"值真的变了"时替换设置对象。
+   *
+   * 踩过的坑：这里直接 `setRuntimeSettings(fetched)` 会让每次拉取都产生新对象引用，
+   * 而 effect 的依赖里有 runtimeSettings —— 于是 effect 重跑 → 再拉设置 → 再 setState，
+   * 一轮几十次，实测 120 秒打了 18760 次 /api/settings/runtime、9392 次 /api/groups，
+   * 把 CPU 拉到 142%，等于把刚治好的空转变成了更凶的空转。
+   * 内容相同就返回原对象，Reactivity 才不会被打断成死循环。
+   */
+  const applyRuntimeSettings = useCallback((value: RuntimeSettings) => {
+    setRuntimeSettings((prev) => {
+      try {
+        return JSON.stringify(prev) === JSON.stringify(value) ? prev : value;
+      } catch {
+        return value;
+      }
+    });
+  }, []);
+
   /** 只读本地：数据库统计 + 本地群列表，毫秒级，不触发平台探测。 */
   const loadLocalSnapshot = useCallback(async (signal: AbortSignal, showLoading: boolean) => {
     try {
@@ -152,9 +171,10 @@ export default function ConsolePage() {
     let cancelled = false;
 
     // 刷新参数来自「采集中心 → 后台刷新与探测」（[runtime] 段），保存后无需重启。
+    // 必须走 applyRuntimeSettings：内容相同不替换引用，否则 effect 会被自己反复触发。
     void apiClient.getRuntimeSettings()
       .then((value) => {
-        if (!cancelled) setRuntimeSettings(value);
+        if (!cancelled) applyRuntimeSettings(value);
       })
       .catch(() => undefined);
 
@@ -198,7 +218,7 @@ export default function ConsolePage() {
       dataPoller.stop();
       tasksPoller.stop();
     };
-  }, [pollRevision, loadRemoteGroups, retrySignal, runtimeSettings]);
+  }, [pollRevision, loadRemoteGroups, retrySignal, runtimeSettings, applyRuntimeSettings]);
 
   const groups = useMemo(() => {
     if (!remoteGroups || remoteGroups.length === 0) return localGroups;

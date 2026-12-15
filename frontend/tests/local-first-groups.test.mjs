@@ -50,6 +50,17 @@ test('概览页用 revision 指纹轮询，平台探测只发生在进页面与�
     '是否暂停轮询应由设置决定',
   );
   assert.ok(page.includes('apiClient.syncGroupsNow'), '手动同步必须走强制刷新入口');
+
+  // 设置拉取必须去重，否则 setState → effect 重跑 → 再拉设置，形成死循环（实测 120s 18760 次）
+  assert.ok(page.includes('const applyRuntimeSettings'), '缺少设置去重函数，effect 会被自己反复触发');
+  assert.ok(
+    page.includes('JSON.stringify(prev) === JSON.stringify(value)'),
+    '设置去重必须比较内容，而不是比较引用',
+  );
+  assert.ok(
+    !page.includes('setRuntimeSettings(value)'),
+    '禁止把拉取结果直接塞进 state：会触发 effect 死循环',
+  );
   assert.ok(page.includes('同步账号信息'), '缺少手动同步入口');
   assert.ok(page.includes('loadRemoteGroups'), '缺少独立的出网加载函数');
 
