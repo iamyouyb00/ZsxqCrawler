@@ -283,7 +283,11 @@ def check_doc_links() -> Result:
 
 
 def check_version_consistency() -> Result:
-    """版本口径检查：package.json / CHANGELOG / 文档「适用版本」三处一致。
+    """版本口径检查：package.json / backend/version.py / CHANGELOG / 文档「适用版本」四处一致。
+
+    `package.json` 的 `version` 是人读真值；`backend/version.py` 是后端运行时真值
+    （`/` 与 FastAPI 元数据都从它取）。两处必须相等，否则会出现「安装包 1.0.1、
+    接口仍报 1.0.0」的双份漂移——历史上这两处是各写一遍的。
 
     允许 CHANGELOG 把当前版本内容放在「[未发布]」段（未打 tag 的常见状态），
     此时只要求存在「未发布」标题，不要求已出现 `## [x.y.z]`。
@@ -296,6 +300,20 @@ def check_version_consistency() -> Result:
 
     problems = []
     notes = []
+
+    version_py = ROOT / "backend" / "version.py"
+    if version_py.is_file():
+        match = re.search(
+            r'^__version__\s*=\s*[\'"]([^\'"]+)[\'"]',
+            version_py.read_text(encoding="utf-8", errors="replace"),
+            re.M,
+        )
+        if not match:
+            problems.append("backend/version.py 缺少 __version__ 定义")
+        elif match.group(1) != version:
+            problems.append(f"backend/version.py {match.group(1)} ≠ package.json {version}")
+    else:
+        problems.append("缺少 backend/version.py")
     if changelog.is_file():
         text = changelog.read_text(encoding="utf-8", errors="replace")
         released = re.findall(r"^##\s*\[?(\d+\.\d+\.\d+)\]?", text, re.M)

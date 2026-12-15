@@ -53,11 +53,11 @@ export default function CrawlSettingsDialog({
   const [localLightSyncDays, setLocalLightSyncDays] = useState<number | ''>(lightSyncDays);
   const [localAutoSaveImages, setLocalAutoSaveImages] = useState(autoSaveImages);
 
-  // 新增范围设置状态
-  const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(2);
-  const [crawlIntervalMax, setCrawlIntervalMax] = useState<number | ''>(5);
-  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(180);
-  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(300);
+  // 新增范围设置状态（初值与后端 CRAWL_SETTING_DEFAULTS 一致，即「安全」档）
+  const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(5);
+  const [crawlIntervalMax, setCrawlIntervalMax] = useState<number | ''>(10);
+  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(300);
+  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(600);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('standard');
   const [saving, setSaving] = useState(false);
@@ -95,11 +95,11 @@ export default function CrawlSettingsDialog({
 
   const handleSave = async () => {
     // 确保所有值都有默认值
-    const finalCrawlIntervalMin = Number(crawlIntervalMin || 2);
-    const finalCrawlIntervalMax = Number(crawlIntervalMax || 5);
-    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 180);
-    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 300);
-    const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || 15), 5);
+    const finalCrawlIntervalMin = Number(crawlIntervalMin || 5);
+    const finalCrawlIntervalMax = Number(crawlIntervalMax || 10);
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 300);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 600);
+    const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || 10), 5);
     const finalLightSyncDays = Math.min(Math.max(Number(localLightSyncDays || 5), 1), 365);
 
     const settingsToSend = {

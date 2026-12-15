@@ -6,11 +6,11 @@
 数据来源是 config.toml 的 [crawl] 段，与「采集中心 → 采集设置」面板一致：
 
     [crawl]
-    crawl_interval_min = 2.0      # 每次请求后的随机等待下限（秒）
-    crawl_interval_max = 5.0      # 上限（秒）
-    long_sleep_interval_min = 180 # 每批请求后的长休眠下限（秒）
-    long_sleep_interval_max = 300 # 上限（秒）
-    pages_per_batch = 15          # 多少「页」请求后长休眠
+    crawl_interval_min = 5.0      # 每次请求后的随机等待下限（秒）
+    crawl_interval_max = 10.0     # 上限（秒）
+    long_sleep_interval_min = 300 # 每批请求后的长休眠下限（秒）
+    long_sleep_interval_max = 600 # 上限（秒）
+    pages_per_batch = 10          # 多少「页」请求后长休眠
     light_sync_days = 5           # 增量采集的轻量同步窗口（天）
 
 图片/文件任务没有「页」的概念，按 1 页 = REQUESTS_PER_PAGE 个请求折算，
@@ -27,11 +27,11 @@ from . import request_gate
 
 # 配置项默认值（系统设置面板与服务端共用的唯一出处）
 CRAWL_SETTING_DEFAULTS: Dict[str, Any] = {
-    "crawl_interval_min": 2.0,
-    "crawl_interval_max": 5.0,
-    "long_sleep_interval_min": 180.0,
-    "long_sleep_interval_max": 300.0,
-    "pages_per_batch": 15,
+    "crawl_interval_min": 5.0,
+    "crawl_interval_max": 10.0,
+    "long_sleep_interval_min": 300.0,
+    "long_sleep_interval_max": 600.0,
+    "pages_per_batch": 10,
     "light_sync_days": 5,
     # 手动/定时采集是否自动把图片写入数据库；默认按需保存。
     "auto_save_images": False,

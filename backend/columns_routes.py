@@ -315,9 +315,9 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
     db = None
     
     try:
-        # 获取配置参数
-        crawl_interval_min = settings.crawlIntervalMin or 2.0
-        crawl_interval_max = settings.crawlIntervalMax or 5.0
+        # 获取配置参数（请求间隔兜底与 CRAWL_SETTING_DEFAULTS 保持一致，避免未传参时快于全局默认）
+        crawl_interval_min = settings.crawlIntervalMin or 5.0
+        crawl_interval_max = settings.crawlIntervalMax or 10.0
         long_sleep_min = settings.longSleepIntervalMin or 30.0
         long_sleep_max = settings.longSleepIntervalMax or 60.0
         items_per_batch = settings.itemsPerBatch or 10

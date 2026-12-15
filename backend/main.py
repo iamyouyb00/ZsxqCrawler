@@ -56,6 +56,8 @@ from .runtime_state import (
     file_downloader_instances,
     task_state_lock,
 )
+# 版本号唯一出处：backend/version.py（由 static_check 与 package.json 对齐校验）。
+from .version import __version__  # noqa: E402
 
 # 兼容旧调用名：进度更新函数集中定义在 runtime_state，main 里保留别名。
 # set_export_state 已随导出域搬到 export_routes，这里不再保留别名。
@@ -187,7 +189,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="知识星球数据采集器 API",
     description="为知识星球数据采集器提供RESTful API接口",
-    version="1.0.0",
+    version=__version__,
     lifespan=lifespan
 )
 
@@ -497,7 +499,7 @@ export_routes.configure(
 @app.get("/")
 def root():
     """根路径"""
-    return {"message": "知识星球数据采集器 API 服务", "version": "1.0.0"}
+    return {"message": "知识星球数据采集器 API 服务", "version": __version__}
 
 @app.get("/api/health")
 def health_check():

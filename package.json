@@ -1,6 +1,6 @@
 {
   "name": "zsxq-crawler-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "知识星球数据采集器 - 桌面应用",
   "author": "ZsxqCrawler",
   "main": "electron/main.js",

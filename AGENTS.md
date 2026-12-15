@@ -77,8 +77,10 @@
   否则失败会留下半成品话题并虚报成功；`store_batch_data` 已按此实现并把失败计入 `stats['errors']`。
 - **长任务不要挂在后端进程里**：后端 uvicorn 曾被外部终止（无崩溃栈），全量图片入库要用
   脱离会话的独立进程（后台 shell / `start /b`），并写进度表 `image_backfill_progress`。
-- **节流**：图片入库走 `backend/crawl_pacing.py`，实测约 0.3 张/秒（请求间隔 2–5s，
-  每 300 请求长休眠 3–5 分钟）。全量数千张需要数小时，不要以为卡死。
+- **节流**：图片入库走 `backend/crawl_pacing.py`，默认请求间隔 5–10s、每 10 页
+  （约 200 请求）长休眠 5–10 分钟，实测约 **0.15 张/秒**（旧默认 2–5s 时为约 0.3 张/秒）。
+  全量数千张需要十几小时，不要以为卡死。默认值在 `CRAWL_SETTING_DEFAULTS`
+  （v1.0.1 起由 2–5s / 180–300s / 15 页改为 5–10s / 300–600s / 10 页）。
 - **页面请求必须用只读连接**：`ZSXQDatabase(readonly=True)` 以 `mode=ro` 打开，跳过全部
   建表 DDL 与迁移；话题详情、群统计、列表、精华、断层分析都用它，只有采集/入库/重置这类
   写路径才开可写连接。1.43 GB 的库上任何一次意外写事务都会被放大成秒级锁占用，把采集
@@ -553,6 +555,12 @@
    - **要做就成主题一起做**：删函数 + 删 `prepare-ffmpeg.js` 与三个 bat 的调用 + 拆 `main.js` 的
      注入与 840 行附近的关闭提示，并**真出一条包**确认后端能正常起（这几处恰好只能靠出包验证）。
      单独摘出来做，改的都是打包链最难本地验证的一段，不划算。
+10. **版本号只有一个真值，别手写**：`package.json` 的 `version` 是人读真值，
+    `backend/version.py` 的 `__version__` 是后端运行时真值（`main.py` 的 FastAPI 元数据与
+    `GET /` 都从它取，v1.0.1 起不再硬编码）。两者必须相等，由
+    `scripts/static_check.py --only version` 校验；该检查同时要求 `CHANGELOG.md` 有对应
+    `## [x.y.z]` 段（或「未发布」段）且 `docs/*.md` 的「适用版本」一致。发版同步四处：
+    `package.json`、`backend/version.py`、`CHANGELOG.md`、`docs/*.md`。
 
 ---
 

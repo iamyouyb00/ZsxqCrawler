@@ -5,7 +5,7 @@
 
 | 项目 | 内容 |
 |------|------|
-| 适用版本 | v1.0.0 |
+| 适用版本 | v1.0.1 |
 | 整理日期 | 2026-12-15 |
 | 校验命令 | `.\.venv\Scripts\python.exe scripts\static_check.py --only doc-links` |
 

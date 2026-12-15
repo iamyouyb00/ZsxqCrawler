@@ -18,11 +18,11 @@ export default function CollectionPacingCards() {
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [crawlSettings, setCrawlSettings] = useState<CrawlSettings>({
-    crawl_interval_min: 2,
-    crawl_interval_max: 5,
-    long_sleep_interval_min: 180,
-    long_sleep_interval_max: 300,
-    pages_per_batch: 15,
+    crawl_interval_min: 5,
+    crawl_interval_max: 10,
+    long_sleep_interval_min: 300,
+    long_sleep_interval_max: 600,
+    pages_per_batch: 10,
     light_sync_days: 5,
     auto_save_images: false,
   });
@@ -92,7 +92,7 @@ export default function CollectionPacingCards() {
           <CardContent className="space-y-3">
             <p className="text-sm text-muted-foreground">
               请求间隔、长休眠、每批页数、轻量同步窗口与采集时图片保存策略；话题、评论、文件与图片请求都按这里的节奏执行。
-              间隔与每批页数调小＝更安全但更慢；调大＝更快，但更容易被平台返回 1059。
+              请求间隔调大＝更慢更安全，调小＝更快但更容易被平台返回 1059；每批页数相反，调小＝更早长休眠、更安全，调大＝更快但更易触发 1059。
             </p>
             {loading && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
