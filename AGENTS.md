@@ -129,6 +129,19 @@
   - `electronDist` 必须包含完整 electron 运行时，而不仅仅是 `electron.exe`
   - `pip --no-index` 需 wheelhouse 完整（`hatchling`、`pyinstaller` 等）；默认 `SKIP_PIP_INSTALL=1` 最省
   - `npm.cmd ci --offline` 要求 `npm_config_cache` 已被 `prepare-offline-cache.bat` 填充，否则明确失败而非下载
+  - **出包一律用管理员终端**，出问题先读 `docs/打包指导.md` 第 7 节，别再从头排一遍。
+    最费时的那个坑：`⨯ dist\ZsxqCrawler-Setup-*.exe process failed 2` 不是代码问题，是
+    **当前终端没有管理员权限**。electron-builder 生成卸载器时会先编译一个
+    `BUILD_UNINSTALLER` stub 并带 `__COMPAT_LAYER=RunAsInvoker` 直接运行它；stub 的
+    `.onInit` 第一步就是 `SetOutPath $INSTDIR`（perMachine 下 =
+    `C:\Program Files\<productName>`），非提升进程建不出这个目录，静默安装模式直接
+    `exit 2`，于是 `dist` 里只剩 ~230 KB 的空壳 Setup、没有 `.blockmap`，连 portable 也拿不到。
+    判据：`C:\Program Files\<productName>` 不存在 + 当前会话是
+    `Mandatory Label\Medium Mandatory Level`。提权方式
+    `Start-Process cmd -Verb RunAs -ArgumentList '/c','scripts\build-offline.bat'`；
+    同一份代码提权后即可正常出包（实测 149.8 MB Setup + blockmap + 139.1 MB portable）。
+    已排除、不必再试的方向：杀旧进程、`perMachine=false`、`assets\installer.nsh` 的
+    `customCheckAppRunning`、`%TEMP%` 写权限、杀软拦截——这些改动都不影响该退出码。
   - **打包报 `EPERM`/`EBUSY`/`Cannot delete`**：已安装版或 `dist\win-unpacked` 里的
     `electron.exe` / `zsxq-backend.exe` 正在运行，Windows 锁住了文件。先彻底退出应用
     （含托盘、残留 `zsxq-backend.exe`），再重新打包。`build-offline.bat` 现在会在
