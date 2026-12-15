@@ -80,14 +80,17 @@ def test_retry_wait_seconds_monotonic_and_capped():
 def test_complete_crawl_task_surfaces_partial_failure():
     """errors > 0 时任务消息必须写明「条未入库」，并标记 partial。"""
     from backend import main as backend_main
+    from backend import task_runtime
 
     captured = {}
 
     def fake_update(task_id, status, message, result=None):
         captured.update({"status": status, "message": message, "result": result or {}})
 
-    with patch.object(backend_main, "check_topic_time_progress", return_value=None), patch.object(
-        backend_main, "update_task", side_effect=fake_update
+    # complete_crawl_task 已搬到 task_runtime，它内部调用的是本模块全局，
+    # 所以 patch 目标必须是 task_runtime（打 main 只改别名、不影响内部调用）。
+    with patch.object(task_runtime, "check_topic_time_progress", return_value=None), patch.object(
+        task_runtime, "update_task", side_effect=fake_update
     ):
         backend_main.complete_crawl_task("t-partial", "1", "增量爬取完成", {"errors": 3, "new_topics": 5})
 

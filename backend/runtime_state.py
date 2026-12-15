@@ -135,3 +135,21 @@ _background_threads: set = set()
 _task_worker_events: Dict[str, threading.Event] = {}
 _background_threads_lock = threading.Lock()
 _shutdown_event = threading.Event()
+
+# 任务自增序号：create_task（task_runtime）与「重置全部数据」（main）都要动它，
+# 所以唯一真值放在这里，两边都通过函数读写——各自持一个模块级 int 会在重置后分裂，
+# 出现重复 task_id。
+task_counter: int = 0
+
+
+def next_task_sequence() -> int:
+    """取下一个任务序号（调用方需自行持有 task_state_lock 以保持顺序稳定）。"""
+    global task_counter
+    task_counter += 1
+    return task_counter
+
+
+def reset_task_sequence() -> None:
+    """把任务序号归零（重置全部数据时调用）。"""
+    global task_counter
+    task_counter = 0

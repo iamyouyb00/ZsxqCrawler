@@ -14,6 +14,7 @@ from fastapi import HTTPException
 from starlette.requests import Request
 
 from backend import image_cache_manager
+from backend import task_runtime  # 任务租约释放的实现已搬到 task_runtime
 from backend.zsxq_file_downloader import ZSXQFileDownloader
 
 
@@ -149,7 +150,8 @@ def test_task_logs_redact_cookie_and_terminal_state_is_sticky(backend_main, monk
     task_id = "security-test-task"
     backend_main.current_tasks[task_id] = {"status": "cancelled", "message": "stopped"}
     backend_main.task_logs[task_id] = []
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     backend_main.add_task_log(task_id, 'headers={"Cookie":"session=secret"}')
     backend_main.update_task(task_id, "completed", "must not overwrite")
     assert "session=secret" not in backend_main.task_logs[task_id][0]
@@ -208,7 +210,8 @@ def test_image_url_migration_is_versioned():
 
 
 def test_task_group_mutex_and_resume_stop_race(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     task_id = backend_main.create_task("crawl_historical", "first", "123456")
     with pytest.raises(HTTPException) as exc:
@@ -255,7 +258,8 @@ def test_task_worker_releases_group_only_after_exit(backend_main, monkeypatch):
 
 
 def test_sse_resume_uses_last_event_id_and_cleans_connection(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     task_id = "sse-security-test"
     backend_main.current_tasks[task_id] = {"status": "completed", "message": "done"}
     backend_main.task_logs[task_id] = ["first", "second"]
@@ -325,7 +329,8 @@ def test_column_file_stop_check_prevents_partial_write(backend_main, tmp_path, m
 
 
 def test_schedule_run_now_passes_all_groups_to_worker(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     settings = SimpleNamespace(run_crawl=True, run_download=False)
     monkeypatch.setattr(backend_main, "_schedule_manager", SimpleNamespace(settings=lambda: settings))
@@ -340,12 +345,13 @@ def test_schedule_run_now_passes_all_groups_to_worker(backend_main, monkeypatch)
         assert spawn.call_args.args[1] is backend_main.run_scheduled_cycle_task
         assert spawn.call_args.args[3] == ["112233", "445566"]
     finally:
-        backend_main._release_group_task(task_id)
+        task_runtime._release_group_task(task_id)
         backend_main.current_tasks.pop(task_id, None)
 
 
 def test_multi_group_task_reserves_every_group(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     task_id = backend_main.create_task(
         "scheduled_cycle", "multi", "2 个群组", group_ids=["445566", "778899"],
@@ -357,12 +363,13 @@ def test_multi_group_task_reserves_every_group(backend_main, monkeypatch):
                 backend_main.create_task("collect_files", "conflict", group_id)
             assert exc.value.status_code == 409
     finally:
-        backend_main._release_group_task(task_id)
+        task_runtime._release_group_task(task_id)
         backend_main.current_tasks.pop(task_id, None)
 
 
 def test_worker_start_failure_marks_failed_and_releases_group(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     task_id = backend_main.create_task("collect_files", "failed start", "556677")
     monkeypatch.setattr(backend_main.threading, "Thread", Mock(side_effect=RuntimeError("cannot start")))
@@ -440,7 +447,8 @@ def test_ffmpeg_path_requires_absolute_file(backend_main, tmp_path, monkeypatch)
 
 
 def test_auto_backfill_inherits_parent_group_lease(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     parent_id = backend_main.create_task("crawl_historical", "parent", "667788")
     entered = threading.Event()
@@ -456,7 +464,7 @@ def test_auto_backfill_inherits_parent_group_lease(backend_main, monkeypatch):
         assert entered.wait(2)
         child_done = backend_main._task_worker_events[child_id]
         assert backend_main._active_group_tasks["667788"] == child_id
-        backend_main._release_group_task(parent_id)
+        task_runtime._release_group_task(parent_id)
         assert backend_main._active_group_tasks["667788"] == child_id
         with pytest.raises(HTTPException):
             backend_main.create_task("collect_files", "conflict", "667788")

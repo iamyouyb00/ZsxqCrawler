@@ -9,6 +9,9 @@ from datetime import datetime, timedelta
 import pytest
 from starlette.requests import Request
 
+# 任务日志级别的实现已搬到 task_runtime（第七刀 1/3），用例直接打实现模块。
+import backend.task_runtime as task_runtime  # noqa: E402
+
 
 @pytest.fixture(scope="module")
 def backend_main(tmp_path_factory):
@@ -19,6 +22,10 @@ def backend_main(tmp_path_factory):
     os.environ["ZSXQ_LOG_DIR"] = str(data_dir / "logs")
     try:
         module = importlib.import_module("backend.main")
+        # 裁剪与回收的实现都在 task_runtime，窗口上限必须同时打在实现模块上才真正生效；
+        # module 侧保留同名值供断言读取（口径与实现一致）。
+        runtime = importlib.import_module("backend.task_runtime")
+        runtime.TASK_LOG_MEMORY_LIMIT = 5
         module.TASK_LOG_MEMORY_LIMIT = 5
         return module
     finally:
@@ -59,7 +66,7 @@ def test_memory_window_keeps_tail_and_tracks_offset(backend_main):
 
 
 def test_stream_uses_absolute_sequence_after_trimming(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     task_id = "stream-window-test"
     try:
         for index in range(12):
@@ -85,8 +92,11 @@ def test_stream_uses_absolute_sequence_after_trimming(backend_main, monkeypatch)
 
 
 def test_expired_task_states_are_retired(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "log_task_event", lambda *args, **kwargs: None)
-    monkeypatch.setattr(backend_main, "MAX_RETAINED_FINISHED_TASKS", 3)
+    import backend.task_runtime as task_runtime
+
+    monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
+    # 回收逻辑在 task_runtime 里实现，patch 目标必须指向实现所在模块（打 main 会打空）。
+    monkeypatch.setattr(task_runtime, "MAX_RETAINED_FINISHED_TASKS", 3)
     created = []
     try:
         for index in range(6):
@@ -126,29 +136,29 @@ def test_clear_history_drops_offsets(backend_main):
 
 def test_summary_zero_failures_is_info(backend_main):
     """汇总行里的「失败 0」是正常收尾，不应写入错误日志。"""
-    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 50，失败 0") == "INFO"
-    assert backend_main._infer_task_log_level("处理完成，错误 0") == "INFO"
+    assert task_runtime._infer_task_log_level("[topics] 已处理 50，入库 50，失败 0") == "INFO"
+    assert task_runtime._infer_task_log_level("处理完成，错误 0") == "INFO"
     # 有实际失败数量时仍判错误
-    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 48，失败 2") == "ERROR"
-    assert backend_main._infer_task_log_level("处理完成，错误=3") == "ERROR"
+    assert task_runtime._infer_task_log_level("[topics] 已处理 50，入库 48，失败 2") == "ERROR"
+    assert task_runtime._infer_task_log_level("处理完成，错误=3") == "ERROR"
     # 无计数的失败/错误字样不能被吞掉
-    assert backend_main._infer_task_log_level("[topics] 处理失败: timeout") == "ERROR"
-    assert backend_main._infer_task_log_level("❌ 写入失败") == "ERROR"
-    assert backend_main._infer_task_log_level("failed to fetch") == "ERROR"
-    assert backend_main._infer_task_log_level("[images] 重试 1/3") == "WARNING"
-    assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 50") == "INFO"
+    assert task_runtime._infer_task_log_level("[topics] 处理失败: timeout") == "ERROR"
+    assert task_runtime._infer_task_log_level("❌ 写入失败") == "ERROR"
+    assert task_runtime._infer_task_log_level("failed to fetch") == "ERROR"
+    assert task_runtime._infer_task_log_level("[images] 重试 1/3") == "WARNING"
+    assert task_runtime._infer_task_log_level("[topics] 已处理 50，入库 50") == "INFO"
 
 
 def test_success_summary_dict_is_not_error(backend_main):
     """下载完成汇总里的 {'failed': 0} 是正常收尾，不能当成错误。"""
     assert (
-        backend_main._infer_task_log_level(
+        task_runtime._infer_task_log_level(
             "  └ 下载完成：{'total_files': 0, 'downloaded': 0, 'skipped': 0, 'failed': 0, 'errors': 0}"
         )
         == "INFO"
     )
     assert (
-        backend_main._infer_task_log_level(
+        task_runtime._infer_task_log_level(
             "  └ 下载完成：{'total_files': 5, 'downloaded': 2, 'skipped': 0, 'failed': 3}"
         )
         == "ERROR"
@@ -158,7 +168,7 @@ def test_success_summary_dict_is_not_error(backend_main):
 def test_no_new_topic_round_is_warning(backend_main):
     """「时间未推进…请检查」含「异常」，但没新帖是正常现象，只记 WARNING。"""
     assert (
-        backend_main._infer_task_log_level(
+        task_runtime._infer_task_log_level(
             "⚠️ 本次采集完成，但本地最新话题时间未推进（仍为 2026-12-14T15:31:10.525+0800）；"
             "可能未获取到新话题或时间戳异常，请检查。"
         )
