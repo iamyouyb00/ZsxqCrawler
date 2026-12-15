@@ -348,6 +348,17 @@
 8. 编码：Windows 环境下 PowerShell 读中文先设
    `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`，Python 设
    `PYTHONIOENCODING=utf-8`，否则输出乱码会被误当成内容损坏。
+9. **`main.py` 拆分只按「自包含域」搬，不按文件行数搬**：一个域能搬走的前提是它只依赖
+   独立模块（`runtime_state` / `config_writer` / 各业务模块），不碰 main 的进程级单例。
+   已经搬走的：授权（`license_routes`）、设置（`settings_routes`）、图片文件缓存
+   （`cache_routes`）、MCP（`mcp_routes`）。搬走后 main 保留 `from .xxx_routes import router`
+   + `app.include_router(...)`，路由总数由 `static_check.py` 的接口面检查兜住（120 条，
+   少一条就 FAIL），所以拆完必须跑它。
+   仍然卡在 main 里的两类：① 依赖爬虫单例的 `/api/settings/crawler`、`/api/settings/downloader`
+   （抽 `get_crawler()` 要连带账号探测与 Cookie 自愈）；② `/api/export/*`（依赖 6 个导出
+   helper，需先抽 `export_utils.py`，且导出是独立回归红线，要配合真实导出验证）。
+   拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么把
+   依赖当作参数传入。
 
 ---
 
@@ -383,6 +394,10 @@
 | `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
 | `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
 | `backend/runtime_state.py` | 进程内任务/日志/SSE 状态容器与锁；新路由从这里 import，不要再加到 `main.py` |
+| `backend/config_writer.py` | `config.toml` 就地改字段（保留注释）：`upsert_toml_value`/`read_config_text`/`get_writable_config_path`；设置域与 main 共用 |
+| `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
+| `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
+| `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |
 | `backend/license_routes.py` | 授权域 `APIRouter`（已从 main 拆出，6 个端点） |
 | `backend/license_signing.py` | RSA-2048 PKCS#1 v1.5 签名/验签与密钥生成（纯标准库） |
 | `backend/license_keys.py` | 激活码格式、公钥表、payload 解析与完整校验 |

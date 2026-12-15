@@ -64,19 +64,14 @@ if project_root not in sys.path:
 from .zsxq_interactive_crawler import ZSXQInteractiveCrawler, load_config
 from .crawl_pacing import (
     CRAWL_SETTING_DEFAULTS,
-    CRAWL_SETTING_LIMITS,
     CrawlPacer,
     load_crawl_settings,
     parse_crawl_settings,
-    parse_bool_setting,
 )
 from . import request_gate
 from .runtime_settings import (
     RUNTIME_SETTING_DEFAULTS,
-    RUNTIME_SETTING_LIMITS,
-    invalidate_runtime_settings_cache,
     load_runtime_settings,
-    parse_runtime_settings,
 )
 from .zsxq_database import ZSXQDatabase
 from .zsxq_file_database import ZSXQFileDatabase
@@ -173,6 +168,11 @@ from .zsxq_markdown_exporter import (
 from .download_paths import download_path_candidates, resolve_download_path
 from .zsxq_pdf_exporter import build_topics_pdf
 from .zsxq_docx_exporter import build_topics_docx
+from .config_writer import (
+    get_writable_config_path as _get_writable_config_path,
+    read_config_text as _read_config_text,
+    upsert_toml_value as _upsert_toml_value,
+)
 from .license_manager import check_feature_access
 from .schedule_manager import (
     ScheduleManager,
@@ -244,9 +244,15 @@ app = FastAPI(
     lifespan=lifespan
 )
 
+from .cache_routes import router as cache_router  # noqa: E402
 from .license_routes import router as license_router  # noqa: E402
+from .mcp_routes import router as mcp_router  # noqa: E402
+from .settings_routes import router as settings_router  # noqa: E402
 
+app.include_router(cache_router)
 app.include_router(license_router)
+app.include_router(mcp_router)
+app.include_router(settings_router)
 
 # Electron 启动时通过环境变量注入随机令牌；直接运行后端未设置令牌时保持兼容。
 API_TOKEN = os.getenv("ZSXQ_API_TOKEN", "").strip()
@@ -517,80 +523,8 @@ class ConfigModel(BaseModel):
     database_path: Optional[str] = Field(default=None, description="自定义数据库路径；空字符串表示恢复自动管理")
 
 
-def _toml_literal(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if isinstance(value, (int, float)):
-        return str(value)
-    return json.dumps(str(value), ensure_ascii=False)
-
-
-def _upsert_toml_value(
-    text: str,
-    section: str,
-    key: str,
-    value: Any,
-    *,
-    comment_if_empty: bool = False,
-) -> str:
-    """在保留其它配置与注释的前提下更新一个 TOML 标量字段。"""
-    lines = text.splitlines()
-    section_re = re.compile(r"^\s*\[\s*" + re.escape(section) + r"\s*\]\s*(?:#.*)?$")
-    key_re = re.compile(r"^\s*" + re.escape(key) + r"\s*=")
-    commented_key_re = re.compile(r"^\s*#\s*" + re.escape(key) + r"\s*=")
-    literal = _toml_literal(value)
-    empty_value = value == "" or value is None
-    replacement = f"# {key} = {literal}" if comment_if_empty and empty_value else f"{key} = {literal}"
-
-    section_start = -1
-    for index, line in enumerate(lines):
-        if section_re.match(line):
-            section_start = index
-            break
-
-    if section_start >= 0:
-        section_end = len(lines)
-        for index in range(section_start + 1, len(lines)):
-            if re.match(r"^\s*\[", lines[index]):
-                section_end = index
-                break
-
-        for index in range(section_start + 1, section_end):
-            if key_re.match(lines[index]):
-                lines[index] = replacement
-                return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
-
-        for index in range(section_start + 1, section_end):
-            if commented_key_re.match(lines[index]):
-                lines[index] = replacement
-                return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
-
-        insert_at = section_end
-        while insert_at > section_start + 1 and not lines[insert_at - 1].strip():
-            insert_at -= 1
-        lines.insert(insert_at, replacement)
-        return "\n".join(lines) + ("\n" if text.endswith("\n") else "")
-
-    if lines and lines[-1].strip():
-        lines.append("")
-    lines.append(f"[{section}]")
-    lines.append(replacement)
-    return "\n".join(lines) + "\n"
-
-
-def _get_writable_config_path() -> str:
-    try:
-        from .packaged_path import get_config_path
-        return get_config_path()
-    except ImportError:
-        return os.path.join(project_root, "config.toml")
-
-
-def _read_config_text(config_path: str) -> str:
-    if not os.path.exists(config_path):
-        return "[auth]\n[download]\n[database]\n[crawl]\n"
-    with open(config_path, "r", encoding="utf-8") as f:
-        return f.read()
+# config.toml 读写（_toml_literal / _upsert_toml_value / _get_writable_config_path
+# / _read_config_text）实现在 backend/config_writer.py，这里用别名导入保留旧调用名。
 
 
 class CrawlHistoricalRequest(BaseModel):
@@ -2938,154 +2872,13 @@ async def shutdown_api(request: Request):
     return {"success": True, "shutdown": "requested"}
 
 
-def _find_default_mcp_database_path() -> Optional[str]:
-    """为 MCP 选择默认项目输出数据库，不再默认读取项目根目录 zsxq.db。"""
-    topics_candidates: List[str] = []
-    all_output_candidates: List[str] = []
-    # 使用打包路径适配器获取数据库目录
-    try:
-        from .packaged_path import get_output_dir
-        output_dir = get_output_dir()
-    except ImportError:
-        output_dir = os.path.join(project_root, "output")
-    databases_dir = os.path.join(output_dir, "databases")
-    if os.path.isdir(databases_dir):
-        for dirpath, _, filenames in os.walk(databases_dir):
-            for filename in filenames:
-                lower_name = filename.lower()
-                full_path = os.path.join(dirpath, filename)
-                if (
-                    lower_name.endswith(".db")
-                    and (
-                        lower_name.startswith("zsxq_topics_")
-                        or lower_name.startswith("zsxq_files_")
-                        or lower_name.startswith("zsxq_columns_")
-                    )
-                ):
-                    all_output_candidates.append(full_path)
-                if lower_name.startswith("zsxq_topics_") and lower_name.endswith(".db"):
-                    topics_candidates.append(full_path)
-
-    if topics_candidates:
-        topics_candidates.sort(key=lambda path: os.path.getmtime(path), reverse=True)
-        for candidate in topics_candidates:
-            try:
-                with sqlite3.connect(candidate) as conn:
-                    count = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
-                if count > 0:
-                    return candidate
-            except Exception:
-                continue
-
-    if all_output_candidates:
-        all_output_candidates.sort(key=lambda path: os.path.getmtime(path), reverse=True)
-        return all_output_candidates[0]
-
-    return None
+# MCP 图标与接入提示词已移到 backend/mcp_routes.py（只依赖 packaged_path）。
 
 
-def _build_mcp_install_prompt(script_path: str, database_path: Optional[str], python_command: str,
-                              data_dir: Optional[str] = None) -> str:
-    """生成可复制给 AI 的 MCP 配置提示词。"""
-    args = [script_path]
-    if data_dir:
-        args.extend(["--data-dir", data_dir])
-    toml_args = ",\n  ".join(json.dumps(item, ensure_ascii=False) for item in args)
-    json_config = json.dumps(
-        {
-            "mcpServers": {
-                "zsxq-data": {
-                    "command": python_command,
-                    "args": args,
-                }
-            }
-        },
-        ensure_ascii=False,
-        indent=2,
-    )
-    db_note = (
-        f"- 已发现项目输出数据库示例：{database_path}（配置时通常不需要写入 --db，脚本会自动从数据目录的 output/databases 发现全部群组）"
-        if database_path
-        else "- 当前未发现项目输出数据库；请先确认数据目录的 output/databases 下存在 zsxq_topics_*.db、zsxq_files_*.db 或 zsxq_columns_*.db。"
-    )
-    data_note = f"- 数据目录：{data_dir}" if data_dir else "- 数据目录：脚本所在项目目录"
-
-    return f"""你是我的本地开发助手。请帮我配置并启用一个独立的知识星球数据库 MCP。
-
-已知文件路径：
-- MCP 脚本：{script_path}
-{data_note}
-{db_note}
-- 推荐 Python 命令：{python_command}
-
-目标：
-把 zsxq_mcp.py 配置为本地 stdio MCP 服务，服务名统一使用 zsxq-data，让当前 AI 客户端可以通过 MCP 只读分析知识星球 SQLite 数据库。默认不要绑定项目根目录 zsxq.db，也不要固定某一个群组库；让脚本自动从数据目录的 output/databases 发现全部群组。
-
-请按以下步骤执行：
-
-1. 检查 MCP 脚本是否存在：{script_path}
-2. 检查 Python 是否可用。优先使用上面的推荐 Python 命令；如果不可用，再尝试 python 或 python3。
-3. 找到当前 AI 客户端的 MCP 配置文件，例如：
-   - Codex: 用户主目录下的 .codex/config.toml
-   - Claude Desktop: claude_desktop_config.json
-   - Cursor / Windsurf / 其他客户端：按当前客户端 MCP 配置规则处理
-4. 新增或更新名为 zsxq-data 的 MCP 服务；如果已存在，请更新原配置，不要重复添加。
-
-如果客户端使用 TOML 配置，配置应等价于：
-
-[mcp_servers.zsxq-data]
-type = "stdio"
-command = {json.dumps(python_command, ensure_ascii=False)}
-args = [
-  {toml_args}
-]
-
-如果客户端使用 JSON 配置，配置应等价于：
-
-{json_config}
-
-5. 保存配置后，检查配置语法是否有效，不要破坏已有 MCP 服务。
-6. 提醒我重启或重新加载 AI 客户端，让 zsxq-data MCP 生效。
-7. 重启后，请优先调用 zsxq-data 的 list_groups、list_databases、group_database_stats、compare_project_schema、database_stats 验证连接。
-
-使用规则：
-- 默认只读分析。
-- 多群组分析优先使用 list_groups、group_database_stats、search_topics_all_groups、get_topic_detail_any_group。
-- 单库分析再使用 list_databases、compare_project_schema、schema_summary、database_stats、search_topics、get_topic_detail。
-- 只有必要时才使用 query_sql。
-- query_sql 只能执行 SELECT、WITH、EXPLAIN、安全 PRAGMA。
-- 禁止 INSERT、UPDATE、DELETE、DROP、ALTER、CREATE 等写入或结构变更操作。
-
-如果 MCP 工具没有出现，请不要编造结果，请排查脚本路径、数据库路径、Python 命令、配置语法和客户端重启状态。"""
+@app.get("/api/groups/{group_id}/export", dependencies=[Depends(require_export_license)])
 
 
-@app.get("/api/assets/mcp.svg")
-def get_mcp_icon():
-    """读取项目根目录下的 MCP 图标。"""
-    icon_path = os.path.join(project_root, "mcp.svg")
-    if not os.path.isfile(icon_path):
-        raise HTTPException(status_code=404, detail="MCP icon not found")
-    return FileResponse(icon_path, media_type="image/svg+xml")
-
-
-@app.get("/api/mcp/prompt")
-def get_mcp_prompt():
-    """生成用于接入 MCP 的复制提示词。"""
-    script_path = os.path.join(project_root, "zsxq_mcp.py")
-    database_path = _find_default_mcp_database_path()
-    # 打包后 sys.executable 是后端 exe，不能作为 Python 解释器启动 MCP 脚本
-    if getattr(sys, "frozen", False):
-        python_command = shutil.which("python") or shutil.which("python3") or "python"
-    else:
-        python_command = sys.executable or "python"
-    return {
-        "project_root": project_root,
-        "script_path": script_path,
-        "database_path": database_path,
-        "data_dir": data_dir,
-        "python_command": python_command,
-        "prompt": _build_mcp_install_prompt(script_path, database_path, python_command, data_dir),
-    }
+# MCP 提示词模板已移到 backend/mcp_routes.py 的 build_mcp_install_prompt()。
 
 
 @app.get("/api/groups/{group_id}/export", dependencies=[Depends(require_export_license)])
@@ -9067,31 +8860,7 @@ def retry_skipped_images(group_id: str):
         raise HTTPException(status_code=500, detail=f"重试跳过图片失败: {str(e)}")
 
 
-@app.get("/api/cache/images/info/{group_id}")
-def get_image_cache_info(group_id: str):
-    """获取指定群组的图片缓存统计信息"""
-    try:
-        cache_manager = get_image_cache_manager(group_id)
-        return cache_manager.get_cache_info()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取缓存信息失败: {str(e)}")
-
-
-@app.delete("/api/cache/images/{group_id}")
-def clear_image_cache(group_id: str):
-    """清空指定群组的图片缓存"""
-    try:
-        cache_manager = get_image_cache_manager(group_id)
-        success, message = cache_manager.clear_cache()
-
-        if success:
-            return {"success": True, "message": message}
-        else:
-            raise HTTPException(status_code=500, detail=message)
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"清空缓存失败: {str(e)}")
+# 图片文件缓存的统计与清理已移到 backend/cache_routes.py。
 
 
 @app.get("/api/groups/{group_id}/images/{image_path:path}")
@@ -9165,150 +8934,10 @@ def get_local_video(group_id: str, video_path: str):
 # 与 backend/crawl_pacing.py 共用同一份默认值，避免面板与实际节奏不一致
 _DEFAULT_CRAWL_SETTINGS = dict(CRAWL_SETTING_DEFAULTS)
 
-# 采集设置字段的中文名；取值范围统一取自 CRAWL_SETTING_LIMITS
-_CRAWL_SETTING_LABELS = {
-    "crawl_interval_min": "最小爬取间隔（秒）",
-    "crawl_interval_max": "最大爬取间隔（秒）",
-    "long_sleep_interval_min": "最小长休眠（秒）",
-    "long_sleep_interval_max": "最大长休眠（秒）",
-    "pages_per_batch": "每批页数",
-    "light_sync_days": "轻量同步天数",
-    "auto_save_images": "采集完成后自动入库图片（单次最多 300 张）",
-}
-
-# 后台刷新参数的中文名（报错文案用）
-_RUNTIME_SETTING_LABELS = {
-    "ui_pause_when_hidden": "窗口隐藏时暂停轮询",
-    "ui_revision_active_interval": "活跃时指纹间隔（毫秒）",
-    "ui_revision_idle_interval": "空闲时指纹间隔（毫秒）",
-    "ui_tasks_active_interval": "活跃时任务列表间隔（毫秒）",
-    "ui_tasks_idle_interval": "空闲时任务列表间隔（毫秒）",
-    "groups_cache_ttl": "账号群列表缓存（秒）",
-    "groups_failure_ttl": "账号群失败负缓存（秒）",
-    "account_detect_ttl": "账号探测缓存（秒）",
-    "account_detect_failure_ttl": "账号探测负缓存（秒）",
-    "user_refresh_cooldown": "手动同步冷却（秒）",
-    "share_request_gate": "探测与采集共用出网闸门",
-    "gate_min_interval": "闸门最小间隔（秒）",
-    "gate_wait_timeout": "闸门最长等待（秒）",
-    "max_platform_tasks": "同时运行的后台出网任务数",
-}
+# 采集/后台刷新设置的路由与字段中文名已移到 backend/settings_routes.py。
 
 
-@app.get("/api/settings/crawl")
-def get_crawl_settings():
-    """获取话题爬取设置（从 config.toml 的 [crawl] 读取）"""
-    try:
-        config = load_config() or {}
-        stored = config.get("crawl", {}) or {}
-        return parse_crawl_settings(stored)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取爬取设置失败: {str(e)}")
-
-
-@app.post("/api/settings/crawl")
-def update_crawl_settings(settings: dict):
-    """更新话题爬取设置并持久化到 config.toml 的 [crawl] 段"""
-    try:
-        payload = settings or {}
-        values: Dict[str, Any] = {}
-        for key, default in _DEFAULT_CRAWL_SETTINGS.items():
-            raw_value = payload.get(key, default)
-            if isinstance(default, bool):
-                values[key] = parse_bool_setting(raw_value, default)
-                continue
-            try:
-                values[key] = type(default)(raw_value)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail=f"{key} 不是有效数值")
-
-        for key, (low, high) in CRAWL_SETTING_LIMITS.items():
-            if not low <= values[key] <= high:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{_CRAWL_SETTING_LABELS[key]}需在 {low:g}~{high:g} 之间",
-                )
-        if values["crawl_interval_min"] >= values["crawl_interval_max"]:
-            raise HTTPException(status_code=400, detail="最小爬取间隔必须小于最大爬取间隔")
-        if values["long_sleep_interval_min"] >= values["long_sleep_interval_max"]:
-            raise HTTPException(status_code=400, detail="最小长休眠时间必须小于最大长休眠时间")
-
-        config_path = _get_writable_config_path()
-        config_content = _read_config_text(config_path)
-        for key, value in values.items():
-            config_content = _upsert_toml_value(config_content, "crawl", key, value)
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(config_content)
-
-        return {"success": True, "message": "爬取设置已更新", "settings": values}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"更新爬取设置失败: {str(e)}")
-
-
-@app.get("/api/settings/runtime")
-def get_runtime_settings():
-    """读取后台刷新与探测的时间参数（config.toml 的 [runtime]）。"""
-    try:
-        config = load_config() or {}
-        stored = config.get("runtime", {}) or {}
-        return parse_runtime_settings(stored)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"获取后台刷新设置失败: {str(e)}")
-
-
-@app.get("/api/runtime/rate-limit")
-def get_rate_limit_state():
-    """账号级风控冷却快照：是否在冷却、剩余秒数、累计命中次数与来源。
-
-    只读、不触发任何平台请求，供调试页/日志排查「为什么这段时间不发请求」。
-    """
-    return rate_limit_guard.state()
-
-
-@app.post("/api/settings/runtime")
-def update_runtime_settings(settings: dict):
-    """更新后台刷新参数并持久化到 config.toml 的 [runtime] 段（保存后立即生效）。"""
-    try:
-        payload = settings or {}
-        defaults = dict(RUNTIME_SETTING_DEFAULTS)
-        values: Dict[str, Any] = {}
-        for key, default in defaults.items():
-            raw_value = payload.get(key, default)
-            if isinstance(default, bool):
-                values[key] = parse_bool_setting(raw_value, default)
-                continue
-            try:
-                values[key] = type(default)(raw_value)
-            except (TypeError, ValueError):
-                raise HTTPException(status_code=400, detail=f"{key} 不是有效数值")
-
-        for key, (low, high) in RUNTIME_SETTING_LIMITS.items():
-            if not low <= values[key] <= high:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"{_RUNTIME_SETTING_LABELS.get(key, key)}需在 {low:g}~{high:g} 之间",
-                )
-        if values["ui_revision_active_interval"] > values["ui_revision_idle_interval"]:
-            raise HTTPException(status_code=400, detail="活跃时的指纹间隔不能大于空闲间隔")
-        if values["ui_tasks_active_interval"] > values["ui_tasks_idle_interval"]:
-            raise HTTPException(status_code=400, detail="活跃时的任务列表间隔不能大于空闲间隔")
-
-        config_path = _get_writable_config_path()
-        config_content = _read_config_text(config_path)
-        for key, value in values.items():
-            config_content = _upsert_toml_value(config_content, "runtime", key, value)
-        with open(config_path, "w", encoding="utf-8") as f:
-            f.write(config_content)
-
-        # 进程内缓存立刻失效：保存完下一次请求就按新节奏跑，不需要重启
-        invalidate_runtime_settings_cache()
-        return {"success": True, "message": "后台刷新设置已更新", "settings": values}
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"更新后台刷新设置失败: {str(e)}")
+# 采集设置 / 后台刷新设置 / 风控冷却快照三条路由已移到 backend/settings_routes.py。
 
 
 @app.get("/api/groups/{group_id}/columns/summary")

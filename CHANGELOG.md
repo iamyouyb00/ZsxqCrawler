@@ -9,6 +9,10 @@
 
 ## [未发布]
 
+### 变更
+- `backend/main.py` 第二刀拆分（12322 → 11951 行，`@app` 路由 125 → 116）：按「自包含域」搬出三个 `APIRouter` 与一个配置工具模块——`settings_routes.py`（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`）、`cache_routes.py`（`/api/cache/images/*`）、`mcp_routes.py`（`/api/mcp/prompt`、`/api/assets/mcp.svg`）、`config_writer.py`（`upsert_toml_value`/`read_config_text`/`get_writable_config_path`，设置域与 main 共用，main 保留旧名别名）。接口面总数不变（`static_check.py` 仍 120 条）。
+  仍然留在 main 的两类：依赖爬虫单例的 `/api/settings/crawler|downloader`（抽 `get_crawler()` 会牵动账号探测与 Cookie 自愈）、`/api/export/*`（依赖 6 个导出 helper，需先抽 `export_utils.py`，且导出是独立回归红线）。拆分约定见 `AGENTS.md` 第 2 节第 9 条
+
 ### 维护
 - 仓库文件整理：`scripts/打包指导.md` 移入 `docs/打包指导.md`（文档统一在 `docs/`，同步更新 `AGENTS.md` 1.5 与 `docs/开发指南.md` §8 的链接）；`QQ.jpg` 移入 `images/`，`images/_Image.png`、`images/QQ20250703-170055.png` 重命名为 `logo.png`、`cli.png` 并更新 `README.md` 引用；删除与 `assets/README.md` 内容重复的 `assets/.gitkeep`
 - 清理本地构建噪声：根目录 4 个 `build-*.log`、`.acl-reports/`、`.mypy_cache/`、`.ruff_cache/`、`.pytest_cache/`、PyInstaller 中间目录 `build/`、`dist/install-result.txt` 与各处 `__pycache__`。`dist/`（安装包）、`.offline/`（离线缓存）、`output/`（运行数据）与根目录 `config.toml`/`accounts.json`/`licenses.db`/`schedule*` **不动**——前两者重建成本高，后两者是开发模式下的真实运行数据

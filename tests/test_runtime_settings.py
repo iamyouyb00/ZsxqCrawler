@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from fastapi import HTTPException
 
-from backend import main, request_gate
+from backend import request_gate, settings_routes
 from backend.runtime_settings import (
     RUNTIME_SETTING_DEFAULTS,
     invalidate_runtime_settings_cache,
@@ -53,7 +53,7 @@ def test_active_interval_cannot_exceed_idle():
 
 def test_endpoint_rejects_out_of_range():
     with pytest.raises(HTTPException) as exc:
-        main.update_runtime_settings({"groups_cache_ttl": 999999})
+        settings_routes.update_runtime_settings({"groups_cache_ttl": 999999})
     assert exc.value.status_code == 400
 
 
@@ -64,18 +64,18 @@ def test_endpoint_persists_and_rereads():
         "groups_cache_ttl": 120,
         "share_request_gate": True,
     })
-    result = main.update_runtime_settings(payload)
+    result = settings_routes.update_runtime_settings(payload)
     assert result["success"] is True
     assert result["settings"]["groups_cache_ttl"] == 120
 
     invalidate_runtime_settings_cache()
-    reread = main.get_runtime_settings()
+    reread = settings_routes.get_runtime_settings()
     assert reread["ui_revision_idle_interval"] == 45000
     assert reread["groups_cache_ttl"] == 120
     assert reread["share_request_gate"] is True
 
     # 复原，避免影响后续用例（同一 pytest 进程共用临时数据目录）
-    main.update_runtime_settings(dict(RUNTIME_SETTING_DEFAULTS))
+    settings_routes.update_runtime_settings(dict(RUNTIME_SETTING_DEFAULTS))
     invalidate_runtime_settings_cache()
 
 
