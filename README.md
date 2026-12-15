@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="images/_Image.png" alt="知识星球数据采集器" width="200">
+  <img src="images/logo.png" alt="知识星球数据采集器" width="200">
   <h1>知识星球数据采集器</h1>
   <p>知识星球内容爬取与文件下载工具，支持话题采集、文件批量下载等功能</p>
   <p>如需定制功能，请联系 QQ：2977094657</p>
@@ -63,7 +63,7 @@ Web 首页顶部右上角提供 **MCP** 按钮，点击后会弹出项目专属�
 
 <div align="center">
   <a href="https://qun.qq.com/universal-share/share?ac=1&amp;authKey=Yw16I2kCy6Z7qgJablWKtBhG%2BnEtijbbRGcFeBsCbxf8cW4fieCflIkmeIxsN0CZ&amp;busi_data=eyJncm91cENvZGUiOiIxMDk3NDMxMjIyIiwidG9rZW4iOiJHbWtaV3krcEo1STdrYUR0eFpKcklrQjU0UHhqQnA4MTh0YVoyWjhsRUJZN3BvUTFydEVFN3BFWTVXcmgxSjN1IiwidWluIjoiMjk3NzA5NDY1NyJ9&amp;data=GUL6QuPXl4jJpZxgKNjmkTk1QHsB-DG1KKiUwrDiYJ3bkS7EFbU1PDiRKxtmwWix4y1m3CGc6mfVr7_h5lrfjw&amp;svctype=4&amp;tempid=h5_group_info" title="点击链接加入群聊【ZsxqCrawler】">
-    <img src="QQ.jpg" alt="点击链接加入群聊【ZsxqCrawler】" width="240">
+    <img src="images/QQ.jpg" alt="点击链接加入群聊【ZsxqCrawler】" width="240">
   </a>
   <p><em>扫码或点击图片加入 QQ 交流群</em></p>
 </div>
@@ -154,7 +154,7 @@ uv run -m backend.zsxq_interactive_crawler
 ```
 
 <div align="center">
-  <img src="images/QQ20250703-170055.png" alt="命令行界面" height="400">
+  <img src="images/cli.png" alt="命令行界面" height="400">
   <p><em>命令行界面 - 交互式操作控制台</em></p>
 </div>
 

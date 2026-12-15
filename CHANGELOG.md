@@ -9,6 +9,10 @@
 
 ## [未发布]
 
+### 维护
+- 仓库文件整理：`scripts/打包指导.md` 移入 `docs/打包指导.md`（文档统一在 `docs/`，同步更新 `AGENTS.md` 1.5 与 `docs/开发指南.md` §8 的链接）；`QQ.jpg` 移入 `images/`，`images/_Image.png`、`images/QQ20250703-170055.png` 重命名为 `logo.png`、`cli.png` 并更新 `README.md` 引用；删除与 `assets/README.md` 内容重复的 `assets/.gitkeep`
+- 清理本地构建噪声：根目录 4 个 `build-*.log`、`.acl-reports/`、`.mypy_cache/`、`.ruff_cache/`、`.pytest_cache/`、PyInstaller 中间目录 `build/`、`dist/install-result.txt` 与各处 `__pycache__`。`dist/`（安装包）、`.offline/`（离线缓存）、`output/`（运行数据）与根目录 `config.toml`/`accounts.json`/`licenses.db`/`schedule*` **不动**——前两者重建成本高，后两者是开发模式下的真实运行数据
+
 ### 修复
 - CI 从引入起 11 次全红，根因两条，都在「干净检出」才暴露：
   ① `--basetemp=.pytest_tmp/base` 的父目录不存在——pytest 只做 `basetemp.mkdir(mode=0o700)`、不带 `parents`，本机有历史目录所以一直没暴露，CI 上 217 个用例卡在 setup 报 `FileNotFoundError [WinError 3]`；`tests/conftest.py` 现在在 collection 阶段先建出 `.pytest_tmp`。
