@@ -13,6 +13,7 @@ import os
 import time
 
 import pytest
+from backend import crawler_registry  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -54,10 +55,11 @@ def test_home_and_detection_share_one_fetch(backend_main, monkeypatch):
 
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
     monkeypatch.setattr(
-        backend_main, "_get_all_account_sources",
+        crawler_registry, "_get_all_account_sources",
         lambda: [{"id": "acc_1", "name": "账号1", "cookie": "cookie-1"}],
     )
-    monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
+    # 账号探测会自己写告警，日志在本模块（crawler_registry）里
+    monkeypatch.setattr(crawler_registry, "log_warning", lambda msg, **kw: None)
 
     backend_main.fetch_home_groups("cookie-1")
     backend_main.build_account_group_detection()
@@ -140,7 +142,7 @@ def test_multiple_accounts_are_probed_concurrently(backend_main, monkeypatch):
         {"id": "acc_2", "name": "账号2", "cookie": "cookie-2"},
     ]
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", slow_fetch)
-    monkeypatch.setattr(backend_main, "_get_all_account_sources", lambda: accounts)
+    monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 
     started = time.time()
@@ -161,7 +163,7 @@ def test_group_ownership_follows_account_order(backend_main, monkeypatch):
         {"id": "acc_second", "name": "第二个", "cookie": "cookie-second"},
     ]
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
-    monkeypatch.setattr(backend_main, "_get_all_account_sources", lambda: accounts)
+    monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 
     mapping = backend_main.build_account_group_detection(force_refresh=True)

@@ -349,22 +349,30 @@
    `$OutputEncoding=[Console]::OutputEncoding=[System.Text.Encoding]::UTF8`，Python 设
    `PYTHONIOENCODING=utf-8`，否则输出乱码会被误当成内容损坏。
 9. **`main.py` 拆分只按「自包含域」搬，不按文件行数搬**：一个域能搬走的前提是它只依赖
-   独立模块（`runtime_state` / `config_writer` / `archive_utils` / 各业务模块），不碰 main 的
-   进程级单例。已经搬走的：授权（`license_routes`，含 `require_export_license`）、设置
+   独立模块（`runtime_state` / `config_writer` / `archive_utils` / 各业务模块）。已经搬走的：
+   授权（`license_routes`，含 `require_export_license`）、设置
    （`settings_routes`，含 `/api/settings/crawler|downloader` 共 9 个路由）、图片文件缓存
    （`cache_routes`）、MCP（`mcp_routes`）、导出（`export_routes` 7 个路由 + `archive_utils`
-   清单/打包层 + `validators` 参数校验）。搬走后 main 保留 `from .xxx_routes import router`
+   清单/打包层 + `validators` 参数校验）、爬虫单例与账号/Cookie 域（`crawler_registry`）。
+   搬走后 main 保留 `from .xxx_routes import router`
    + `app.include_router(...)`，路由总数由 `static_check.py` 的接口面检查兜住（120 条，
    少一条就 FAIL），所以拆完必须跑它。
-   **两处 main 侧能力用 `configure()` 注入，不要为此把整条链路搬走**：
+   爬虫单例与账号/Cookie 域已整体搬到 `crawler_registry.py`（`crawler_instance` + `get_crawler`
+   家族 + `get_primary_cookie`/`cookie_looks_valid`/`is_configured` + 账号探测缓存
+   `build_account_group_detection` 等 + `heal_config_cookie`，约 640 行）。main 侧只保留
+   **别名导入**，23 处调用点一行未改。
+   **三处 main 侧能力用 `configure()` 注入，不要为此把整条链路搬走**：
    `export_routes.configure(spawn_task=..., build_manifest=...)`（后台协程登记 + 出网清单）；
-   `settings_routes.configure(get_crawler_safe=...)`（常驻爬虫实例）。注入前调用会抛
-   `RuntimeError`，装配漏配不会静默跑到空实现。
-   仍然卡在 main 里的：抽 `get_crawler()` 本身要连带账号探测缓存与 Cookie 自愈
-   （`_account_detect_cache`、`_heal_config_cookie`、`get_primary_cookie`），属于独立一刀；
-   目前用注入规避，没有搬。
+   `settings_routes.configure(get_crawler_safe=...)`（常驻爬虫实例）；
+   `crawler_registry.configure(fetch_home_groups=..., clear_home_groups_cache=...)`（账号探测要知道
+   每个账号能访问哪些群，必须复用 main 那套 TTL 缓存 + 账号级 1059 冷却 + 出网闸门，不能在
+   registry 里另写第二套平台请求）。注入前调用会抛 `RuntimeError`，装配漏配不会静默跑到空实现。
+   **单例的写操作一定要走 registry**：`crawler_instance` 搬到新模块后，main 侧 `crawler_instance = None`
+   只会改本地名字、registry 不知情。原三处已改成 `crawler_registry.reset_crawler()` 与
+   `crawler_registry.get_crawler_instance()`；新增写点不要再直接赋值。
    拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么把
-   依赖当作参数传入。
+   依赖当作参数传入。测试侧同理：patch 目标必须指向实现所在模块（`crawler_registry`），
+   打在 main 上会因为 main 只有别名而打空。
 
 ---
 
@@ -373,6 +381,7 @@
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
 | `backend/main.py` | 路由、任务编排；采集图片开关、话题图片状态/保存/删除、`run_image_backfill_task`、`_count_pending_images` |
+| `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
 | `backend/zsxq_retry.py` | 1059 全局重试策略：`GLOBAL_API_MAX_RETRIES`、`retry_wait_seconds`、`should_retry_api_code` |

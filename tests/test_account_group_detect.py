@@ -5,6 +5,7 @@ import os
 
 import pytest
 import requests
+from backend import crawler_registry  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -106,7 +107,7 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
         {"id": "acc_old", "name": "旧账号", "cookie": "old-cookie", "created_at": "2026-10-16"},
         {"id": "acc_new", "name": "新账号", "cookie": "new-cookie", "created_at": "2026-11-20"},
     ]
-    monkeypatch.setattr(backend_main, "_get_all_account_sources", lambda: accounts)
+    monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
 
     def fake_fetch(cookie):
         if cookie == "old-cookie":
@@ -116,7 +117,7 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
 
     warnings = []
-    monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: warnings.append(msg))
+    monkeypatch.setattr(crawler_registry, "log_warning", lambda msg, **kw: warnings.append(msg))
 
     mapping = backend_main.build_account_group_detection(force_refresh=True)
 
@@ -130,12 +131,12 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
     # 兜底 Cookie 跳过失效账号，取最新可用账号
     backend_main.clear_account_detect_cache()
     monkeypatch.setattr(
-        backend_main, "get_accounts_sql_manager",
+        crawler_registry, "get_accounts_sql_manager",
         lambda: type("M", (), {"get_accounts": lambda self, mask_cookie=False: accounts})(),
     )
     # 重新标记失效账号
     backend_main.build_account_group_detection(force_refresh=True)
-    assert backend_main._fallback_cookie_from_accounts() == "new-cookie"
+    assert crawler_registry._fallback_cookie_from_accounts() == "new-cookie"
 
 
 def test_failure_log_is_deduplicated(backend_main):
