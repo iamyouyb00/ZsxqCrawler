@@ -51,7 +51,7 @@ _TOPIC_OK = {
 
 class TopicRefreshTransientTest(unittest.TestCase):
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_network_error_then_success_recovers(self, get, _wait):
         get.side_effect = [
             requests.ConnectionError("connection reset"),
@@ -63,7 +63,7 @@ class TopicRefreshTransientTest(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_server_error_then_success_recovers(self, get, _wait):
         get.side_effect = [_Response(status_code=503), _Response(_TOPIC_OK)]
         result = _fetch_topic_image_urls("123", "cookie")
@@ -71,7 +71,7 @@ class TopicRefreshTransientTest(unittest.TestCase):
         self.assertEqual(result.urls, {"7": "https://x/a"})
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_too_many_requests_is_retried(self, get, _wait):
         get.side_effect = [_Response(status_code=429), _Response(_TOPIC_OK)]
         result = _fetch_topic_image_urls("123", "cookie")
@@ -79,7 +79,7 @@ class TopicRefreshTransientTest(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_exhausted_transient_is_reported_as_transient(self, get, _wait):
         get.side_effect = requests.Timeout("timeout")
         result = _fetch_topic_image_urls("123", "cookie")
@@ -87,7 +87,7 @@ class TopicRefreshTransientTest(unittest.TestCase):
         self.assertGreater(get.call_count, 1)
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_client_error_is_not_retried(self, get, _wait):
         # 4xx 是请求本身的问题（URL/权限），重试没有意义
         get.return_value = _Response(status_code=404)
@@ -95,7 +95,7 @@ class TopicRefreshTransientTest(unittest.TestCase):
         self.assertEqual(result.status, "blocked")
         self.assertEqual(get.call_count, 1)
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_deleted_is_still_not_retried(self, get, _wait=None):
         get.return_value = _Response({"succeeded": False, "code": 1007})
         result = _fetch_topic_image_urls("123", "cookie")

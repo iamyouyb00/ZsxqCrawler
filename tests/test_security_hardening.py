@@ -288,7 +288,7 @@ def test_article_fetch_rejects_private_dns_and_strips_credentials(backend_main, 
         (2, 1, 6, "", ("127.0.0.1", 443)),
     ]))
     get = Mock()
-    monkeypatch.setattr(backend_main.requests, "get", get)
+    monkeypatch.setattr(crawl_helpers.requests, "get", get)
     # 文章抓取已随话题域搬到 topic_routes（第九刀），patch 目标要打实现模块。
     assert topic_routes._fetch_article_markdown("https://article.example/post", {"Cookie": "secret"}, "title") == ""
     get.assert_not_called()

@@ -7,6 +7,7 @@ import pytest
 import requests
 from backend import crawler_registry  # noqa: E402
 from backend import crawl_routes  # noqa: E402
+from backend import group_catalog  # noqa: E402  # fetch_groups_from_api 的实现在这里
 
 
 @pytest.fixture(scope="module")
@@ -66,7 +67,7 @@ def test_unauthorized_error_is_not_unknown(backend_main, monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *a, **k: _unauthorized())
 
     with pytest.raises(Exception) as excinfo:
-        backend_main.fetch_groups_from_api("some-cookie")
+        group_catalog.fetch_groups_from_api("some-cookie")
 
     message = str(excinfo.value)
     assert "未知错误" not in message
@@ -79,7 +80,7 @@ def test_error_message_is_preferred_when_present(backend_main, monkeypatch):
     monkeypatch.setattr(requests, "get", lambda *a, **k: _FakeResponse(200, payload))
 
     with pytest.raises(Exception) as excinfo:
-        backend_main.fetch_groups_from_api("some-cookie")
+        group_catalog.fetch_groups_from_api("some-cookie")
 
     message = str(excinfo.value)
     assert "1059" in message
@@ -89,7 +90,7 @@ def test_error_message_is_preferred_when_present(backend_main, monkeypatch):
 def test_success_returns_groups_list(backend_main, monkeypatch):
     groups = [{"group_id": 1, "name": "demo"}]
     monkeypatch.setattr(requests, "get", lambda *a, **k: _ok(groups))
-    assert backend_main.fetch_groups_from_api("some-cookie") == groups
+    assert group_catalog.fetch_groups_from_api("some-cookie") == groups
 
 
 def test_success_without_groups_key_returns_empty(backend_main, monkeypatch):
@@ -97,7 +98,7 @@ def test_success_without_groups_key_returns_empty(backend_main, monkeypatch):
         requests, "get",
         lambda *a, **k: _FakeResponse(200, {"succeeded": True, "resp_data": {}}),
     )
-    assert backend_main.fetch_groups_from_api("some-cookie") == []
+    assert group_catalog.fetch_groups_from_api("some-cookie") == []
 
 
 def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monkeypatch):
@@ -115,7 +116,7 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
             raise Exception("API返回失败: code=401, Unauthorized")
         return [{"group_id": 999, "name": "群A"}]
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
 
     warnings = []
     monkeypatch.setattr(crawler_registry, "log_warning", lambda msg, **kw: warnings.append(msg))

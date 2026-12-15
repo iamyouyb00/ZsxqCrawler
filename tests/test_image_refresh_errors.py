@@ -24,7 +24,7 @@ class _Response:
 
 class TopicImageRefreshTest(unittest.TestCase):
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_real_1059_is_rate_limited_for_int_and_string_codes(self, get, _wait):
         for code in (1059, "1059"):
             with self.subTest(code=code):
@@ -41,7 +41,7 @@ class TopicImageRefreshTest(unittest.TestCase):
                 self.assertGreater(get.call_count, 1)
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_1059_then_success_recovers_in_same_refresh(self, get, _wait):
         get.side_effect = [
             _Response({"succeeded": False, "code": 1059, "error": "blocked"}),
@@ -60,7 +60,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(get.call_count, 2)
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_1059_retry_is_bounded_by_global_limit(self, get, _wait):
         from backend.zsxq_retry import GLOBAL_API_MAX_RETRIES
 
@@ -69,7 +69,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.status, "rate_limited")
         self.assertEqual(get.call_count, GLOBAL_API_MAX_RETRIES)
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_banned_author_code_is_treated_as_gone(self, get):
         # 1011 = 主题/评论创建者已被拉黑，作者永久不可用，等同于话题已删
         get.return_value = _Response({"succeeded": False, "code": 1011})
@@ -79,14 +79,14 @@ class TopicImageRefreshTest(unittest.TestCase):
         # 永久错误不重试
         self.assertEqual(get.call_count, 1)
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_deleted_code_is_normalized(self, get):
         get.return_value = _Response({"succeeded": False, "code": "1007"})
         result = _fetch_topic_image_urls("123", "cookie")
         self.assertEqual(result.status, "deleted")
         self.assertEqual(result.error_code, 1007)
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_other_business_code_is_not_reported_as_1059(self, get):
         get.return_value = _Response({"succeeded": False, "code": 403})
         result = _fetch_topic_image_urls("123", "cookie")
@@ -94,7 +94,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.error_code, 403)
         self.assertNotIn("1059", _topic_refresh_failure_detail(result))
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_http_error_preserves_status(self, get):
         get.return_value = _Response(status_code=401)
         result = _fetch_topic_image_urls("123", "cookie")
@@ -103,7 +103,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.error_type, "HTTP 401")
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_timeout_preserves_exception_type(self, get, _wait):
         get.side_effect = requests.Timeout("timeout")
         result = _fetch_topic_image_urls("123", "cookie")
@@ -114,7 +114,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.error_type, "Timeout")
 
     @patch("backend.image_routes.retry_wait_seconds", return_value=0)
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_invalid_json_and_payload_are_not_rate_limited(self, get, _wait):
         get.return_value = _Response(json_error=ValueError("invalid json"))
         result = _fetch_topic_image_urls("123", "cookie")
@@ -128,7 +128,7 @@ class TopicImageRefreshTest(unittest.TestCase):
         self.assertEqual(result.status, "transient")
         self.assertEqual(result.error_type, "InvalidPayload")
 
-    @patch("backend.main.requests.get")
+    @patch("backend.image_routes.requests.get")
     def test_success_collects_large_url_when_original_is_missing(self, get):
         get.return_value = _Response(
             {

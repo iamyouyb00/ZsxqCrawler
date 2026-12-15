@@ -431,6 +431,17 @@
    **两条图片薄路由不要搬进任务域**：`/api/groups/{id}/topics/{topic_id}/images/status` 与
    旧版 `/api/proxy/image` 已归位到 `image_routes`（它们只是图片域的转发壳，放进任务域会让
    图片能力和它的 HTTP 面分家）。
+   群目录域（`group_catalog` 15 个对象 / **0 条路由** / 零注入：`LOCAL_OUTPUT_DIR`、
+   `LOCAL_SCAN_LIMIT`、`_safe_listdir`、`_collect_numeric_dirs`、`scan_local_groups`、
+   `_load_account_groups_meta_map`、`fetch_groups_from_api`、`_groups_fetch_cache` 及其锁、
+   `clear_home_groups_cache`、`_lock_for_cookie`、`fetch_home_groups`、`_persist_group_meta_local`、
+   `get_local_group_meta`，约 575 行）。它是**能力层不是路由层**：被采集/群列表域、图片域、
+   导入域、群详情域、`crawler_registry` 共同注入，所以 main 只保留一条 6 名导入 +
+   `configure()` 晚绑定 lambda。两个「看起来该跟着搬」的东西**不搬**：
+   `_group_storage_cache` 与锁（按对象身份注入给 `crawl_routes`/`task_runtime`/`stats_routes`）、
+   `_invalidate_group_storage_cache`（原地清空同一 dict）。模块自带的 `data_dir` 解析块
+   （`packaged_path.get_data_dir()`，ImportError 回退仓库根）必须保留——`LOCAL_OUTPUT_DIR`
+   在 import 期就要拼绝对路径，少了它 ruff 直接报 F821。
    **ruff --fix 会吃掉「只被测试 patch 的 re-export」**：第十三刀搬完 main 里 `_page_cache_put`/
    `get_cookie_for_group` 变成未使用导入被自动删除，`tests/test_image_backfill_cookie_precheck.py`
    与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；第十四刀同一坑再犯一次：
@@ -445,7 +456,14 @@
    mypy 报 `Module "backend.main" has no attribute ...` 且运行时同样炸——已改成直接
    `from .crawler_registry import get_cookie_for_group`。搬完任何一刀都要 grep 一遍
    `from .main import` / `import backend.main`（含函数内延迟导入），并跑
-   `scripts/static_check.py --only mypy --mypy` 看基线是否被顶高。
+   `scripts/static_check.py --only mypy --mypy` 看基线是否被顶高。**第十五刀踩到第三种形态**：
+   被吃掉的不只是「函数 re-export」，**模块级第三方导入**同样会被删——群目录域搬走后 main 再也
+   用不到 `requests`，ruff 直接删掉 `import requests`，于是 `@patch("backend.main.requests.get")`
+   （`test_image_refresh_errors.py` 10 处、`test_image_refresh_transient.py` 6 处）和
+   `monkeypatch.setattr(backend_main.requests, ...)`（`test_security_hardening.py`）全部
+   `AttributeError: module 'backend.main' has no attribute 'requests'`。修法与上面一致：把
+   patch 目标改到实现模块（图片刷新 → `backend.image_routes.requests`，文章抓取 →
+   `backend.crawl_helpers.requests`），不要在 main 补 `import requests`。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -471,7 +489,8 @@
    打在 main 上会因为 main 只有别名而打空。
    **每刀收尾的自检清单（四道门禁之外，必须逐项过）**：① 路由集合对比——用 AST 抓
    `app./router.` 装饰器，比对拆前拆后的 `(method, path)` 集合，必须一模一样（实测
-   120 路径 / 131 方法-路径对）；② 正文逐函数对比——把拆前 main 的每个顶层函数与拆后
+   120 路径 / 131 方法-路径对）；搬的是**能力层**（如 `group_catalog`、`crawl_helpers`、
+   `crawler_registry`）时这一项自然为 0 差异，仍要跑一遍证明「没顺手带走路由」；② 正文逐函数对比——把拆前 main 的每个顶层函数与拆后
    实现模块同名函数做归一化比对（`@app.`→`@router.`、去私有下划线前缀、剔掉为避开循环依赖
    新增的函数内 import），差异只允许「注入改名的调用点」；③ 运行时状态身份——`current_tasks`/
    `task_logs`/`_group_storage_cache`/`_local_groups_cache`/`file_downloader_instances` 必须
@@ -494,7 +513,8 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 应用装配与启动编排：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、`/`、`/api/health`、`/api/shutdown`、`/api/config` GET/POST、`/api/groups/{id}/export`、`DELETE /api/groups/{id}`，以及 `fetch_groups_from_api`/`fetch_home_groups`/`scan_local_groups`/`get_local_group_meta`/`_persist_group_meta_local`/`_download_topic_archive_response`/`remove_sqlite_file` 等仍被多域注入的共用能力 |
+| `backend/main.py` | 应用装配与启动编排（977 行）：`lifespan`、`include_router` 与各域 `configure()`、两条 HTTP 中间件（令牌校验、请求日志）、`/`、`/api/health`、`/api/shutdown`、`/api/config` GET/POST、`/api/groups/{id}/export`、`DELETE /api/groups/{id}`，以及 `_download_topic_archive_response`/`remove_sqlite_file`/`_group_storage_cache` 等仍被多域注入的共用能力 |
+| `backend/group_catalog.py` | 群目录域（575 行 / 15 个对象 / **0 条路由** / 零注入）：本地群扫描 `scan_local_groups`（`LOCAL_OUTPUT_DIR`/`LOCAL_SCAN_LIMIT`/`_safe_listdir`/`_collect_numeric_dirs`）、平台群列表 `fetch_groups_from_api` + TTL 缓存/失败负缓存/按 Cookie 分锁、`fetch_home_groups`、`clear_home_groups_cache`、`get_local_group_meta`（读库 + 账号库回填）、`_persist_group_meta_local`、`_load_account_groups_meta_map`；自带 `data_dir` 解析块（`packaged_path.get_data_dir()`）。`_group_storage_cache` 与 `_invalidate_group_storage_cache` **故意留在 main**（按对象身份注入） |
 | `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |

@@ -9,6 +9,7 @@ Cookie 失效时首屏要等 N 次 1~10s 的网络往返（冷启动曾达 3.8s�
 """
 
 from backend import crawl_routes
+from backend import group_catalog  # 群列表拉取实现已搬到 group_catalog（第十五刀）
 import importlib
 import os
 import time
@@ -39,10 +40,10 @@ def backend_main(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _clean_caches(backend_main):
-    backend_main.clear_home_groups_cache()
+    group_catalog.clear_home_groups_cache()
     backend_main.clear_account_detect_cache()
     yield
-    backend_main.clear_home_groups_cache()
+    group_catalog.clear_home_groups_cache()
     backend_main.clear_account_detect_cache()
 
 
@@ -54,7 +55,7 @@ def test_home_and_detection_share_one_fetch(backend_main, monkeypatch):
         calls.append(cookie)
         return [{"group_id": 1001, "name": "群A"}]
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
     monkeypatch.setattr(
         crawler_registry, "_get_all_account_sources",
         lambda: [{"id": "acc_1", "name": "账号1", "cookie": "cookie-1"}],
@@ -77,7 +78,7 @@ def test_failure_is_negatively_cached(backend_main, monkeypatch):
         calls.append(cookie)
         raise RuntimeError("API返回失败: code=401, Unauthorized")
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", failing_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", failing_fetch)
 
     for _ in range(3):
         with pytest.raises(RuntimeError):
@@ -93,7 +94,7 @@ def test_force_refresh_bypasses_cache(backend_main, monkeypatch):
         calls.append(cookie)
         return [{"group_id": 1001, "name": "群A"}]
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
 
     backend_main.fetch_home_groups("cookie-1")
     backend_main.fetch_home_groups("cookie-1", force_refresh=True)
@@ -109,10 +110,10 @@ def test_clear_cache_forces_refetch(backend_main, monkeypatch):
         calls.append(cookie)
         return [{"group_id": 1001, "name": "群A"}]
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
 
     backend_main.fetch_home_groups("cookie-1")
-    backend_main.clear_home_groups_cache()
+    group_catalog.clear_home_groups_cache()
     backend_main.fetch_home_groups("cookie-1")
 
     assert len(calls) == 2
@@ -125,7 +126,7 @@ def test_empty_cookie_returns_empty_without_request(backend_main, monkeypatch):
         calls.append(cookie)
         return []
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
     assert backend_main.fetch_home_groups("") == []
     assert calls == []
 
@@ -142,7 +143,7 @@ def test_multiple_accounts_are_probed_concurrently(backend_main, monkeypatch):
         {"id": "acc_1", "name": "账号1", "cookie": "cookie-1"},
         {"id": "acc_2", "name": "账号2", "cookie": "cookie-2"},
     ]
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", slow_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", slow_fetch)
     monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 
@@ -163,7 +164,7 @@ def test_group_ownership_follows_account_order(backend_main, monkeypatch):
         {"id": "acc_first", "name": "第一个", "cookie": "cookie-first"},
         {"id": "acc_second", "name": "第二个", "cookie": "cookie-second"},
     ]
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
     monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 

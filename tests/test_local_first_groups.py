@@ -11,6 +11,7 @@ Cookie 失效时一次探测要 1~10s，点进社群就整页空白「请稍候�
 
 from backend import crawl_routes
 from backend import group_routes
+from backend import group_catalog  # 群列表/元信息实现在 group_catalog（第十五刀）
 import importlib
 import os
 
@@ -44,7 +45,7 @@ def _forbid_network(backend_main, monkeypatch, calls):
         calls.append(cookie)
         raise AssertionError("本地优先路径不应发起网络请求")
 
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
     monkeypatch.setattr(crawl_routes, "build_account_group_detection", lambda **kw: calls.append("detect") or {})
 
 
@@ -91,8 +92,8 @@ def test_full_mode_still_merges_remote_groups(backend_main, monkeypatch):
         calls.append(cookie)
         return [{"group_id": 333, "name": "网络群", "type": "pay"}]
 
-    backend_main.clear_home_groups_cache()
-    monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
+    group_catalog.clear_home_groups_cache()
+    monkeypatch.setattr(group_catalog, "fetch_groups_from_api", fake_fetch)
     monkeypatch.setattr(crawl_routes, "build_account_group_detection", lambda **kw: {})
     monkeypatch.setattr(crawl_routes, "get_primary_cookie", lambda: "cookie-1")
     monkeypatch.setattr(crawl_routes, "get_cached_local_group_ids", lambda force_refresh=False: {333})
