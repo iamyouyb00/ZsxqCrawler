@@ -36,9 +36,26 @@ jobs:
           pip install pytest pytest-asyncio httpx ruff==0.17.6 mypy==2.4.1
 
       - name: 全量用例
+        shell: pwsh
         env:
           PYTHONIOENCODING: utf-8
-        run: python -m pytest tests -q
+        run: |
+          python -m pytest tests -q --tb=line -rf 2>&1 | Tee-Object -FilePath pytest-out.txt
+          if ($LASTEXITCODE -ne 0) {
+            # 失败原因写进 Check 注解：不装 gh CLI、没有 token 也能从接口读到，
+            # 之前 CI 连红 11 次却看不到任何一条断言信息，就是卡在这里。
+            $tail = Get-Content pytest-out.txt | Select-Object -Last 40
+            $joined = ($tail -join '%0A')
+            Write-Output "::error title=pytest 失败（末尾 40 行）::$joined"
+            exit 1
+          }
+
+      - name: 全量用例日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-log
+          path: pytest-out.txt
 
       - name: ruff
         run: python -m ruff check backend tests scripts
