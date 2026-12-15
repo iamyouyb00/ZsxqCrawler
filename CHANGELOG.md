@@ -7,27 +7,20 @@
 
 ---
 
-## [1.0.1] - 2026-12-15
+## [未发布]
 
-### 变更
-- **出厂默认采集节奏调慢**：请求间隔 `2–5 秒 → 5–10 秒`、长休眠 `180–300 秒 → 300–600 秒`、每批页数 `15 → 10`。改动点四处：`backend/crawl_pacing.py` 的 `CRAWL_SETTING_DEFAULTS`（服务端唯一出处）、`backend/columns_routes.py` 专栏采集的未传参兜底（2.0/5.0 → 5.0/10.0）、`frontend/src/components/CollectionPacingCards.tsx` 的初值、`docs/使用手册.md` 与 `frontend/src/lib/manual-content.ts` 的参数表。理由是这三项一直有一份更保守的「实战稳定档」，把它设为默认可直接降低 1059 概率；代价是请求密度降到约 1/2.8（实测图片入库约 0.3 张/秒 → 约 0.15 张/秒，8000 张图从约 7 小时变为约 15 小时）
-- **版本号改为单一真值**：新增 `backend/version.py`，`backend/main.py` 的 FastAPI 元数据与 `GET /` 响应的 `version` 字段改为从它取（原先两处硬编码 `1.0.0`，升版后接口会与安装包不一致）；`scripts/static_check.py` 的「版本一致性」检查从「package.json + CHANGELOG + docs」扩展为**四处对齐**，新增 `backend/version.py` 校验
-- **节奏默认值收敛为单一真值 + 新增门禁**：前端占位值集中到 `frontend/src/lib/crawl-defaults.ts`（两处组件不再各写一份数字，`CrawlSettingsDialog` 的「输入框清空后保存」兜底也改引用它）；`GET /api/settings/crawler` 在爬虫未初始化时原本另写了一份 `2.0/5.0/15`，改为读 `CRAWL_SETTING_DEFAULTS`；`scripts/static_check.py` 新增 `defaults` 检查，把后端常量与前端占位值、`docs/使用手册.md`、`docs/维护手册.md` §4、`manual-content.ts` 的参数表逐项比对（本次 14 处一致，故意改回旧值时能立刻 FAIL 并指出文件与正确值）。**改默认值从此只需改后端常量与 `crawl-defaults.ts`，文档漏改会被门禁拦下**
-- **其余可调参数一并做成联动（`defaults` 检查扩到 81 处）**：范围从「采集节奏」扩到三组真值——① 采集/下载节奏的默认值与允许范围（`CRAWL_SETTING_DEFAULTS` / `CRAWL_SETTING_LIMITS` ↔ `CRAWL_DEFAULTS` / `CRAWL_LIMITS`）；② `[runtime]` 段 14 项后台刷新参数（`RUNTIME_SETTING_DEFAULTS` / `RUNTIME_SETTING_LIMITS` ↔ `api.ts` 同名常量）；③ 定时采集的范围与默认次数（`schedule_routes.py` 的 `Field(ge=, le=, default=)` ↔ 新增 `frontend/src/lib/schedule-defaults.ts` ↔ `SchedulePanel` 的 `DEFAULT_SETTINGS`）。同时修掉三处真实隐患：**下载面板的长休眠初值/兜底写的是 30–60 与 60–120 秒**，而它与采集共用 `long_sleep_interval_*`（300–600），用户清空输入框再保存会把采集节奏改快 5 倍；**「快速」档预设长休眠 30 秒低于后端下限 60 秒**，点保存后后端静默回退、界面却提示成功，现收敛到 `DOWNLOAD_PRESETS` 并校验每档合法；**`[runtime]` 面板数字没有 min/max 与夹取**，越界值同样被后端静默回退，现按 `RUNTIME_SETTING_LIMITS` 设范围并在保存前夹住、提示被修正的字段。调试页的延迟输入也改为引用同一套范围，并明确标注「批量采集会按采集中心设置覆盖」
-
-### 升级说明
-- **默认值只影响未写入 `config.toml` 的场景**（新装、重置设置）。已有 `[crawl]` 段的老用户升级后仍按自己保存的值运行——本机当前存的是 `5.0/10.0/300.0/600.0/10`，与新默认一致，无需操作。若某台机器存的是旧默认 `2.0/5.0/180.0/300.0/15`，升级后仍是旧值，需要手动在「采集中心 → 采集设置」调慢
+（暂无）
 
 ---
 
-## [未发布]
+## [1.1.0] - 2026-12-15
 
 ### 新增
 - **群活跃度看板**：数据中心顶部新增「群活跃度」卡片，按群看最近 7 / 30 / 90 天或 1 年。四格指标（话题数含评论数、活跃日日均、每帖互动、精选占比 + 连续发布天数）、月度趋势柱、按星期分布、按小时热力、核心作者前 5（带占比条）。**全部指标由本地库统计，不产生任何平台请求**——这是它敢随便切群切窗口的前提（`GET /api/groups/{groupId}/activity?days=`，读 `topics`/`comments`/`users`，只读连接）。`create_time` 是定宽 ISO 串，用 `>= start_text` 走索引比较，不在 SQL 里套日期函数（那会让索引失效）。月度序列从窗口起点补到当月、最多 12 个月、空月给 0，前端不用补洞。图表用纯 CSS 柱子与色块绘制，**不引入图表库**（依赖里没有 recharts/d3，离线打包也不允许随手中新依赖）。回归 `tests/test_group_activity.py`（4 项：时间窗过滤、月份连续、时段分布、连续天数与作者）
 - **话题表格导出（CSV）**：群详情 →「导出」新增第三种格式「表格 (.csv)」，一行一个话题，列含话题 ID、类型、标题、作者 ID、创建时间、精华/置顶、点赞/评论/阅读/浏览人数/赞赏、标签与正文摘要（前 200 字）。范围与筛选完全复用 PDF/Word 的 `_resolve_pdf_topic_ids()`（选中 / 最新前 N / 全部 + 搜索词 + 标签），所以三种格式导出的行集合一致。**没有引入 `openpyxl`**：`pyproject.toml` 无该依赖，新增会连带改离线 wheelhouse 与 PyInstaller hooks；改用 CSV + `utf-8-sig` BOM（Excel 双击中文不乱码）、`\r\n` 行尾、标题与摘要压成单行避免行高被撑开。端点 `POST /api/topics/export-csv`（挂 `require_export_license`），前端 CSV 走同步下载不走后台任务。**实测**（真实库）：51111528121184 群 51 行 / 25.5 KB、15284248885222 群 7692 行 / 3.5 MB，均在 1 秒内完成。回归 `tests/test_topic_csv_export.py`（5 项，校验表头与数据行同宽、BOM、摘要单行、范围口径、无匹配 404）
 - **本地全文检索（FTS5 + 中文双字切分）**：话题搜索原为 `title LIKE '%kw%' OR talks.text LIKE ... OR questions.text ... OR answers.text ...`，1.39 GB 的库上每次都要扫三张子表（34–39 ms），且搜索框只对标题/问答生效、正文命中率低。现在新增 `topic_search_fts`（FTS5 虚拟表，rowid = `topic_id`），索引侧与查询侧共用同一正则 `[\u4e00-\u9fff]+|[A-Za-z0-9_]{2,}`：汉字取相邻双字 bigram、英文取整词小写，查询多片段用 `"a" AND "b"` 组合。否决 `unicode61`（整段汉字一个 token，2 字搜不到 4 字）与 `trigram`（要求 ≥3 字符，而 2 字中文词最常见）。单字汉字不生成 token，自动退回 LIKE，功能不降级。**实测**（7692 条 / 1390.1 MB 副本）：重建 2.4 秒，库增 31.8 MB（约 2%）；查询 `星球` 2.0ms vs 38.5ms、`AI` 2.0ms vs 34.5ms、`复盘` 0.0ms vs 39.0ms，**快 20–40 倍**；`副业` 命中 13 vs 11，因为索引含 answers/articles 而原 LIKE 漏了一路
 - **索引维护的两个入口**：采集/导入时在 `_import_topic_data_once` 的 `RELEASE SAVEPOINT` 之前与话题同一事务写入（`index_topic` 失败被捕获，不阻断导入）；老库补索引走「数据中心 → 搜索索引」的 `POST /api/groups/{group_id}/search-index/rebuild`（后台任务，分批 200，与采集/下载同群互斥）或 CLI `python scripts/rebuild_fts.py --all`。新增 `GET /api/groups/{group_id}/search-index/status` 与前端 `SearchIndexCard`（每群「已索引/总话题」+ 重建按钮 + 轮询），`GET /api/topics` 在 FTS 可用时改走 `t.topic_id IN (SELECT rowid FROM topic_search_fts WHERE topic_search_fts MATCH ?)`，count 复用同一条件
-- **重建索引必须先退出桌面应用**：应用占用 WAL 时新进程写库会报 `attempt to write a readonly database`——**这不是文件权限问题**（`IsReadOnly=False`、`BEGIN IMMEDIATE` 成功、普通 `CREATE TABLE` 同样失败），已写进 `AGENTS.md` §1.11 与维护手册 §4.2，避免后来人反复查权限。回归 `tests/test_topic_search_fts.py`（6 项）
+- **建索引失败的原因要看得见**：`attempt to write a readonly database` 曾被归因为「应用占用 WAL」，实为**当前进程对该数据目录没有写权限**——WAL 库打开时要建 `-shm`，建不出来 SQLite 就把连接降级成只读，于是 `CREATE VIRTUAL TABLE` 报 readonly、`BEGIN IMMEDIATE` 却成功（这个组合最容易被当成锁冲突）。取证方式与绕行做法（复制到可写目录重建 → `wal_checkpoint(TRUNCATE)` → 回填）写进 `AGENTS.md` §1.11 与维护手册 §4.2。`topic_search.ensure_schema()` 失败时把原文记到 `LAST_SCHEMA_ERROR`（原来只有返回值 bool，分不清「没编译 FTS5」与「库只读」），`scripts/rebuild_fts.py` 失败时打印原因与处置建议，`--list` 打不开库不再抛 traceback。**注意索引条数可能比话题数少 1–2 条**：正文只有 emoji 或单字的话题切不出中文双字，属正常。回归 `tests/test_topic_search_fts.py`（7 项，含只读库必须留下 readonly 原文）
 
 ### 变更
 - 整改复现核查后补两处噪声与一处体验缺口（2026-12-15 晚，全部来自当天安装版真实日志）：① `task_runtime._infer_task_log_level` 把「⚠️ 命中全局重试错误码 1059，等待2秒后重试 (第1/10次)」判成 ERROR——它含「错误」二字但只是节流过程，现在命中 `_RETRY_PROGRESS_PATTERN`（命中全局重试/等待 N 秒后重试/重试成功/第 x/y 次）且不带 ❌/traceback 时降为 WARNING，另把「重试成功」明确归到 INFO（原来因含「重试」被判 WARNING）；② `favorites_routes.sync_platform_favorites` 遇 1059 直接抛 502，前端当「后端挂了」，用户连点两次就连吃两个 502，现改为 **429 + 剩余冷却秒数 + 「本次未改动本地缓存」**，首屏就撞冷却时同样直接 429（原来会返回「同步成功 0 条」，看起来像平台收藏被清空）；③ `docs/开发指南.md` 的 `main.py` 行数 797 → 755 对齐。新增回归 `tests/test_favorites_sync_rate_limit.py`（2 项，已登记 `run_module_tests.py` 与 `测试手册.md`）与 `test_task_log_window.py::test_retry_progress_line_is_warning`
@@ -270,6 +263,19 @@
 ### 变更
 - 文档精简合并：`docs/` 由 14 份收敛为 6 份，删除同一批「初稿」骨架中的重复内容。`docs/软件架构设计文档.md`、`docs/软件需求规格说明书.md`、`docs/扩展指南.md` 的有效内容并入 `docs/开发指南.md`（架构分层、数据模型、目录布局、接口分类、扩展做法）；`docs/商业版UI重构与授权预留方案.md`、`docs/商业版品牌设计规范.md`、`docs/商业版高保真视觉稿规范.md`、`docs/闭源商业分发边界说明.md`、`docs/依赖授权审计清单.md`、`docs/开源许可证合规审查报告.md` 合并为 `docs/商业与合规.md`。`docs/维护手册.md` 与 `docs/使用手册.md` 保留并补齐导航，`CONTRIBUTING.md` 的过时命令与文档指引同步更新。同时按代码实况校正：安装版数据目录为 Electron `userData`（非安装目录）、导入报告位于 `output/logs/imports/`、版本与环境变量清单、`GET/POST /api/settings/{crawl,crawler,downloader}` 路由、技术栈实际版本（Electron 45.5.0 / Next.js 16.4.6 / Tailwind v4）。法务文件 `docs/THIRD_PARTY_NOTICES.md`、`docs/COMMERCIAL_LICENSE.md` 保持独立、不改名（由 `extraResources` 随包分发），并为新增的 `python-docx` 补上许可声明
 - 构建残留清理：删除 `dist/output`（含导入时自动生成的 6 GB `import_backups` 快照）、`dist/win-unpacked`、`dist/cache`、`dist` 下的 `P_*.txt` / `ZSXQ_PROBE*.txt` 探针文件、`cache/images`、`build/` 与各缓存目录，释放约 7.9 GB；保留安装包与绿色版 exe
+
+---
+
+## [1.0.1] - 2026-12-15
+
+### 变更
+- **出厂默认采集节奏调慢**：请求间隔 `2–5 秒 → 5–10 秒`、长休眠 `180–300 秒 → 300–600 秒`、每批页数 `15 → 10`。改动点四处：`backend/crawl_pacing.py` 的 `CRAWL_SETTING_DEFAULTS`（服务端唯一出处）、`backend/columns_routes.py` 专栏采集的未传参兜底（2.0/5.0 → 5.0/10.0）、`frontend/src/components/CollectionPacingCards.tsx` 的初值、`docs/使用手册.md` 与 `frontend/src/lib/manual-content.ts` 的参数表。理由是这三项一直有一份更保守的「实战稳定档」，把它设为默认可直接降低 1059 概率；代价是请求密度降到约 1/2.8（实测图片入库约 0.3 张/秒 → 约 0.15 张/秒，8000 张图从约 7 小时变为约 15 小时）
+- **版本号改为单一真值**：新增 `backend/version.py`，`backend/main.py` 的 FastAPI 元数据与 `GET /` 响应的 `version` 字段改为从它取（原先两处硬编码 `1.0.0`，升版后接口会与安装包不一致）；`scripts/static_check.py` 的「版本一致性」检查从「package.json + CHANGELOG + docs」扩展为**四处对齐**，新增 `backend/version.py` 校验
+- **节奏默认值收敛为单一真值 + 新增门禁**：前端占位值集中到 `frontend/src/lib/crawl-defaults.ts`（两处组件不再各写一份数字，`CrawlSettingsDialog` 的「输入框清空后保存」兜底也改引用它）；`GET /api/settings/crawler` 在爬虫未初始化时原本另写了一份 `2.0/5.0/15`，改为读 `CRAWL_SETTING_DEFAULTS`；`scripts/static_check.py` 新增 `defaults` 检查，把后端常量与前端占位值、`docs/使用手册.md`、`docs/维护手册.md` §4、`manual-content.ts` 的参数表逐项比对（本次 14 处一致，故意改回旧值时能立刻 FAIL 并指出文件与正确值）。**改默认值从此只需改后端常量与 `crawl-defaults.ts`，文档漏改会被门禁拦下**
+- **其余可调参数一并做成联动（`defaults` 检查扩到 81 处）**：范围从「采集节奏」扩到三组真值——① 采集/下载节奏的默认值与允许范围（`CRAWL_SETTING_DEFAULTS` / `CRAWL_SETTING_LIMITS` ↔ `CRAWL_DEFAULTS` / `CRAWL_LIMITS`）；② `[runtime]` 段 14 项后台刷新参数（`RUNTIME_SETTING_DEFAULTS` / `RUNTIME_SETTING_LIMITS` ↔ `api.ts` 同名常量）；③ 定时采集的范围与默认次数（`schedule_routes.py` 的 `Field(ge=, le=, default=)` ↔ 新增 `frontend/src/lib/schedule-defaults.ts` ↔ `SchedulePanel` 的 `DEFAULT_SETTINGS`）。同时修掉三处真实隐患：**下载面板的长休眠初值/兜底写的是 30–60 与 60–120 秒**，而它与采集共用 `long_sleep_interval_*`（300–600），用户清空输入框再保存会把采集节奏改快 5 倍；**「快速」档预设长休眠 30 秒低于后端下限 60 秒**，点保存后后端静默回退、界面却提示成功，现收敛到 `DOWNLOAD_PRESETS` 并校验每档合法；**`[runtime]` 面板数字没有 min/max 与夹取**，越界值同样被后端静默回退，现按 `RUNTIME_SETTING_LIMITS` 设范围并在保存前夹住、提示被修正的字段。调试页的延迟输入也改为引用同一套范围，并明确标注「批量采集会按采集中心设置覆盖」
+
+### 升级说明
+- **默认值只影响未写入 `config.toml` 的场景**（新装、重置设置）。已有 `[crawl]` 段的老用户升级后仍按自己保存的值运行——本机当前存的是 `5.0/10.0/300.0/600.0/10`，与新默认一致，无需操作。若某台机器存的是旧默认 `2.0/5.0/180.0/300.0/15`，升级后仍是旧值，需要手动在「采集中心 → 采集设置」调慢
 
 ---
 
