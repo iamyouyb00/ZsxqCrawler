@@ -62,7 +62,16 @@ jobs:
         run: .\.venv-ci\Scripts\python.exe -m ruff check backend tests scripts
 
       - name: mypy 基线对比（不允许新增类型错误）
-        run: .\.venv-ci\Scripts\python.exe scripts\static_check.py --only mypy --mypy
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          .\.venv-ci\Scripts\python.exe scripts\static_check.py --only mypy --mypy 2>&1 | Tee-Object -FilePath mypy-out.txt
+          if ($LASTEXITCODE -ne 0) {
+            $tail = Get-Content mypy-out.txt | Select-Object -Last 30
+            Write-Output "::error title=mypy 超基线（末尾 30 行）::$($tail -join '%0A')"
+            exit 1
+          }
 
   desktop:
     name: 前端与桌面外壳

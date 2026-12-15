@@ -11225,7 +11225,7 @@ def get_column_topic_detail(group_id: str, topic_id: str):
     """获取专栏文章详情（从本地数据库）"""
     try:
         db = get_columns_db(group_id)
-        detail = db.get_topic_detail(topic_id)
+        detail = db.get_topic_detail(int(topic_id))
         db.close()
 
         if not detail:
@@ -11312,7 +11312,7 @@ def export_column_topic_markdown(group_id: str, topic_id: str, format: str = "zi
     """
     try:
         db = get_columns_db(group_id)
-        detail = db.get_topic_detail(topic_id)
+        detail = db.get_topic_detail(int(topic_id))
         db.close()
 
         if not detail:
@@ -11855,7 +11855,7 @@ def _write_column_file_part(response, part_path: str, expected_size: int, task_i
 
 
 async def _download_column_file(group_id: str, file_id: int, file_name: str, file_size: int,
-                                topic_id: int, db: ZSXQColumnsDatabase, headers: dict, task_id: str = None) -> str:
+                                topic_id: int, db: ZSXQColumnsDatabase, headers: dict, task_id: Optional[str] = None) -> str:
     """下载专栏文件
     
     Returns:
@@ -11989,7 +11989,7 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
 
 
 async def _download_column_video(group_id: str, video_id: int, video_size: int, video_duration: int,
-                                 topic_id: int, db: ZSXQColumnsDatabase, headers: dict, task_id: str = None) -> str:
+                                 topic_id: int, db: ZSXQColumnsDatabase, headers: dict, task_id: Optional[str] = None) -> str:
     """下载专栏视频（m3u8格式）
 
     已停用：v1.0.0 起视频不下载、不入库，采集流程不再调用本函数；
@@ -12284,7 +12284,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         # 持久化评论到数据库
         try:
             db = get_columns_db(group_id)
-            saved_count = db.import_comments(topic_id, processed_comments)
+            saved_count = db.import_comments(int(topic_id), processed_comments)
             db.close()
             log_info(f"Saved {saved_count} comments to database for topic {topic_id}")
         except Exception as e:
