@@ -50,6 +50,7 @@ MODULES: dict[str, dict] = {
             "test_topic_import_atomicity.py",
             "test_rate_limit_and_partial_failure.py",
             "test_outbound_queue_and_favorites.py",
+            "test_diag_rate_limit.py",
         ],
         "hint": "失败时先看第 4 节专项验证：pending 口径、游标、Cookie 预检",
     },

@@ -10,6 +10,7 @@
 ## [未发布]
 
 ### 新增
+- 限流量化工具 `scripts/diag_rate_limit.py`：只读 `app.log`，输出 1059 事件数（按小时/按来源）、风控簇（间隔 ≤60 秒归簇）、以及每簇首个事件后 60 秒内的本地请求数与后台活动条数，用 `--since` 可切窗口做整改前后对比。口径：只认 `code=1059` 或与风控字样同现的行，端口号之类的普通数字不算。回归 `tests/test_diag_rate_limit.py`（5 项）
 - 后台出网任务并发闸（`backend/outbound_queue.py` + `[runtime] max_platform_tasks`，默认 1）：采集/下载列表/图片入库/专栏/精华/收藏补采/话题图片保存这些持续打平台的任务，同时最多跑 N 路；名额在 `_spawn_task_worker` 统一取、`finally` 释放，排队期间任务状态 pending 并写明在等什么，用户可随时停止。`scheduled_cycle` 与导出类不在白名单（前者会派生子任务、限 1 时父子互等会死锁）。设置面板「后台刷新与探测」新增该项并写明调大的后果。回归 `tests/test_outbound_queue_and_favorites.py`（9 项）
 - 平台收藏缺失正文可见可补：`GET /api/groups/{group_id}/favorites/missing` 查「平台收藏了、本地没正文」的话题；`POST /api/groups/{group_id}/favorites/fetch-missing` 按正常采集节奏逐条补采（走 crawler 节流，命中冷却整轮等待，1007 跳过、1059 留待下一轮），收藏面板新增提示行与「补采缺失收藏」按钮。不在同步收藏时顺手拉正文——一页 20 条就是 20 次详情请求，必被 1059 拦截
 - 账号级 1059 冷却（`backend/rate_limit_guard.py`）：1059 是账号级风控，此前只有图片回填感知（`IMAGE_REFRESH_BLOCK_LIMIT`），采集/下载/收藏/页面探测互不知情。现在任何入口命中 1059 都登记同一份冷却（60→120→300→600 秒递增，连续 3 次成功衰减一档），后台自动请求在冷却期让路、有旧缓存就用旧缓存，用户手动动作不受限。接入点：话题详情刷新、账号群列表、群详情、专栏摘要、平台收藏、账号自我信息；新增只读接口 `GET /api/runtime/rate-limit` 暴露冷却快照。回归 `tests/test_rate_limit_and_partial_failure.py`（8 项）
