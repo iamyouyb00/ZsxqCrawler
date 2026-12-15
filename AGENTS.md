@@ -193,6 +193,12 @@
   轮询必须带 `pauseWhenHidden`，并按「有活跃任务 / 空闲」切换节奏（指纹 5s/30s、任务列表 5s/30s）。
   违反这条会让应用常驻托盘时整夜空转：实测一晚 2537 次本地 `/api/groups` 调用触发 167 次平台探测、
   167 次 `code=1059`，账号被长期按在限流区（`fetch_groups_from_api` 是裸 `requests.get`，不接采集节流）。
+- **验证轮询不能看隐藏态日志**：`ui_pause_when_hidden=true`（默认）时窗口不可见就不发请求，
+  用脚本后台拉起应用（窗口不显示）再数日志，会看到 `/api/overview/revision`、`/api/tasks` 全为 0，
+  从而误判"poller 没发请求"。要么把 `[runtime] ui_pause_when_hidden=false` 临时写进 `config.toml` 再重启，
+  要么把窗口显示出来。实测（可见态、空闲、无任务）：指纹 30s/次、任务列表 30s/次，
+  2.5 分钟 14 次 `/api/overview/revision` + 7 次 `/api/tasks`，`/api/database/stats` 只在 revision 变化时出现；
+  有任务时这两条升到 5s/次。全程不产生平台请求。
 - **revision 只在"数据真的可能变了"时 +1**：`runtime_state.bump_data_revision()` 只在任务进入
   `completed/failed/cancelled`（`update_task` 收尾）、`/api/import/confirm*` 成功、删除群/话题/文件库、
   重置全部数据之后调用。`running` 之类的中间状态推进修订号等于没做优化（前端每轮都会刷新）。
