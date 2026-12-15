@@ -8,6 +8,7 @@ import CrawlSettingsDialog from '@/components/CrawlSettingsDialog';
 import DownloadSettingsDialog from '@/components/DownloadSettingsDialog';
 import RuntimeSettingsDialog from '@/components/RuntimeSettingsDialog';
 import { apiClient, CrawlSettings, DownloaderRuntimeSettings } from '@/lib/api';
+import { CRAWL_DEFAULTS } from '@/lib/crawl-defaults';
 
 /**
  * 采集节奏与下载节奏设置卡：从「系统设置」页移到采集中心，
@@ -17,15 +18,7 @@ export default function CollectionPacingCards() {
   const [crawlOpen, setCrawlOpen] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [runtimeOpen, setRuntimeOpen] = useState(false);
-  const [crawlSettings, setCrawlSettings] = useState<CrawlSettings>({
-    crawl_interval_min: 5,
-    crawl_interval_max: 10,
-    long_sleep_interval_min: 300,
-    long_sleep_interval_max: 600,
-    pages_per_batch: 10,
-    light_sync_days: 5,
-    auto_save_images: false,
-  });
+  const [crawlSettings, setCrawlSettings] = useState<CrawlSettings>({ ...CRAWL_DEFAULTS });
   const [downloadSettings, setDownloadSettings] = useState<DownloaderRuntimeSettings>({
     download_interval_min: 15,
     download_interval_max: 30,

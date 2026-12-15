@@ -561,6 +561,12 @@
     `scripts/static_check.py --only version` 校验；该检查同时要求 `CHANGELOG.md` 有对应
     `## [x.y.z]` 段（或「未发布」段）且 `docs/*.md` 的「适用版本」一致。发版同步四处：
     `package.json`、`backend/version.py`、`CHANGELOG.md`、`docs/*.md`。
+11. **节奏默认值只有一处真值**：`CRAWL_SETTING_DEFAULTS`（`backend/crawl_pacing.py`）。
+    前端占位值统一从 `frontend/src/lib/crawl-defaults.ts` 取（不要在各组件里写数字），
+    两份文档参数表与应用内手册是纯文本副本。`static_check.py --only defaults` 会把
+    这三类副本与后端常量逐项比对，任一处漏改直接 FAIL——所以改默认值只需改常量 +
+    `crawl-defaults.ts`，再跑这一项确认文档是否需要跟。`GET /api/settings/crawler`
+    未初始化时的兜底也走这个常量（历史上它另写了一份 2.0/5.0/15）。
 
 ---
 

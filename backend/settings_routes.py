@@ -235,10 +235,11 @@ def get_crawler_settings():
     try:
         crawler = _crawler_safe()
         if not crawler:
+            # 未初始化时也要给一份与 CRAWL_SETTING_DEFAULTS 一致的默认，不能另写一套字面量
             return {
-                "min_delay": 2.0,
-                "max_delay": 5.0,
-                "long_delay_interval": 15,
+                "min_delay": CRAWL_SETTING_DEFAULTS["crawl_interval_min"],
+                "max_delay": CRAWL_SETTING_DEFAULTS["crawl_interval_max"],
+                "long_delay_interval": CRAWL_SETTING_DEFAULTS["pages_per_batch"],
                 "timestamp_offset_ms": 1,
                 "debug_mode": False
             }

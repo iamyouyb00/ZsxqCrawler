@@ -23,7 +23,8 @@
 文档一致性
   8. 接口面        backend/main.py 中 @app.* 装饰器数量与 api.ts 调用面
   9. 文档链接      docs/*.md 中的相对链接目标是否存在
- 10. 版本口径      package.json / CHANGELOG / 文档「适用版本」一致
+ 10. 节奏默认值    CRAWL_SETTING_DEFAULTS 与前端占位值、两份文档参数表、应用内手册一致
+ 11. 版本口径      package.json / backend/version.py / CHANGELOG / 文档「适用版本」一致
 
 用法：
 
@@ -342,6 +343,110 @@ def check_version_consistency() -> Result:
     return Result("版本一致性", True, f"v{version}；" + "；".join(notes))
 
 
+def _fmt_num(value: float) -> str:
+    """5.0 -> "5"，5.5 -> "5.5"。"""
+    return str(int(value)) if float(value).is_integer() else str(value)
+
+
+def _norm_dash(text: str) -> str:
+    """把 5-10 / 5~10 / 5—10 统一成 5–10，避免只因为连字符不同就判失败。"""
+    return re.sub(r"\s*[-–—~～]\s*", "–", text.strip())
+
+
+def check_crawl_defaults() -> Result:
+    """采集节奏默认值的单一出处检查。
+
+    真值只有一个：`backend/crawl_pacing.py` 的 `CRAWL_SETTING_DEFAULTS`。其余位置
+    （前端占位值、两份文档的参数表、应用内手册）都是副本，这里把它们放在一起比对，
+    任一处漏改直接 FAIL——比手工记得改六处可靠。
+    """
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    try:
+        import importlib
+
+        module = importlib.import_module("backend.crawl_pacing")
+        defaults = dict(module.CRAWL_SETTING_DEFAULTS)
+    except Exception as exc:  # noqa: BLE001 - 门禁要报告原因而不是抛栈
+        return Result("节奏默认值", False, f"无法读取 backend/crawl_pacing.py：{exc}")
+
+    interval = _norm_dash(
+        f"{_fmt_num(defaults['crawl_interval_min'])}–{_fmt_num(defaults['crawl_interval_max'])} 秒"
+    )
+    sleep = _norm_dash(
+        f"{_fmt_num(defaults['long_sleep_interval_min'])}–"
+        f"{_fmt_num(defaults['long_sleep_interval_max'])} 秒"
+    )
+    pages = _fmt_num(defaults["pages_per_batch"])
+    expected = {"请求间隔": interval, "长休眠间隔": sleep, "每批页数": pages}
+    summary = f"请求间隔 {interval} · 长休眠 {sleep} · 每批 {pages} 页"
+
+    problems: list[str] = []
+    checked = 0
+
+    # 1) 前端占位值：frontend/src/lib/crawl-defaults.ts
+    ts_file = ROOT / "frontend" / "src" / "lib" / "crawl-defaults.ts"
+    if not ts_file.is_file():
+        problems.append("缺少 frontend/src/lib/crawl-defaults.ts（前端占位值的唯一出处）")
+    else:
+        text = ts_file.read_text(encoding="utf-8", errors="replace")
+        for key in (
+            "crawl_interval_min",
+            "crawl_interval_max",
+            "long_sleep_interval_min",
+            "long_sleep_interval_max",
+            "pages_per_batch",
+        ):
+            match = re.search(rf"{key}\s*:\s*([0-9.]+)", text)
+            if not match:
+                problems.append(f"crawl-defaults.ts 缺少 {key}")
+            elif float(match.group(1)) != float(defaults[key]):
+                problems.append(
+                    f"crawl-defaults.ts 的 {key}={match.group(1)} ≠ 后端 {_fmt_num(defaults[key])}"
+                )
+            else:
+                checked += 1
+
+    # 2) 两份文档的参数表：| 请求间隔 | 5–10 秒 | ...
+    for md_name in ("docs/使用手册.md", "docs/维护手册.md"):
+        md = ROOT / md_name
+        if not md.is_file():
+            problems.append(f"缺少 {md_name}")
+            continue
+        text = md.read_text(encoding="utf-8", errors="replace")
+        for label, want in expected.items():
+            rows = re.findall(rf"\|\s*{label}\s*\|\s*([^|\n]+?)\s*\|", text)
+            if not rows:
+                problems.append(f"{md_name} 找不到「{label}」那一行")
+                continue
+            for got in rows:
+                if _norm_dash(got) != want:
+                    problems.append(f"{md_name} 的「{label}」写的是 {got.strip()}，应为 {want}")
+                else:
+                    checked += 1
+
+    # 3) 应用内手册：['请求间隔', '5–10 秒', ...]
+    manual = ROOT / "frontend" / "src" / "lib" / "manual-content.ts"
+    if not manual.is_file():
+        problems.append("缺少 frontend/src/lib/manual-content.ts")
+    else:
+        text = manual.read_text(encoding="utf-8", errors="replace")
+        for label, want in expected.items():
+            rows = re.findall(rf"\[\s*'{label}'\s*,\s*'([^']+)'", text)
+            if not rows:
+                problems.append(f"manual-content.ts 找不到「{label}」那一行")
+                continue
+            for got in rows:
+                if _norm_dash(got) != want:
+                    problems.append(f"manual-content.ts 的「{label}」写的是 {got}，应为 {want}")
+                else:
+                    checked += 1
+
+    if problems:
+        return Result("节奏默认值", False, "\n".join(problems))
+    return Result("节奏默认值", True, f"{summary}；{checked} 处一致")
+
+
 # ---------------------------------------------------------------- 入口
 
 
@@ -355,6 +460,7 @@ CHECKS = {
     "frontend-test": lambda args: check_node_frontend_tests(),
     "endpoints": lambda args: check_endpoint_count(),
     "doc-links": lambda args: check_doc_links(),
+    "defaults": lambda args: check_crawl_defaults(),
     "version": lambda args: check_version_consistency(),
 }
 
@@ -368,6 +474,7 @@ ORDER = [
     "node-test",
     "endpoints",
     "doc-links",
+    "defaults",
     "version",
 ]
 

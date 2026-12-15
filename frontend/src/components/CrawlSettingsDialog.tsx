@@ -14,6 +14,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Loader2 } from 'lucide-react';
 import { apiClient } from '@/lib/api';
+import { CRAWL_DEFAULTS } from '@/lib/crawl-defaults';
 import { toast } from 'sonner';
 
 interface CrawlSettingsDialogProps {
@@ -43,8 +44,8 @@ export default function CrawlSettingsDialog({
   crawlInterval,
   longSleepInterval,
   pagesPerBatch,
-  lightSyncDays = 5,
-  autoSaveImages = false,
+  lightSyncDays = CRAWL_DEFAULTS.light_sync_days,
+  autoSaveImages = CRAWL_DEFAULTS.auto_save_images,
   onSettingsChange,
 }: CrawlSettingsDialogProps) {
   const [, setLocalCrawlInterval] = useState<number | ''>(crawlInterval);
@@ -53,11 +54,11 @@ export default function CrawlSettingsDialog({
   const [localLightSyncDays, setLocalLightSyncDays] = useState<number | ''>(lightSyncDays);
   const [localAutoSaveImages, setLocalAutoSaveImages] = useState(autoSaveImages);
 
-  // 新增范围设置状态（初值与后端 CRAWL_SETTING_DEFAULTS 一致，即「安全」档）
-  const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(5);
-  const [crawlIntervalMax, setCrawlIntervalMax] = useState<number | ''>(10);
-  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(300);
-  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(600);
+  // 范围设置状态（占位值取自 lib/crawl-defaults，与后端 CRAWL_SETTING_DEFAULTS 同一份）
+  const [crawlIntervalMin, setCrawlIntervalMin] = useState<number | ''>(CRAWL_DEFAULTS.crawl_interval_min);
+  const [crawlIntervalMax, setCrawlIntervalMax] = useState<number | ''>(CRAWL_DEFAULTS.crawl_interval_max);
+  const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(CRAWL_DEFAULTS.long_sleep_interval_min);
+  const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(CRAWL_DEFAULTS.long_sleep_interval_max);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('standard');
   const [saving, setSaving] = useState(false);
@@ -95,11 +96,11 @@ export default function CrawlSettingsDialog({
 
   const handleSave = async () => {
     // 确保所有值都有默认值
-    const finalCrawlIntervalMin = Number(crawlIntervalMin || 5);
-    const finalCrawlIntervalMax = Number(crawlIntervalMax || 10);
-    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 300);
-    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 600);
-    const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || 10), 5);
+    const finalCrawlIntervalMin = Number(crawlIntervalMin || CRAWL_DEFAULTS.crawl_interval_min);
+    const finalCrawlIntervalMax = Number(crawlIntervalMax || CRAWL_DEFAULTS.crawl_interval_max);
+    const finalLongSleepIntervalMin = Number(longSleepIntervalMin || CRAWL_DEFAULTS.long_sleep_interval_min);
+    const finalLongSleepIntervalMax = Number(longSleepIntervalMax || CRAWL_DEFAULTS.long_sleep_interval_max);
+    const finalPagesPerBatch = Math.max(Number(localPagesPerBatch || CRAWL_DEFAULTS.pages_per_batch), 5);
     const finalLightSyncDays = Math.min(Math.max(Number(localLightSyncDays || 5), 1), 365);
 
     const settingsToSend = {
