@@ -13,13 +13,28 @@ import site
 import sys
 from pathlib import Path
 
+import pytest
+
 
 def _venv_site_packages() -> list:
     return [p for p in sys.path if p.replace("\\", "/").endswith("site-packages")]
 
 
+def _in_virtualenv() -> bool:
+    """当前解释器是不是 venv。
+
+    这条守卫只在 venv 里有意义：CI 的 hosted toolcache Python、系统 Python
+    本来就会启用 user site，对它们硬断言 ENABLE_USER_SITE is False 只会让
+    「干净机器跑测试」变成假红（CI 连红 11 次就有这一条）。
+    CI 侧已改为在 `.venv-ci` 里跑用例，于是这里仍然真实生效。
+    """
+    return (Path(sys.prefix) / "pyvenv.cfg").is_file()
+
+
 def test_user_site_is_disabled():
     """venv 不应启用 user site（对应 pyvenv.cfg 的 include-system-site-packages）。"""
+    if not _in_virtualenv():
+        pytest.skip("非 venv 解释器（系统 Python）：user site 由该解释器决定，跳过")
     assert site.ENABLE_USER_SITE is False, (
         "当前 Python 环境启用了 user site，全局安装的包会污染本项目。\n"
         f"site.ENABLE_USER_SITE = {site.ENABLE_USER_SITE}\n"
@@ -30,6 +45,8 @@ def test_user_site_is_disabled():
 
 def test_only_venv_site_packages_on_path():
     """sys.path 里应当只有本项目 venv 的一条 site-packages。"""
+    if not _in_virtualenv():
+        pytest.skip("非 venv 解释器（系统 Python）：sys.path 由该解释器决定，跳过")
     found = _venv_site_packages()
     assert len(found) == 1, (
         f"sys.path 里出现了 {len(found)} 条 site-packages，说明环境被其他 Python 污染：\n"

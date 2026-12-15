@@ -9,6 +9,8 @@ wheels/
 # 虚拟环境
 .venv/
 .venv-build/
+.venv-ci/
+.ci-venv/
 
 # 数据库文件及 SQLite 辅助文件
 *.db

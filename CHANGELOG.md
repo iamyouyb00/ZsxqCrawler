@@ -10,6 +10,10 @@
 ## [未发布]
 
 ### 修复
+- CI 从引入起 11 次全红，根因两条，都在「干净检出」才暴露：
+  ① `--basetemp=.pytest_tmp/base` 的父目录不存在——pytest 只做 `basetemp.mkdir(mode=0o700)`、不带 `parents`，本机有历史目录所以一直没暴露，CI 上 217 个用例卡在 setup 报 `FileNotFoundError [WinError 3]`；`tests/conftest.py` 现在在 collection 阶段先建出 `.pytest_tmp`。
+  ② `test_env_isolation.py` 对系统 Python 硬断言 `site.ENABLE_USER_SITE is False`，而 CI 用的是 hosted toolcache 解释器，必然为 True；改为非 venv 环境跳过，同时 CI 改在 `.venv-ci` 里跑用例，让这条隔离守卫在 CI 上仍然真实生效。
+  另外 CI 的 pytest 步骤失败时会把末尾 40 行写成 Check 注解并上传 `pytest-log` 产物——此前没有 token 只能看到一个泛化的 `exit code 1`，等于看不到失败原因
 - Cookie 坏值不再拖累「平台群同步/账号探测」：`config.toml` 的 `[auth] cookie` 在真实机器上是 16 个字符、没有 `=` 的半截 token，`get_primary_cookie()` 却照样把它排在第一位，导致 `GET /api/groups?include_remote=true` 每次白打一次必然 401 的请求、日志反复出现「获取账号群失败」。现在先用 `_cookie_looks_valid()` 粗判（真 Cookie 必含 `name=value`、长度 ≥20），不像 Cookie 的值不算来源、直接回退账号库；启动时 `_heal_config_cookie()` 再用账号库里的有效登录态加密写回 `config.toml`（留 `config.toml.bak-cookie-<时间戳>` 备份，每进程只做一次，账号库也坏时不动配置）。回归 `tests/test_cookie_fallback_and_sync.py`（7 项）
 - 任务日志级别误判：下载完成汇总 `{'failed': 0, ...}` 因为含 `failed` 被写成 ERROR，「采集完成但时间未推进……请检查」因为含「异常」也被写成 ERROR，导致正常跑完的任务把错误日志刷满（今日 22 条 ERROR 里 13 条属此类）。现在带计数的统计行只有计数 > 0 才算错误，「本轮没采到新话题」降为 WARNING。回归 `tests/test_task_log_window.py` 新增 2 项
 

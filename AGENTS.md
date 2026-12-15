@@ -330,6 +330,12 @@
 3. **CI 是硬约束，不是建议**：`.github/workflows/ci.yml` 在 push/PR 时跑全量 pytest、ruff、
    mypy 基线对比、前端 tsc/node --test/eslint、Electron 测试与 `static_check.py`。
    本地能过、CI 过不了通常说明依赖没装全（尤其 `frontend/node_modules`）。
+   CI 现在在 `.venv-ci` 里跑用例（系统 Python 的 user site 会让
+   `test_env_isolation.py` 假红）；`--basetemp=.pytest_tmp/base` 的**父目录必须先存在**
+   ——pytest 建 basetemp 不带 `parents`，干净检出上缺它会让 200 多个用例卡在 setup 报
+   `FileNotFoundError [WinError 3]`，`tests/conftest.py` 的 `_ensure_basetemp_parent()`
+   就是兜这个，别删。看不 CI 日志（无 token）时，pytest 步骤会把末尾 40 行写成 Check 注解，
+   用 `.../check-runs/<job_id>/annotations` 就能读到失败断言。
 4. **mypy 基线是棘轮**：`scripts/static_check.py` 的 `MYPY_BASELINE_ERRORS` 只允许下调；
    新增类型错误要在当轮改掉，不能直接调高数字。
 5. **真实链路验证优先于单测**：图片链路的通过标准是真实库里 `pending` 下降，

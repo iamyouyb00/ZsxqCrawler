@@ -70,6 +70,24 @@ _relax_directory_mode()
 _relax_os_mkdir_mode()
 
 
+def _ensure_basetemp_parent() -> None:
+    """提前建出 `--basetemp` 的父目录。
+
+    pytest 处理 `--basetemp` 时只做 `basetemp.mkdir(mode=0o700)`，**不带 parents**：
+    父目录不存在就直接 `FileNotFoundError: [WinError 3]`。本机因为 `.pytest_tmp`
+    是历史遗留目录所以一直没暴露，干净检出（CI）上一跑就是 217 个 ERROR at setup。
+    这里在 collection 阶段先建出父目录，让 `--basetemp` 在全新工作区也可用。
+    """
+    for parent in {_REPO_ROOT / ".pytest_tmp", Path.cwd() / ".pytest_tmp"}:
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+
+_ensure_basetemp_parent()
+
+
 def _candidates():
     override = os.environ.get("ZSXQ_TEST_TMP")
     if override:
