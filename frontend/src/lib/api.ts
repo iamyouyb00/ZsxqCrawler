@@ -260,6 +260,14 @@ export const RUNTIME_SETTING_LIMITS: Record<string, [number, number]> = {
   max_platform_tasks: [1, 4],
 };
 
+/** 全文检索索引（FTS5）状态：indexed 追上 topics 才算 ready。 */
+export interface SearchIndexStatus {
+  exists: boolean;
+  topics: number;
+  indexed: number;
+  ready: boolean;
+}
+
 export interface TopicImageStatus {
   topic_id: string;
   total: number;
@@ -804,6 +812,15 @@ class ApiClient {
   // 数据库统计
   async getDatabaseStats(options: RequestOptions = {}): Promise<DatabaseStats> {
     return this.request('/api/database/stats', options);
+  }
+
+  // 全文检索索引（FTS5）：查看某群进度 / 触发重建
+  async getSearchIndexStatus(groupId: string): Promise<SearchIndexStatus> {
+    return this.request(`/api/groups/${groupId}/search-index/status`);
+  }
+
+  async rebuildSearchIndex(groupId: string): Promise<{ task_id: string; message: string }> {
+    return this.request(`/api/groups/${groupId}/search-index/rebuild`, { method: 'POST' });
   }
 
   // 概览指纹：后端内存里的数据修订号 + 活跃任务数，不碰数据库

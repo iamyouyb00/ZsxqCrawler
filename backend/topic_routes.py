@@ -12,6 +12,7 @@
 （`backend.topic_routes.X`），打 `backend.main` 只会改别名、内部调用不受影响。
 """
 from . import image_blob_store as image_blob_module
+from . import topic_search
 # 话题图片任务状态的真值在 topic_image_state（与 image_routes 同一份 dict）：
 # 读状态不必依赖整个图片域（secure proxy、BLOB 回填都在那边）。
 from .topic_image_state import active_topic_image_jobs
@@ -369,13 +370,18 @@ def _resolve_pdf_topic_ids(db: ZSXQDatabase, group_id: str, payload: TopicsPdfEx
 
     search = (payload.search or "").strip()
     if search:
-        joins.extend([
-            "LEFT JOIN questions q ON t.topic_id = q.topic_id",
-            "LEFT JOIN answers a ON t.topic_id = a.topic_id",
-            "LEFT JOIN talks tk ON t.topic_id = tk.topic_id",
-        ])
-        where.append("(t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)")
-        params.extend([f"%{search}%"] * 3)
+        condition = db.search_condition(search, "t")
+        if condition is not None:
+            where.append(condition[0])
+            params.extend(condition[1])
+        else:
+            joins.extend([
+                "LEFT JOIN questions q ON t.topic_id = q.topic_id",
+                "LEFT JOIN answers a ON t.topic_id = a.topic_id",
+                "LEFT JOIN talks tk ON t.topic_id = tk.topic_id",
+            ])
+            where.append("(t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)")
+            params.extend([f"%{search}%"] * 3)
 
     sql = (
         "SELECT DISTINCT t.topic_id FROM topics t "
@@ -822,6 +828,14 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
 
         offset = (page - 1) * per_page
 
+        # 搜索优先走 FTS5 索引（中文双字），索引缺失或单字查询时退回 LIKE
+        search_condition = db.search_condition(search, "t") if search else None
+        if search_condition is not None:
+            search_sql, search_params = search_condition
+        else:
+            search_sql = "(t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)"
+            search_params = [f"%{search}%"] * 3 if search else []
+
         # 构建查询SQL - 包含所有内容类型
         if search:
             query = """
@@ -837,11 +851,11 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
                 LEFT JOIN answers a ON t.topic_id = a.topic_id
                 LEFT JOIN talks tk ON t.topic_id = tk.topic_id
                 LEFT JOIN users u ON tk.owner_user_id = u.user_id
-                WHERE t.group_id = ? AND (t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)
+                WHERE t.group_id = ? AND """ + search_sql + """
                 ORDER BY t.create_time DESC
                 LIMIT ? OFFSET ?
             """
-            params = (group_id, f"%{search}%", f"%{search}%", f"%{search}%", per_page, offset)
+            params = (group_id, *search_params, per_page, offset)
         else:
             query = """
                 SELECT
@@ -887,8 +901,8 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
                 LEFT JOIN questions q ON t.topic_id = q.topic_id
                 LEFT JOIN answers a ON t.topic_id = a.topic_id
                 LEFT JOIN talks tk ON t.topic_id = tk.topic_id
-                WHERE t.group_id = ? AND (t.title LIKE ? OR q.text LIKE ? OR tk.text LIKE ?)
-            """, (group_id, f"%{search}%", f"%{search}%", f"%{search}%"))
+                WHERE t.group_id = ? AND """ + search_sql + """
+            """, (group_id, *search_params))
         else:
             cursor.execute("SELECT COUNT(*) FROM topics WHERE group_id = ?", (group_id,))
         total = cursor.fetchone()[0]
@@ -1057,6 +1071,97 @@ def delete_group_topics(group_id: int):
             except Exception:
                 pass
         raise HTTPException(status_code=500, detail=f"删除话题数据失败: {str(e)}")
+
+
+# ---------------------------------------------------------------- 全文检索索引
+
+
+SEARCH_INDEX_TASK_TYPE = "rebuild_search_index"
+
+
+def _search_index_status(group_id: str) -> Dict[str, Any]:
+    """读取某群索引状态；库不存在时返回 exists=False，不抛 404（页面要能显示「未建索引」）。"""
+    db_path = get_db_path_manager().get_topics_db_path(str(group_id))
+    if not os.path.exists(db_path):
+        return {"exists": False, "topics": 0, "indexed": 0, "ready": False}
+    db = ZSXQDatabase(db_path, readonly=True)
+    try:
+        topics = int(db.conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0])
+        indexed = topic_search.count_rows(db.conn)
+    finally:
+        db.close()
+    return {
+        "exists": True,
+        "topics": topics,
+        "indexed": indexed,
+        "ready": topics > 0 and indexed >= topics,
+    }
+
+
+def run_search_index_rebuild(task_id: str, group_id: str) -> None:
+    """后台重建该群索引：分批提交、可停止，进度写任务日志。"""
+    try:
+        update_task(task_id, status="running", message="重建全文索引")
+        add_task_log(
+            task_id,
+            "开始重建全文索引（FTS5，中文双字切分）。期间该群其它写任务会被互斥挡住。",
+            group_id,
+        )
+        db_path = get_db_path_manager().get_topics_db_path(str(group_id))
+        db = ZSXQDatabase(db_path)
+
+        def on_progress(indexed: int, total: int) -> None:
+            if indexed % 500 == 0 or indexed == total:
+                add_task_log(task_id, f"已索引 {indexed}/{total}", group_id)
+
+        try:
+            result = topic_search.rebuild(
+                db.conn,
+                batch_size=200,
+                on_progress=on_progress,
+                should_stop=lambda: is_task_stopped(task_id),
+            )
+        finally:
+            db.close()
+
+        if is_task_stopped(task_id):
+            update_task(task_id, status="cancelled", message="索引重建已停止，已完成部分仍然可用")
+            return
+        if not result.get("ok"):
+            update_task(task_id, status="failed", message="当前 SQLite 不支持 FTS5，搜索将继续使用 LIKE")
+            return
+        update_task(
+            task_id,
+            status="completed",
+            message=f"索引重建完成：{result['indexed']}/{result['total']} 条",
+            result={"indexed": result["indexed"], "total": result["total"]},
+        )
+    except Exception as exc:  # noqa: BLE001 - 任务线程必须把失败落成任务状态
+        log_warning(f"重建搜索索引失败：{exc}")
+        update_task(task_id, status="failed", message=f"索引重建失败：{exc}")
+
+
+@router.post("/api/groups/{group_id}/search-index/rebuild")
+def rebuild_search_index(group_id: str):
+    """为指定群重建全文索引（老库补索引 / 索引损坏后重来）。"""
+    try:
+        task_id = create_task(
+            SEARCH_INDEX_TASK_TYPE,
+            f"重建搜索索引 (群组: {group_id})",
+            group_id,
+        )
+        _spawn_task_worker(task_id, run_search_index_rebuild, task_id, str(group_id))
+        return {"task_id": task_id, "message": "任务已创建，正在后台重建索引"}
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=f"创建索引重建任务失败: {exc}")
+
+
+@router.get("/api/groups/{group_id}/search-index/status")
+def search_index_status(group_id: str):
+    """索引状态：total/indexed/ready，前端据此提示「先建索引」。"""
+    return _search_index_status(group_id)
 
 
 def configure(

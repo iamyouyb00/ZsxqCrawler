@@ -5,6 +5,7 @@ import { Database } from 'lucide-react';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import DataOperations from '@/components/DataOperations';
 import ProductShell from '@/components/ProductShell';
+import SearchIndexCard from '@/components/SearchIndexCard';
 import { apiClient, ExportProgress, Group } from '@/lib/api';
 import { createSerialPoller } from '@/lib/serial-poller';
 
@@ -84,6 +85,8 @@ export default function DataPage() {
         </div>
 
         <DataOperations groups={groups} onDataChanged={loadGroups} />
+
+        <SearchIndexCard groups={groups} />
 
         <Card>
           <CardHeader>

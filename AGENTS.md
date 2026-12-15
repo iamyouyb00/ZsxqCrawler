@@ -339,6 +339,31 @@
 
 ---
 
+## 1.11 全文检索（FTS5 + 中文双字）
+
+话题搜索原来是 `title LIKE '%kw%' OR q.text LIKE ... OR tk.text LIKE ...`（`topic_routes.py`
+三处），`%kw%` 用不上索引，7692 条话题的单群库实测一次 34–39 ms，且随库增长线性变慢。
+
+- **实现**：`backend/topic_search.py` + 虚拟表 `topic_search_fts(body)`，**rowid = topic_id**
+  （删除走 rowid，不必扫 UNINDEXED 列）。
+- **为什么自己切 bigram**：`unicode61` 把整段汉字当一个 token，搜「增长」匹配不到「业绩增长」；
+  `trigram` 要求查询 ≥3 字符，而中文两字词（「复盘」「招聘」）最常见。索引侧与查询侧必须
+  **用同一套切分**（`[\u4e00-\u9fff]+|[A-Za-z0-9_]{2,}`，汉字取相邻双字、英文取整词），
+  任一侧改了都会静默搜不到——回归 `tests/test_topic_search_fts.py` 锁的就是这条对称性。
+- **单字查询返回 None**：调用方必须退回 LIKE。不要为了「增」这种单字查询去改索引结构。
+- **写入时机**：`_import_topic_data_once` 在 RELEASE SAVEPOINT 之前调 `index_topic()`，
+  与话题同一事务；索引失败只损失搜索速度，不能阻断导入。
+- **老库要补索引**：`_init_database` 只建空表。补索引有两条路——数据中心「搜索索引」卡片的
+  「重建」按钮（`POST /api/groups/{id}/search-index/rebuild`，任务类型
+  `rebuild_search_index`，已加入 `_GROUP_EXCLUSIVE_TASK_TYPES` 与采集互斥），或
+  `python scripts/rebuild_fts.py --all`（**必须先退出桌面应用**：应用占用 WAL 时新连接会被
+  SQLite 降级成只读，报 `attempt to write a readonly database`，这不是权限问题）。
+- **实测数据**（7692 条 / 1.39 GB）：重建 2.4 秒、索引 +31.8 MB（约 2%）；2 字查询 0–2 ms，
+  同条件 LIKE 34–39 ms。索引只存 token，不是全文副本，所以体积远小于正文。
+- 页面侧读连接（`readonly=True`）不建表、不写索引，只读 `topic_search_fts` 计数与 MATCH。
+
+---
+
 ## 2. 改动与验证惯例
 
 1. **先跑模块测试再跑全量**：

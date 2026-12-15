@@ -126,6 +126,9 @@ _GROUP_EXCLUSIVE_TASK_TYPES = {
     "crawl_time_range", "collect_files", "download_files", "download_file", "download_single_file", "columns_fetch",
     "digest_fetch",
     "image_backfill", "image_repair", "topic_image_save",
+    # 重建全文索引会大批量写同一个话题库，与采集/入库同群互斥，避免互相把对方
+    # 顶成 database is locked。
+    "rebuild_search_index",
 }
 _active_group_tasks: Dict[str, str] = {}
 _group_mutations_in_progress: set = set()

@@ -15,6 +15,7 @@ from .image_blob_store import (
     tune_sqlite_conn,
 )
 from .db_unique_index import apply_unique_index_migrations
+from . import topic_search
 
 # 话题写入遇到数据库锁时的重试策略。
 # 同进程内第二个写连接持锁时 SQLite 会立即返回 database is locked（不回退到
@@ -394,6 +395,21 @@ class ZSXQDatabase:
         except sqlite3.Error:
             pass
 
+        # 全文检索索引（FTS5）。老库在这里只会建空表，历史数据要用
+        # `scripts/rebuild_fts.py` 补；建表失败（SQLite 未编 FTS5）时搜索自动退回 LIKE。
+        self.fts_enabled = topic_search.ensure_schema(self.conn)
+        self.conn.commit()
+
+    def search_condition(self, text: str, alias: str = "t"):
+        """返回可拼进 WHERE 的搜索条件与参数；不可用（索引缺失/单字查询）时返回 None。
+
+        `fts_enabled` 只在本实例执行过建表时为 True；页面侧连接可能跳过初始化，
+        因此这里以「表是否存在」为准，而不是看标志位。
+        """
+        if not topic_search.table_exists(self.conn):
+            return None
+        return topic_search.match_condition(text, alias)
+
     def import_topic_data(self, topic_data: Dict[str, Any], atomic: bool = False) -> bool:
         """导入话题数据；遇到数据库锁竞争时按指数退避重试。
 
@@ -501,6 +517,10 @@ class ZSXQDatabase:
             # 导入文件信息
             if 'talk' in topic_data and topic_data['talk'] and 'files' in topic_data['talk']:
                 self._import_files(topic_id, topic_data['talk']['files'])
+
+            # 全文索引与该话题一起写进同一事务；索引失败不阻断导入（搜索会退回 LIKE）
+            if topic_search.table_exists(self.conn):
+                topic_search.index_topic(self.conn, topic_id)
 
             if use_savepoint:
                 self.conn.execute("RELEASE %s" % savepoint)

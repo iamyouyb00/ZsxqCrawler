@@ -61,8 +61,9 @@ MODULES: dict[str, dict] = {
             "test_topic_light_sync.py",
             "test_digest_and_must_read_columns.py",
             "test_columns_video_policy.py",
+            "test_topic_search_fts.py",
         ],
-        "hint": "精华走 scope=digests，必看是本机标记；先看 tests/test_digest_and_must_read_columns.py",
+        "hint": "精华走 scope=digests，必看是本机标记；全文检索先看 tests/test_topic_search_fts.py",
     },
     "download": {
         "label": "文件下载与文件名安全",
