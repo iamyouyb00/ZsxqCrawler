@@ -2191,6 +2191,28 @@ class ZSXQDatabase:
             print(f"获取平台收藏 ID 失败: {e}")
             return set()
 
+    def list_platform_favorites_missing_local(self, limit: int = 0) -> List[int]:
+        """平台收藏里本地还没有正文的 topic_id（按收藏时间倒序）。
+
+        平台收藏同步只缓存 ``topic_id/group_id/favor_time``，不拉正文（同步时逐条拉
+        正文会当场触发风控）。这个查询把"收藏里存在、本地 topics 没有"的话题捞出来，
+        供「补采缺失收藏」任务按正常采集节奏逐条补，避免用户点开收藏是空白。
+        """
+        sql = (
+            'SELECT f.topic_id FROM platform_favorites f '
+            'LEFT JOIN topics t ON t.topic_id = f.topic_id '
+            'WHERE t.topic_id IS NULL ORDER BY f.favor_time DESC'
+        )
+        params: tuple = ()
+        if limit and int(limit) > 0:
+            sql += ' LIMIT ?'
+            params = (int(limit),)
+        try:
+            return [int(row[0]) for row in self.cursor.execute(sql, params).fetchall()]
+        except Exception as e:
+            print(f"查询缺失的平台收藏失败: {e}")
+            return []
+
     def get_platform_favorite_count(self) -> int:
         """平台收藏缓存条数"""
         try:

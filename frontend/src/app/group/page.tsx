@@ -274,6 +274,9 @@ function GroupDetailPageContent() {
     search: string;
   } | null>(null);
   const [favoriteSyncing, setFavoriteSyncing] = useState(false);
+  // 平台收藏里「本地还没有正文」的条数：同步只缓存 ID，正文要靠补采任务逐条拉
+  const [favoriteMissingCount, setFavoriteMissingCount] = useState(0);
+  const [favoriteFetching, setFavoriteFetching] = useState(false);
   const [favoritePending, setFavoritePending] = useState<Set<string>>(new Set());
   const [selectedTopics, setSelectedTopics] = useState<Set<string>>(new Set());
   const [printDialogOpen, setPrintDialogOpen] = useState(false);
@@ -814,6 +817,30 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
   // 兼容旧调用名
   const loadLocalFavoriteCount = loadFavoriteStats;
 
+  // 平台收藏里本地缺正文的条数（只读本地库，不发平台请求）
+  const loadFavoriteMissing = async () => {
+    try {
+      const result = await apiClient.getMissingPlatformFavorites(groupId);
+      if (mountedRef.current) setFavoriteMissingCount(result.missing_count);
+    } catch (err) {
+      if (mountedRef.current) console.error('统计缺失收藏失败:', err);
+    }
+  };
+
+  // 按正常采集节奏补采缺失收藏的正文（每条一次详情请求，走节流与冷却）
+  const handleFetchMissingFavorites = async () => {
+    if (favoriteFetching) return;
+    setFavoriteFetching(true);
+    try {
+      const result = await apiClient.fetchMissingPlatformFavorites(groupId);
+      toast.success(`已创建补采任务（${result.task_id}），可在任务日志查看进度`);
+    } catch (err: any) {
+      toast.error(err?.message || '创建补采任务失败');
+    } finally {
+      setFavoriteFetching(false);
+    }
+  };
+
   // 从知识星球同步平台收藏，然后刷新合集数量
   const handleSyncPlatformFavorites = async () => {
     if (favoriteSyncing) return;
@@ -822,6 +849,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       const result = await apiClient.syncPlatformFavorites(groupId);
       toast.success(`平台收藏已同步：平台 ${result.favorites_count} 条，合计 ${result.favorites_count}`);
       await loadFavoriteStats();
+      await loadFavoriteMissing();
       if (localFavoriteFilter) {
         setCurrentPage(1);
         await loadTopics();
@@ -847,6 +875,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
       setDigestFilter(false);
       // 首次进入收藏视图时自动同步一次平台收藏，保证看到的是合集
       if (!favoriteLastSync) void handleSyncPlatformFavorites();
+      void loadFavoriteMissing();
       setLocalFavoriteFilter(true);
       setCurrentPage(1);
       return;
@@ -3194,6 +3223,24 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                   >
                     {favoriteSyncing ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <RefreshCw className="mr-1 h-3 w-3" />}
                     同步平台收藏
+                  </Button>
+                </div>
+                <div className="mt-2 flex items-center justify-between gap-2">
+                  <p className="text-xs leading-5 text-slate-500">
+                    {favoriteMissingCount > 0
+                      ? `平台收藏中有 ${favoriteMissingCount} 条本地还没有正文，点开会是空白`
+                      : '平台收藏的话题本地都已有正文'}
+                  </p>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 shrink-0 px-2 text-xs text-blue-600"
+                    onClick={() => void handleFetchMissingFavorites()}
+                    disabled={favoriteFetching || favoriteMissingCount === 0}
+                    title="按正常采集节奏逐条补采（走节流，命中限流会等待），不在同步时批量拉正文"
+                  >
+                    {favoriteFetching ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Download className="mr-1 h-3 w-3" />}
+                    {favoriteFetching ? '创建中' : '补采缺失收藏'}
                   </Button>
                 </div>
                 <div className="mt-2 flex items-center justify-between gap-2">

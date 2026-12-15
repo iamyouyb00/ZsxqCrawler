@@ -46,6 +46,7 @@ RUNTIME_SETTING_DEFAULTS: Dict[str, Any] = {
     "share_request_gate": False,
     "gate_min_interval": 3.0,
     "gate_wait_timeout": 3.0,
+    "max_platform_tasks": 1,
 }
 
 RUNTIME_SETTING_LIMITS: Dict[str, tuple] = {
@@ -60,6 +61,7 @@ RUNTIME_SETTING_LIMITS: Dict[str, tuple] = {
     "user_refresh_cooldown": (0, 120),
     "gate_min_interval": (0.5, 60.0),
     "gate_wait_timeout": (0.0, 30.0),
+    "max_platform_tasks": (1, 4),
 }
 
 # 成对参数：活跃间隔不能大于空闲间隔，否则"空闲"反而更频繁

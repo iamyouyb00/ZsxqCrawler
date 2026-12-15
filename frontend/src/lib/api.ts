@@ -220,6 +220,7 @@ export interface RuntimeSettings {
   share_request_gate: boolean;
   gate_min_interval: number;
   gate_wait_timeout: number;
+  max_platform_tasks: number;
 }
 
 export const RUNTIME_SETTING_DEFAULTS: RuntimeSettings = {
@@ -236,6 +237,7 @@ export const RUNTIME_SETTING_DEFAULTS: RuntimeSettings = {
   share_request_gate: false,
   gate_min_interval: 3,
   gate_wait_timeout: 3,
+  max_platform_tasks: 1,
 };
 
 export interface TopicImageStatus {
@@ -1460,6 +1462,25 @@ class ApiClient {
     platform_last_sync: string | null;
   }> {
     return this.request(`/api/groups/${groupId}/favorites/sync-platform`, { method: 'POST' });
+  }
+
+  /** 查询「平台收藏了、本地还没正文」的话题（只读本地库） */
+  async getMissingPlatformFavorites(groupId: number | string, limit = 200): Promise<{
+    missing_count: number;
+    topic_ids: number[];
+  }> {
+    return this.request(`/api/groups/${groupId}/favorites/missing?limit=${limit}`);
+  }
+
+  /** 按正常采集节奏补采缺失的平台收藏正文 */
+  async fetchMissingPlatformFavorites(groupId: number | string, limit = 50): Promise<{
+    task_id: string;
+    message: string;
+  }> {
+    return this.request(`/api/groups/${groupId}/favorites/fetch-missing`, {
+      method: 'POST',
+      body: JSON.stringify({ limit }),
+    });
   }
 
   async addLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {

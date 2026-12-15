@@ -156,6 +156,7 @@ from .zsxq_retry import (
     should_retry_api_code,
 )
 from . import rate_limit_guard
+from . import outbound_queue
 from .zsxq_request_profiles import (
     build_zsxq_file_stream_headers,
     build_zsxq_mobile_headers,
@@ -672,6 +673,11 @@ class DigestFetchRequest(BaseModel):
     longSleepIntervalMin: Optional[float] = Field(default=30.0, ge=10.0, le=600.0, description="长休眠间隔最小值(秒)")
     longSleepIntervalMax: Optional[float] = Field(default=60.0, ge=10.0, le=600.0, description="长休眠间隔最大值(秒)")
     itemsPerBatch: Optional[int] = Field(default=10, ge=3, le=50, description="每批次处理数量")
+
+
+class FavoritesFetchRequest(BaseModel):
+    """补采缺失收藏：一次补多少条（每条一次详情请求，走采集节流）。"""
+    limit: Optional[int] = Field(default=50, ge=1, le=500, description="单轮最多补采条数")
 
 
 class MustReadColumnsRequest(BaseModel):
@@ -1604,8 +1610,31 @@ def _spawn_background_task(coroutine, task_id: Optional[str] = None) -> bool:
     return True
 
 
+# 需要串行化的后台出网任务类型：这些任务都会持续打平台 API，
+# 同时跑多路最容易触发 1059。导出（pdf_export）与单文件下载不出网 API，不在此列。
+_OUTBOUND_TASK_TYPES = frozenset({
+    "crawl_all",
+    "crawl_historical",
+    "crawl_incremental",
+    "crawl_latest_until_complete",
+    "crawl_time_range",
+    "columns_fetch",
+    "digest_fetch",
+    "collect_files",
+    "image_backfill",
+    "image_repair",
+    "favorites_fetch",
+    "topic_image_save",
+})
+
+
 def _spawn_task_worker(task_id: str, target, *args) -> None:
-    """将同步业务任务登记为可等待、可停止的守护线程。"""
+    """将同步业务任务登记为可等待、可停止的守护线程。
+
+    出网类后台任务在真正开跑前先取「平台并发名额」（`[runtime] max_platform_tasks`，
+    默认 1）：采集 + 下载 + 图片入库 + 收藏补采同时跑时，单路都礼貌、合起来正好把
+    账号压进 1059。排队期间任务状态是 pending，消息写明在等什么，用户可随时停止。
+    """
     if _shutdown_event.is_set():
         update_task(task_id, "cancelled", "服务正在关闭，任务未启动")
         _release_group_task(task_id)
@@ -1614,12 +1643,33 @@ def _spawn_task_worker(task_id: str, target, *args) -> None:
     _task_worker_events[task_id] = done
 
     def runner() -> None:
+        acquired_slot = False
         try:
+            task_type = str((current_tasks.get(task_id) or {}).get("type") or "")
+            if task_type in _OUTBOUND_TASK_TYPES:
+                limit = int(_runtime_settings().get("max_platform_tasks") or 1)
+                if outbound_queue.held_count() >= limit:
+                    update_task(
+                        task_id,
+                        "pending",
+                        f"等待其他任务释放平台资源（同时最多 {limit} 个出网任务，避免并发触发限流）",
+                    )
+                acquired_slot = outbound_queue.acquire(
+                    task_id,
+                    task_type,
+                    limit,
+                    should_stop=lambda: is_task_stopped(task_id),
+                )
+                if not acquired_slot:
+                    update_task(task_id, "cancelled", "排队等待平台资源期间被停止")
+                    return
             target(*args)
         except Exception as exc:
             log_error(f"任务工作线程异常: task_id={task_id}, error={exc}", exception=exc)
             update_task(task_id, "failed", f"任务执行失败: {exc}")
         finally:
+            if acquired_slot:
+                outbound_queue.release(task_id)
             with task_state_lock:
                 task = current_tasks.get(task_id, {})
                 if task.get("status") in {"pending", "running", "paused", "stopping"}:
@@ -7033,6 +7083,8 @@ FAVORITE_PAGE_SIZE = 20
 MAX_FAVORITE_PAGES = 50
 # 收藏翻页之间的最小间隔：一页 20 条，连翻 10 页就是一串连发请求
 FAVORITE_PAGE_INTERVAL_SECONDS = 3.0
+# 「补采缺失收藏」单轮最多补多少条（每条一次详情请求，走采集节流）
+FAVORITES_FETCH_MAX_PER_RUN = 50
 
 
 @app.get("/api/groups/{group_id}/favorites/count")
@@ -7217,6 +7269,159 @@ def sync_platform_favorites(group_id: int):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"同步平台收藏失败: {str(e)}")
+
+@app.get("/api/groups/{group_id}/favorites/missing")
+def get_missing_platform_favorites(group_id: int, limit: int = 200):
+    """平台收藏里本地还没有正文的话题（只读本地库，不出网）。"""
+    db = None
+    try:
+        db = _open_local_topics_db(str(group_id), readonly=True)
+        topic_ids = db.list_platform_favorites_missing_local(limit=limit)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取缺失收藏失败: {str(e)}")
+    finally:
+        if db is not None:
+            db.close()
+    return {"missing_count": len(topic_ids), "topic_ids": topic_ids}
+
+
+@app.post("/api/groups/{group_id}/favorites/fetch-missing")
+async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetchRequest = None):
+    """按正常采集节奏，逐条把「平台有收藏、本地没正文」的话题补进来。
+
+    不在同步收藏时顺手拉正文——那样一页 20 条就是 20 次详情请求，必被 1059 拦截。
+    这里做成独立任务：走 crawler 的节流、命中冷却就整轮等待，逐条如实计数。
+    """
+    limit = (request.limit if request else FAVORITES_FETCH_MAX_PER_RUN)
+    limit = max(1, min(int(limit or FAVORITES_FETCH_MAX_PER_RUN), 500))
+    try:
+        task_id = create_task(
+            "favorites_fetch",
+            f"补采缺失的平台收藏（最多 {limit} 条，群组: {group_id}）",
+            group_id,
+        )
+
+        def run_favorites_fetch_task(task_id: str, group_id: str, limit: int):
+            try:
+                update_task(task_id, "running", "开始补采缺失的平台收藏...")
+
+                def log_callback(message: str):
+                    add_task_log(task_id, message)
+
+                def stop_check() -> bool:
+                    return is_task_stopped(task_id)
+
+                cookie = get_cookie_for_group(group_id)
+                if not cookie:
+                    add_task_log(task_id, "❌ 未找到可用 Cookie，请先在账号管理中配置")
+                    update_task(task_id, "failed", "未找到可用 Cookie")
+                    return
+
+                path_manager = get_db_path_manager()
+                crawler = ZSXQInteractiveCrawler(
+                    cookie, group_id, path_manager.get_topics_db_path(group_id), log_callback
+                )
+                crawler.stop_check_func = stop_check
+
+                db = None
+                try:
+                    db = _open_local_topics_db(str(group_id), readonly=True)
+                    missing = db.list_platform_favorites_missing_local(limit=limit)
+                finally:
+                    if db is not None:
+                        db.close()
+
+                if not missing:
+                    add_task_log(task_id, "✅ 平台收藏里的话题本地都已有正文，无需补采")
+                    complete_crawl_task(task_id, group_id, "无需补采", {"new_topics": 0, "errors": 0})
+                    return
+
+                add_task_log(task_id, f"📋 需补采 {len(missing)} 条（按正常采集节奏逐条拉取）")
+                headers = build_stealth_headers(cookie)
+                ok = failed = skipped = 0
+
+                for index, topic_id in enumerate(missing, 1):
+                    if stop_check():
+                        add_task_log(task_id, "🛑 任务已停止")
+                        break
+                    if rate_limit_guard.should_defer():
+                        remaining = int(rate_limit_guard.wait_seconds())
+                        add_task_log(
+                            task_id, f"⏸ 平台限流冷却中，等待 {remaining} 秒后继续（第 {index}/{len(missing)} 条）"
+                        )
+                        if not rate_limit_guard.sleep_until_ready(should_stop=stop_check):
+                            break
+
+                    crawler.smart_delay()
+                    try:
+                        response = requests.get(
+                            f"https://api.zsxq.com/v2/topics/{topic_id}", headers=headers, timeout=20
+                        )
+                        payload = response.json()
+                    except Exception as exc:
+                        failed += 1
+                        add_task_log(task_id, f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 请求失败: {exc}")
+                        continue
+
+                    if not isinstance(payload, dict) or not payload.get("succeeded"):
+                        code = normalize_error_code(payload.get("code")) if isinstance(payload, dict) else None
+                        if code in TOPIC_GONE_ERROR_CODES:
+                            skipped += 1
+                            add_task_log(
+                                task_id, f"⏭ [{index}/{len(missing)}] 话题 {topic_id} 已删除（code={code}），跳过"
+                            )
+                            continue
+                        if code == 1059:
+                            _note_rate_limit("favorites_fetch")
+                            add_task_log(
+                                task_id,
+                                f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 命中风控，留待下一轮",
+                            )
+                            continue
+                        failed += 1
+                        add_task_log(
+                            task_id, f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 平台返回失败（code={code}）"
+                        )
+                        continue
+
+                    topic = (payload.get("resp_data") or {}).get("topic") or {}
+                    if not topic:
+                        failed += 1
+                        add_task_log(task_id, f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 详情为空")
+                        continue
+
+                    stats = crawler.store_batch_data(
+                        {"succeeded": True, "resp_data": {"topics": [topic]}}
+                    )
+                    if stats.get("errors"):
+                        failed += 1
+                        add_task_log(task_id, f"❌ [{index}/{len(missing)}] 话题 {topic_id} 入库失败（已整体回滚）")
+                    else:
+                        ok += 1
+                        add_task_log(task_id, f"✅ [{index}/{len(missing)}] 话题 {topic_id} 已入库")
+
+                if ok:
+                    trigger_crawl_image_backfill(group_id, source_task_id=task_id, log_callback=log_callback)
+                result = {
+                    "new_topics": ok,
+                    "updated_topics": 0,
+                    "errors": failed,
+                    "skipped": skipped,
+                    "missing_before": len(missing),
+                }
+                complete_crawl_task(task_id, group_id, "缺失收藏补采完成", result)
+            except Exception as e:
+                if not is_task_stopped(task_id):
+                    add_task_log(task_id, f"❌ 补采缺失收藏失败: {str(e)}")
+                    update_task(task_id, "failed", f"补采失败: {str(e)}")
+
+        _spawn_task_worker(task_id, run_favorites_fetch_task, task_id, str(group_id), limit)
+        return {"task_id": task_id, "message": "任务已创建，正在后台补采"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建补采任务失败: {str(e)}")
+
 
 @app.post("/api/groups/{group_id}/favorites/{topic_id}")
 def add_local_favorite(group_id: int, topic_id: int):
@@ -8942,6 +9147,7 @@ _RUNTIME_SETTING_LABELS = {
     "share_request_gate": "探测与采集共用出网闸门",
     "gate_min_interval": "闸门最小间隔（秒）",
     "gate_wait_timeout": "闸门最长等待（秒）",
+    "max_platform_tasks": "同时运行的后台出网任务数",
 }
 
 

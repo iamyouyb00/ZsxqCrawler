@@ -269,8 +269,6 @@
 
 ---
 
----
-
 ## 1.10 平台风控（1059）与出网节奏
 
 1059 是**账号级**风控，不是单次请求失败。历史上它只被图片回填感知（`IMAGE_REFRESH_BLOCK_LIMIT`），
@@ -288,6 +286,10 @@
 - **页面出网要缓存**：`get_group_info`（5 分钟）、`get_group_columns_summary`（10 分钟）走
   `_page_outbound_cache`；缓存只在内存，页面读路径**不写库**（1.43 GB 的库上写事务会被放大成秒级锁）。
 - **1059 永不写 `blob_skip_at`**，只累计失败计数，见 1.2。
+- **同时只跑 N 个后台出网任务**：`backend/outbound_queue.py` + `[runtime] max_platform_tasks`（默认 1）。
+  名额在 `_spawn_task_worker` 里统一取、`finally` 释放；排队期间任务状态是 pending、消息写明在等什么，
+  用户可随时停止。`_OUTBOUND_TASK_TYPES` 是白名单——**不要把 `scheduled_cycle` 放进去**，
+  它自己会再派生子任务，限 1 时父子互等会死锁；导出类不出网也不要放。
 
 ### 1.10.1 「采集完成」不等于「全部入库」
 
@@ -295,9 +297,13 @@
   并置 `partial=True`，状态仍是 completed（不打断既有前端状态机）。
 - `store_batch_data` 遇到 `succeeded=false` 返回 `errors=1` 并打日志；空 `topics`
   仍返回空统计（空页是合法的翻页结束，不能算错）。
+- **收藏只缓存 ID，正文靠补采**：`platform_favorites` 不存正文（同步时逐条拉正文必被 1059）。
+  `GET /api/groups/{id}/favorites/missing` 查缺失，`POST .../fetch-missing` 按采集节奏逐条补；
+  不要在同步收藏的循环里加"顺手拉正文"。
 - 判断是否真的入库，看库里的行数与 `pending`，不看任务状态——见 1.1。
 
 回归：`tests/test_rate_limit_and_partial_failure.py`（8 项）、
+`tests/test_outbound_queue_and_favorites.py`（9 项）、
 `tests/test_topic_import_atomicity.py::test_store_batch_counts_platform_refusal_as_error`。
 
 ---

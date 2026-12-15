@@ -34,7 +34,8 @@ type NumericKey =
   | 'account_detect_failure_ttl'
   | 'user_refresh_cooldown'
   | 'gate_min_interval'
-  | 'gate_wait_timeout';
+  | 'gate_wait_timeout'
+  | 'max_platform_tasks';
 
 const NUMERIC_FIELDS: Array<{ key: NumericKey; label: string; hint: string; step?: number }> = [
   { key: 'ui_revision_active_interval', label: '活跃时指纹间隔（毫秒）', hint: '有任务在跑时多久问一次「数据变了吗」。调小＝进度更跟手；调大＝更省 CPU' },
@@ -48,6 +49,7 @@ const NUMERIC_FIELDS: Array<{ key: NumericKey; label: string; hint: string; step
   { key: 'user_refresh_cooldown', label: '手动同步冷却（秒）', hint: '连点「同步账号信息」时的最小间隔。调大＝防手抖连点；调小＝你能更频繁地手动同步' },
   { key: 'gate_min_interval', label: '闸门最小间隔（秒）', hint: '共用闸门时，两次出网至少隔多久。调大＝更像真人；调大过头，页面探测会明显变慢', step: 0.5 },
   { key: 'gate_wait_timeout', label: '闸门最长等待（秒）', hint: '探测最多为让路等多久，超时直接放行。调大＝更严格排队但页面可能等到超时；调小＝响应快、让路少', step: 0.5 },
+  { key: 'max_platform_tasks', label: '同时运行的后台出网任务数', hint: '采集/下载/图片入库/收藏补采最多几路并行。设为 1＝排队串行，最不容易被平台限流；调大＝同时跑得快，但多路叠加正是 1059 的主要来源', step: 1 },
 ];
 
 export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: RuntimeSettingsDialogProps) {
