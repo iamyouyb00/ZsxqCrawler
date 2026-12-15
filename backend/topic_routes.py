@@ -11,7 +11,10 @@
 未装配就调用会抛 `RuntimeError`，不会静默跑空实现。测试侧 patch 目标要打 **本模块**
 （`backend.topic_routes.X`），打 `backend.main` 只会改别名、内部调用不受影响。
 """
-from . import image_blob_store as image_blob_module, image_routes
+from . import image_blob_store as image_blob_module
+# 话题图片任务状态的真值在 topic_image_state（与 image_routes 同一份 dict）：
+# 读状态不必依赖整个图片域（secure proxy、BLOB 回填都在那边）。
+from .topic_image_state import active_topic_image_jobs
 from .archive_utils import get_output_dir as _get_output_dir
 from .crawl_helpers import (
     _download_markdown_response,
@@ -897,8 +900,9 @@ def get_group_topics(group_id: int, page: int = 1, per_page: int = 20, search: O
             image_status_map = image_blob_module.get_topic_image_status_map(
                 db.conn, [int(row[0]) for row in topics if row[0] is not None]
             )
-        # 话题图片任务状态的真值在 image_routes（同一份 dict），这里只取本群的活动任务。
-        active_topic_jobs = image_routes.active_topic_image_jobs(group_id)
+        # 话题图片任务状态的真值在 topic_image_state（与 image_routes 同一份 dict），
+        # 这里只取本群的活动任务；读状态不必依赖整个图片域。
+        active_topic_jobs = active_topic_image_jobs(group_id)
         for topic in topics:
             # 注意：topic_id 可能超过 JavaScript 的安全整数范围（2^53-1），
             # 如果以数字形式传递到前端会发生精度丢失（例如 82811852151825212 变成 82811852151825220）。

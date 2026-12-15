@@ -511,10 +511,14 @@
    （模块表/路由出处/加端点示例/导出实现位置）、`docs/软件大纲.md`（main.py 职责）、
    `docs/维护手册.md`（常量位置）、`docs/测试手册.md`（用例归属）这四处**最容易漏**，
    第 5 至 14 刀就漏了一整轮，事后才补齐。
-   **已知结构债（未修，别当 bug 重新发现）**：`crawl_routes`/`file_routes`/`group_routes`/
-   `topic_routes` 都 `from .image_routes import active_topic_image_jobs` 只为读话题图片任务状态，
-   形成「路由域反向依赖路由域」。要解耦应把该状态与访问器下沉到独立模块（读的是
-   `_topic_image_jobs` + `current_tasks`，无其它依赖），不要在调用方另建一份 dict。
+   **已知结构债（未修，别当 bug 重新发现）**：~~路由域反依赖 `image_routes`~~ 已解——第十八刀把
+   `_topic_image_jobs`/`_topic_image_locks`/`_topic_image_generations`/`_topic_image_jobs_lock`
+   与 `active_topic_image_jobs()` 下沉到 `backend/topic_image_state.py`，`image_routes` 改为
+   `from .topic_image_state import ...` 拿同一批对象（写入权仍在它），`topic_routes` 直接读新模块。
+   剩下的跨域依赖是**真实能力依赖**，算不上债：`crawl_routes`/`group_routes` 要
+   `trigger_crawl_image_backfill`（采集完自动入库），`file_routes`/`topic_routes` 要
+   `_clear_group_image_cache`/`_topic_image_bytes_resolver`。要彻底解耦只能把这些也下沉，
+   收益不再明显——需要时先评估再动，别为了「零依赖」拆散图片域。
    `main.py` 里 `_resolve_ffmpeg_path()` 自 v1.0.0 起只有 `test_security_hardening.py` 引用
    （视频不下载后已无调用方），删它要连带评估 `electron/main.js` 的 vendored ffmpeg 注入
    与安装包体积，别只删函数。
@@ -530,6 +534,7 @@
 | `backend/group_admin_routes.py` | 群维护域 router（2 条路由 / 3 个对象）：`GET /api/groups/{id}/export`（单群 ZIP，挂 `require_export_license`）、`DELETE /api/groups/{id}`（删本地库 + 目录 + 图片缓存，带组任务互斥与 revision 修订）。注入 4 项：`build_manifest`、`remove_sqlite_file`、`_group_storage_cache` + 锁 |
 | `backend/group_catalog.py` | 群目录域（575 行 / 15 个对象 / **0 条路由** / 零注入）：本地群扫描 `scan_local_groups`（`LOCAL_OUTPUT_DIR`/`LOCAL_SCAN_LIMIT`/`_safe_listdir`/`_collect_numeric_dirs`）、平台群列表 `fetch_groups_from_api` + TTL 缓存/失败负缓存/按 Cookie 分锁、`fetch_home_groups`、`clear_home_groups_cache`、`get_local_group_meta`（读库 + 账号库回填）、`_persist_group_meta_local`、`_load_account_groups_meta_map`；自带 `data_dir` 解析块（`packaged_path.get_data_dir()`）。`_group_storage_cache` 与 `_invalidate_group_storage_cache` **故意留在 main**（按对象身份注入） |
 | `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
+| `backend/topic_image_state.py` | 话题级图片任务状态（唯一一份）：`_topic_image_jobs`/`_topic_image_locks`/`_topic_image_generations`/`_topic_image_jobs_lock` + 只读访问器 `active_topic_image_jobs(group_id)`。**写入权仍在 `image_routes`**（`set_topic_image_save`/关闭删除/代数递增），本模块只放状态与读接口，任何模块不得另建 dict |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
 | `backend/zsxq_retry.py` | 1059 全局重试策略：`GLOBAL_API_MAX_RETRIES`、`retry_wait_seconds`、`should_retry_api_code` |

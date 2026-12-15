@@ -75,10 +75,15 @@ TRANSIENT_HTTP_STATUS = frozenset({408, 425, 429})
 
 
 # 话题级图片保存：按 (群组, 话题) 防重，并与关闭删除共用锁。
-_topic_image_jobs_lock = threading.RLock()
-_topic_image_jobs: Dict[Tuple[str, int], str] = {}
-_topic_image_locks: Dict[Tuple[str, int], threading.Lock] = {}
-_topic_image_generations: Dict[Tuple[str, int], int] = {}
+# 容器与只读访问器已下沉到 topic_image_state（多个路由域要读，避免路由域反依赖），
+# 这里 import 的是**同一批对象**，写入权仍在本模块。
+from .topic_image_state import (  # noqa: E402  # 与下方 _DEPS/configure 同属装配段
+    _topic_image_generations,
+    _topic_image_jobs,
+    _topic_image_jobs_lock,
+    _topic_image_locks,
+    active_topic_image_jobs,  # noqa: F401  # 对外兼容面：main/测试仍可能从本模块取
+)
 
 
 # 图片入库任务防重：每个群组同时最多一个，避免采集频繁触发时堆叠线程
@@ -106,24 +111,6 @@ def fetch_home_groups(*args: Any, **kwargs: Any):
 
 def get_local_group_meta(*args: Any, **kwargs: Any):
     return _require("get_local_group_meta")(*args, **kwargs)
-
-
-def active_topic_image_jobs(group_id: Any) -> Dict[int, str]:
-    """该群当前仍在跑（pending/running/paused/stopping）的话题级图片任务。
-
-    main 的群话题列表用它给每个话题打「保存中」标记；读的是本模块唯一那份
-    `_topic_image_jobs`，与 `set_topic_image_save` 写入的是同一个 dict。
-    """
-    prefix = str(group_id)
-    active: Dict[int, str] = {}
-    with _topic_image_jobs_lock:
-        for (job_group, topic_id), task_id in _topic_image_jobs.items():
-            if job_group != prefix:
-                continue
-            task = current_tasks.get(task_id) or {}
-            if task.get("status") in {"pending", "running", "paused", "stopping"}:
-                active[topic_id] = task_id
-    return active
 
 
 def _topic_image_downloader(group_id: str):
