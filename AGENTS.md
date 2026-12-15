@@ -212,6 +212,10 @@
   （否则概览页会被排过 12s 超时）；等待有上限，超时**降级放行**不报错；用户手动同步（`via_user=True`）不过闸门。
   采集侧登记在 `CrawlPacer.next_delay()`，探测侧登记/等待在 `fetch_groups_from_api(via_user=)`。
   默认关闭（`share_request_gate=false`）。回归 `tests/test_runtime_settings.py`（7 项）。
+- **启动补跑必须落盘去重**：`schedule_manager` 的 `_fired_sessions`（「该时段实例已补跑过」）要写进
+  `schedule_history.json`（键 `fired_sessions`，`prune_session_keys()` 只留今天/昨天/明天）。只放内存的话
+  每次重启都会把当天跑完的时段再补一遍：实测 3 分钟重启两次 → 同一 08:00-09:00 补采两次，附带两次平台
+  `1059`。回归 `tests/test_schedule_catch_up.py::test_catch_up_not_repeated_after_restart`。
 
 ---
 

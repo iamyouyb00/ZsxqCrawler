@@ -49,6 +49,18 @@ def _run(manager, monkeypatch, now):
     asyncio.run(manager._evaluate_once())
 
 
+def _freeze(monkeypatch, now):
+    """把模块内 datetime 固定住（构造调度器时也要冻结，否则时段键会被跨天裁剪）。"""
+    real_datetime = schedule_manager.datetime
+
+    class _Frozen(real_datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now
+
+    monkeypatch.setattr(schedule_manager, "datetime", _Frozen)
+
+
 def test_missed_window_is_caught_up_when_app_starts_late(data_dir, monkeypatch):
     """21:02 启动、窗口是 08:00-09:00 与 15:00-17:00：应补跑当天错过的全部时段。"""
     fired = []
@@ -150,6 +162,49 @@ def test_catch_up_flag_is_persisted_in_toml(data_dir):
 
     loaded = schedule_manager.load_schedule_settings()
     assert loaded.catch_up_missed_windows is False
+
+def test_catch_up_not_repeated_after_restart(data_dir, monkeypatch):
+    """补跑过的时段实例必须落盘：重启后不能再补一次。
+
+    回归的是实测故障：3 分钟内重启两次，同一个 08:00-09:00 被补采两次，
+    每次都打一组平台请求，附带两次 1059。
+    """
+    settings = _settings([("08:00", "09:00")])
+    now = datetime(2026, 11, 29, 21, 2)
+    _freeze(monkeypatch, now)
+
+    fired = []
+    manager = ScheduleManager(trigger=lambda s, key, session_key="": fired.append(key) or "")
+    manager._settings = settings
+    manager._random_delay = lambda: timedelta(0)
+    asyncio.run(manager._evaluate_once())
+    assert fired == ["08:00-09:00"]
+
+    # 模拟进程重启：重新构造调度器，历史从磁盘读回
+    restarted = []
+    manager2 = ScheduleManager(trigger=lambda s, key, session_key="": restarted.append(key) or "")
+    manager2._settings = settings
+    manager2._random_delay = lambda: timedelta(0)
+    asyncio.run(manager2._evaluate_once())
+
+    assert restarted == [], "重启后又重复补跑了已执行的时段"
+    history = schedule_manager.load_run_history()
+    assert "08:00-09:00@2026-11-29" in (history.get("fired_sessions") or [])
+
+
+def test_fired_session_keys_are_pruned_by_date(data_dir):
+    """时段实例键只保留今天/昨天/明天，日期与无法解析的旧键都要被裁掉。"""
+    kept = schedule_manager.prune_session_keys(
+        {
+            "08:00-09:00@2026-11-29",
+            "08:00-09:00@2026-11-28",
+            "08:00-09:00@2026-11-20",
+            "bad-key-without-date",
+        },
+        datetime(2026, 11, 29, 21, 2),
+    )
+    assert kept == {"08:00-09:00@2026-11-29", "08:00-09:00@2026-11-28"}
+
 
 def test_window_ended_while_busy_is_caught_up_after_task_finishes(data_dir, monkeypatch):
     """窗口内一直被活跃任务占用、到点结束也没跑成：任务释放后应继续补跑，而不是等重启。"""

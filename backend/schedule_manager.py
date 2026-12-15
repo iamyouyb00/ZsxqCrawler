@@ -159,6 +159,27 @@ def get_run_history_path() -> str:
     return os.path.join(get_data_dir(), "schedule_runs.json")
 
 
+def prune_session_keys(keys: Any, now: Optional[datetime] = None) -> set:
+    """只保留今天/昨天/明天的时段实例键（形如 ``08:00-09:00@2026-12-15``）。
+
+    时段实例键带日期，跨天后旧实例自动失效；这里做裁剪，避免记录文件无限增长。
+    无法解析日期的键按过期处理。
+    """
+    reference = (now or datetime.now()).date()
+    keep_days = {
+        (reference - timedelta(days=1)).isoformat(),
+        reference.isoformat(),
+        (reference + timedelta(days=1)).isoformat(),
+    }
+    kept: set = set()
+    for item in keys or []:
+        key = str(item)
+        _label, _sep, day = key.rpartition("@")
+        if day in keep_days:
+            kept.add(key)
+    return kept
+
+
 def load_run_history() -> Dict[str, Any]:
     """读取采集次数与日志；文件不存在或损坏时返回空结构。"""
     path = get_run_history_path()
@@ -338,8 +359,10 @@ class ScheduleManager:
         self._stop_event: Optional[Any] = None
         self._next_run_by_window: Dict[str, datetime] = {}
         self._active_session_key: Optional[str] = None
-        # 本次进程内已经触发过的时段实例（含启动补跑），用于避免重复补跑
-        self._fired_sessions: set = set()
+        # 本次进程内已经触发过的时段实例（含启动补跑），用于避免重复补跑。
+        # 必须从历史恢复：否则每次重启都会把当天已跑完的时段再补一遍
+        # （实测重启两次 → 同一 08:00-09:00 被重复采集两次，附带两次平台 1059）。
+        self._fired_sessions: set = prune_session_keys(history.get("fired_sessions"))
         # 已记录过“跳过”的时段实例，避免短间隔重试时刷屏采集日志
         self._skip_logged_sessions: set = set()
         self._runs_date = datetime.now().date()
@@ -578,7 +601,7 @@ class ScheduleManager:
                 self._runs_date = now.date()
                 self._status.runs_today = 0
                 self._status.logs = prune_expired_logs(self._status.logs, now)
-                # 清理过期的跳过标记（跨午夜时段可能归属昨日，故保留今明两日）
+                # 清理过期的时段实例标记（跨午夜时段可能归属昨日，故保留今明两日）
                 keep_days = {(now.date() - timedelta(days=1)).isoformat(), now.date().isoformat(), (now.date() + timedelta(days=1)).isoformat()}
                 self._skipped_sessions = {
                     item for item in self._skipped_sessions
@@ -588,10 +611,7 @@ class ScheduleManager:
                     item for item in self._skip_logged_sessions
                     if any(item.endswith(f"@{day}") for day in keep_days)
                 }
-                self._fired_sessions = {
-                    item for item in self._fired_sessions
-                    if any(item.endswith(f"@{day}") for day in keep_days)
-                }
+                self._fired_sessions = prune_session_keys(self._fired_sessions, now)
                 # 跨天后重新允许一次补跑，覆盖“应用连续运行但某时段整天未触发”
                 self._catch_up_done = False
                 self._catch_up_next_at = None
@@ -882,6 +902,7 @@ class ScheduleManager:
                     "runs_total": self._status.runs_total,
                     "logs": [log.to_dict() for log in self._status.logs],
                     "skipped_sessions": sorted(self._skipped_sessions),
+                    "fired_sessions": sorted(self._fired_sessions),
                 }
             )
         except Exception as exc:
