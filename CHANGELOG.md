@@ -22,6 +22,7 @@
 - 清理本地构建噪声：根目录 4 个 `build-*.log`、`.acl-reports/`、`.mypy_cache/`、`.ruff_cache/`、`.pytest_cache/`、PyInstaller 中间目录 `build/`、`dist/install-result.txt` 与各处 `__pycache__`。`dist/`（安装包）、`.offline/`（离线缓存）、`output/`（运行数据）与根目录 `config.toml`/`accounts.json`/`licenses.db`/`schedule*` **不动**——前两者重建成本高，后两者是开发模式下的真实运行数据
 
 ### 修复
+- CI mypy 只多 1 条：CI 是 Python 3.12 + `pip install -e .`（解析到 requests 2.34.2，该版本自带 `py.typed`），本地 `.venv` 是 3.13 + requests 2.32.4（无类型标注）。`backend/zsxq_interactive_crawler.py` 的 `params = {'sort': 'asc', 'count': count, ...}` 被推断为 `dict[str, object]`，在 2.34 下传给 `Session.get(params=...)` 判 `arg-type`，于是 CI 149 / 本地 148。给 `params` 显式标注 `Dict[str, Any]` 后两边均为 148（基线 148 不变）。复现 CI 环境的命令写进 `AGENTS.md` 第 2 节第 3 条，避免下次再从「多 1 条」开始猜
 - CI 从引入起 11 次全红，根因两条，都在「干净检出」才暴露：
   ① `--basetemp=.pytest_tmp/base` 的父目录不存在——pytest 只做 `basetemp.mkdir(mode=0o700)`、不带 `parents`，本机有历史目录所以一直没暴露，CI 上 217 个用例卡在 setup 报 `FileNotFoundError [WinError 3]`；`tests/conftest.py` 现在在 collection 阶段先建出 `.pytest_tmp`。
   ② `test_env_isolation.py` 对系统 Python 硬断言 `site.ENABLE_USER_SITE is False`，而 CI 用的是 hosted toolcache 解释器，必然为 True；改为非 venv 环境跳过，同时 CI 改在 `.venv-ci` 里跑用例，让这条隔离守卫在 CI 上仍然真实生效。

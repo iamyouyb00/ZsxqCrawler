@@ -373,7 +373,9 @@ class ZSXQInteractiveCrawler:
             try:
                 # 构建评论API URL
                 url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments"
-                params = {
+                # 显式标注：requests>=2.34 自带 py.typed，dict[str, object] 会与
+                # Session.get 的 params 类型（str|bytes|int|float|Iterable|None）冲突。
+                params: Dict[str, Any] = {
                     'sort': 'asc',
                     'count': count,
                     'with_sticky': 'true'

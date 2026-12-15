@@ -349,6 +349,14 @@
    `FileNotFoundError [WinError 3]`，`tests/conftest.py` 的 `_ensure_basetemp_parent()`
    就是兜这个，别删。看不 CI 日志（无 token）时，pytest 步骤会把末尾 40 行写成 Check 注解，
    用 `.../check-runs/<job_id>/annotations` 就能读到失败断言。
+   CI 的目标解释器是 **Python 3.12**（`env.PYTHON_VERSION`），本地 `.venv` 常是 3.13，
+   两边 `pip install -e .` 解析到的依赖版本不同，mypy 条数可能差 1 条：requests 2.34+
+   自带 `py.typed`，`params=dict[str, object]` 会被判 `arg-type`；2.32 无类型标注则不报。
+   实测（`782be73`）本地 3.13 报 148、CI 3.12 报 149，唯一差异是
+   `zsxq_interactive_crawler.py` 的 `Session.get(params=...)`。复现：
+   `"C:\Program Files\Python312\python.exe" -m venv .venv-ci-local` → `pip install -e .`
+   → `pip install mypy==2.4.1` → `scripts/static_check.py --only mypy --mypy`。
+   遇到「CI 只多 1 条」先查依赖版本差异，不要动基线数字。
 4. **mypy 基线是棘轮**：`scripts/static_check.py` 的 `MYPY_BASELINE_ERRORS` 只允许下调；
    新增类型错误要在当轮改掉，不能直接调高数字。
 5. **真实链路验证优先于单测**：图片链路的通过标准是真实库里 `pending` 下降，
