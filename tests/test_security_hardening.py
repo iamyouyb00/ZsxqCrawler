@@ -13,6 +13,8 @@ import pytest
 from fastapi import HTTPException
 from starlette.requests import Request
 
+from backend import columns_routes  # 专栏域与通用出网工具都已搬出 main，patch 必须打实现模块
+from backend import crawl_helpers
 from backend import image_cache_manager
 from backend import task_runtime  # 任务租约释放的实现已搬到 task_runtime
 from backend.zsxq_file_downloader import ZSXQFileDownloader
@@ -278,7 +280,7 @@ def test_sse_resume_uses_last_event_id_and_cleans_connection(backend_main, monke
 
 
 def test_article_fetch_rejects_private_dns_and_strips_credentials(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main.socket, "getaddrinfo", Mock(return_value=[
+    monkeypatch.setattr(crawl_helpers.socket, "getaddrinfo", Mock(return_value=[
         (2, 1, 6, "", ("127.0.0.1", 443)),
     ]))
     get = Mock()
@@ -313,7 +315,7 @@ def test_column_file_mismatch_removes_part_and_preserves_final(backend_main, tmp
     response = Mock()
     response.iter_content.return_value = [b"bad"]
     with pytest.raises(IOError):
-        backend_main._write_column_file_part(response, str(part), 10, None)
+        columns_routes._write_column_file_part(response, str(part), 10, None)
     assert not part.exists()
     assert target.read_bytes() == b"original"
 
@@ -322,9 +324,10 @@ def test_column_file_stop_check_prevents_partial_write(backend_main, tmp_path, m
     part = tmp_path / "column.bin.part"
     response = Mock()
     response.iter_content.return_value = [b"partial"]
-    monkeypatch.setattr(backend_main, "is_task_stopped", lambda _task_id: True)
+    # 专栏域已搬到 columns_routes，停止判断也从该模块的全局取。
+    monkeypatch.setattr(columns_routes, "is_task_stopped", lambda _task_id: True)
     with pytest.raises(RuntimeError, match="停止"):
-        backend_main._write_column_file_part(response, str(part), 7, "stopped-task")
+        columns_routes._write_column_file_part(response, str(part), 7, "stopped-task")
     assert not part.exists()
 
 
@@ -402,7 +405,7 @@ def test_export_start_failure_rolls_back_reservation(backend_main, monkeypatch):
 
 
 def test_public_download_redirect_strips_cookies_cross_origin(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main.socket, "getaddrinfo", Mock(return_value=[
+    monkeypatch.setattr(crawl_helpers.socket, "getaddrinfo", Mock(return_value=[
         (2, 1, 6, "", ("93.184.216.34", 443)),
     ]))
     redirect = Mock(status_code=302, headers={"Location": "https://cdn.example/file.bin"})
@@ -413,8 +416,8 @@ def test_public_download_redirect_strips_cookies_cross_origin(backend_main, monk
         calls.append((url, dict(headers or {}), kwargs))
         return redirect if len(calls) == 1 else final
 
-    monkeypatch.setattr(backend_main, "async_requests_get", fake_get)
-    result = asyncio.run(backend_main._async_get_public_https(
+    monkeypatch.setattr(crawl_helpers, "async_requests_get", fake_get)
+    result = asyncio.run(crawl_helpers._async_get_public_https(
         "https://files.example/file.bin", {"Cookie": "secret", "Authorization": "token", "Accept": "*/*"},
     ))
     assert result is final
@@ -426,15 +429,15 @@ def test_public_download_redirect_strips_cookies_cross_origin(backend_main, monk
 
 
 def test_public_download_redirect_rejects_private_target(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main.socket, "getaddrinfo", Mock(side_effect=[
+    monkeypatch.setattr(crawl_helpers.socket, "getaddrinfo", Mock(side_effect=[
         [(2, 1, 6, "", ("93.184.216.34", 443))],
         [(2, 1, 6, "", ("127.0.0.1", 443))],
     ]))
     redirect = Mock(status_code=302, headers={"Location": "https://localhost/private"})
     get = AsyncMock(return_value=redirect)
-    monkeypatch.setattr(backend_main, "async_requests_get", get)
+    monkeypatch.setattr(crawl_helpers, "async_requests_get", get)
     with pytest.raises(ValueError, match="非公网"):
-        asyncio.run(backend_main._async_get_public_https("https://files.example/file.bin"))
+        asyncio.run(crawl_helpers._async_get_public_https("https://files.example/file.bin"))
     assert get.await_count == 1
     redirect.close.assert_called_once()
 
