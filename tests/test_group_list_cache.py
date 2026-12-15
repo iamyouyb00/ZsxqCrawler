@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from backend import crawl_routes
 from backend import image_routes
 from backend import topic_routes
 
@@ -42,10 +43,10 @@ def test_local_group_scan_is_cached_within_ttl(backend_main, monkeypatch):
         return {1}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
-    backend_main.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
-    backend_main.get_cached_local_group_ids(force_refresh=True)
-    backend_main.get_cached_local_group_ids()
-    backend_main.get_cached_local_group_ids()
+    crawl_routes.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
+    crawl_routes.get_cached_local_group_ids(force_refresh=True)
+    crawl_routes.get_cached_local_group_ids()
+    crawl_routes.get_cached_local_group_ids()
     assert len(calls) == 1
 
 
@@ -59,10 +60,10 @@ def test_local_group_scan_refreshes_after_ttl(backend_main, monkeypatch):
         return {1}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
-    backend_main.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
-    backend_main.get_cached_local_group_ids(force_refresh=True)
+    crawl_routes.LOCAL_GROUPS_CACHE_TTL_SECONDS = 60
+    crawl_routes.get_cached_local_group_ids(force_refresh=True)
     backend_main._local_groups_cache["scanned_at"] = time.time() - 120
-    backend_main.get_cached_local_group_ids()
+    crawl_routes.get_cached_local_group_ids()
     assert len(calls) == 2
 
 
@@ -73,7 +74,7 @@ def test_cached_ids_cannot_be_mutated_by_caller(backend_main, monkeypatch):
         return {1, 2}
 
     monkeypatch.setattr(backend_main, "scan_local_groups", fake_scan)
-    ids = backend_main.get_cached_local_group_ids(force_refresh=True)
+    ids = crawl_routes.get_cached_local_group_ids(force_refresh=True)
     ids.clear()
     assert backend_main._local_groups_cache["ids"] == {1, 2}
 
@@ -85,19 +86,22 @@ def test_storage_sizes_cached_until_invalidated(backend_main, monkeypatch):
         walks.append(group_id)
         return 1024
 
-    monkeypatch.setattr(backend_main, "_get_group_storage_size", fake_size)
-    monkeypatch.setattr(backend_main, "_group_storage_cache", {"built_at": 0.0, "sizes": {}})
-    backend_main.GROUP_STORAGE_CACHE_TTL_SECONDS = 60
+    monkeypatch.setattr(crawl_routes, "_get_group_storage_size", fake_size)
+    # 第十二刀后缓存 dict 在两模块间共享同一身份：同一个对象挂两边，失效才互相可见。
+    fresh_cache = {"built_at": 0.0, "sizes": {}}
+    monkeypatch.setattr(backend_main, "_group_storage_cache", fresh_cache)
+    monkeypatch.setattr(crawl_routes, "_group_storage_cache", fresh_cache)
+    crawl_routes.GROUP_STORAGE_CACHE_TTL_SECONDS = 60
 
-    first = backend_main._group_storage_sizes_for({1001, 1002})
-    second = backend_main._group_storage_sizes_for({1001, 1002})
+    first = crawl_routes._group_storage_sizes_for({1001, 1002})
+    second = crawl_routes._group_storage_sizes_for({1001, 1002})
     assert first == {1001: 1024, 1002: 1024}
     assert second == first
     # 第二次命中缓存，不再遍历目录
     assert sorted(walks) == ["1001", "1002"]
 
     backend_main._invalidate_group_storage_cache()
-    backend_main._group_storage_sizes_for({1001, 1002})
+    crawl_routes._group_storage_sizes_for({1001, 1002})
     assert len(walks) == 4
 
 
@@ -106,7 +110,9 @@ def test_async_group_routes_are_not_coroutines(backend_main):
     for name in ("get_groups", "get_group_topics", "get_image_blob", "get_image_blob_stats", "get_local_image"):
         # 图片读取类路由在 image_routes（第八刀），话题分页在 topic_routes（第九刀），按归属模块取 handler。
         module = topic_routes if hasattr(topic_routes, name) else (
-            image_routes if hasattr(image_routes, name) else backend_main
+            image_routes if hasattr(image_routes, name) else (
+                crawl_routes if hasattr(crawl_routes, name) else backend_main
+            )
         )
         handler = getattr(module, name)
         assert not asyncio.iscoroutinefunction(handler), f"{name} still async"

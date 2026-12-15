@@ -8,6 +8,7 @@ Cookie 失效时首屏要等 N 次 1~10s 的网络往返（冷启动曾达 3.8s�
 2. 多账号探测并发执行，耗时接近单个账号而非累加。
 """
 
+from backend import crawl_routes
 import importlib
 import os
 import time
@@ -62,7 +63,7 @@ def test_home_and_detection_share_one_fetch(backend_main, monkeypatch):
     monkeypatch.setattr(crawler_registry, "log_warning", lambda msg, **kw: None)
 
     backend_main.fetch_home_groups("cookie-1")
-    backend_main.build_account_group_detection()
+    crawl_routes.build_account_group_detection()
     backend_main.fetch_home_groups("cookie-1")
 
     assert calls == ["cookie-1"]
@@ -146,7 +147,7 @@ def test_multiple_accounts_are_probed_concurrently(backend_main, monkeypatch):
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 
     started = time.time()
-    mapping = backend_main.build_account_group_detection(force_refresh=True)
+    mapping = crawl_routes.build_account_group_detection(force_refresh=True)
     elapsed = time.time() - started
 
     assert set(mapping) == {"1", "2"}
@@ -166,6 +167,6 @@ def test_group_ownership_follows_account_order(backend_main, monkeypatch):
     monkeypatch.setattr(crawler_registry, "_get_all_account_sources", lambda: accounts)
     monkeypatch.setattr(backend_main, "log_warning", lambda msg, **kw: None)
 
-    mapping = backend_main.build_account_group_detection(force_refresh=True)
+    mapping = crawl_routes.build_account_group_detection(force_refresh=True)
 
     assert mapping["777"]["id"] == "acc_first"

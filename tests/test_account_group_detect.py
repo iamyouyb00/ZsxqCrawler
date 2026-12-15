@@ -6,6 +6,7 @@ import os
 import pytest
 import requests
 from backend import crawler_registry  # noqa: E402
+from backend import crawl_routes  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -119,7 +120,7 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
     warnings = []
     monkeypatch.setattr(crawler_registry, "log_warning", lambda msg, **kw: warnings.append(msg))
 
-    mapping = backend_main.build_account_group_detection(force_refresh=True)
+    mapping = crawler_registry.build_account_group_detection(force_refresh=True)
 
     # 可用账号的群被匹配到
     assert "999" in mapping
@@ -135,37 +136,37 @@ def test_failed_account_is_logged_and_excluded_from_fallback(backend_main, monke
         lambda: type("M", (), {"get_accounts": lambda self, mask_cookie=False: accounts})(),
     )
     # 重新标记失效账号
-    backend_main.build_account_group_detection(force_refresh=True)
+    crawler_registry.build_account_group_detection(force_refresh=True)
     assert crawler_registry._fallback_cookie_from_accounts() == "new-cookie"
 
 
 def test_failure_log_is_deduplicated(backend_main):
     """同一失败原因只记一次日志，避免首页刷新反复刷屏。"""
     calls = []
-    backend_main._account_groups_failure_state["reason"] = ""
+    crawl_routes._account_groups_failure_state["reason"] = ""
     log = lambda msg, **kw: calls.append(msg)  # noqa: E731
 
-    original = backend_main.log_warning
-    backend_main.log_warning = log
+    original = crawl_routes.log_warning
+    crawl_routes.log_warning = log
     try:
         reason = "获取群组列表失败: API返回失败: code=401, Unauthorized"
-        backend_main._report_account_groups_failure(reason)
-        backend_main._report_account_groups_failure(reason)
-        backend_main._report_account_groups_failure(reason)
+        crawl_routes._report_account_groups_failure(reason)
+        crawl_routes._report_account_groups_failure(reason)
+        crawl_routes._report_account_groups_failure(reason)
         assert len(calls) == 1
         assert "Cookie 已失效" in calls[0]
 
         # 原因变化时重新记录
-        backend_main._report_account_groups_failure("网络请求失败: timeout")
+        crawl_routes._report_account_groups_failure("网络请求失败: timeout")
         assert len(calls) == 2
         assert "Cookie 已失效" not in calls[1]
     finally:
-        backend_main.log_warning = original
-        backend_main._account_groups_failure_state["reason"] = ""
+        crawl_routes.log_warning = original
+        crawl_routes._account_groups_failure_state["reason"] = ""
 
 
 def test_failure_state_resets_after_success(backend_main):
-    backend_main._account_groups_failure_state["reason"] = "旧原因"
+    crawl_routes._account_groups_failure_state["reason"] = "旧原因"
     # 成功路径会清空原因，使后续同样的失败能重新记录
-    backend_main._account_groups_failure_state["reason"] = ""
-    assert backend_main._account_groups_failure_state["reason"] == ""
+    crawl_routes._account_groups_failure_state["reason"] = ""
+    assert crawl_routes._account_groups_failure_state["reason"] == ""

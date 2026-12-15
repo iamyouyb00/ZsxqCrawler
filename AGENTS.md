@@ -409,7 +409,16 @@
    只注入 1 项 `remove_sqlite_file`——它与「删除群」「清空话题库」共用同一份清理逻辑）、
    账号域（`account_routes` 9 条路由 + 12 个对象：账号增删查、群-账号绑定、账号 self 读取与刷新；
    **零注入**——账号库/账号信息库/Cookie 解析/账号探测/错误码归一/1059 冷却全是独立模块，
-   所以本模块没有 `configure()`，也就没有「忘装配」的风险）。
+   所以本模块没有 `configure()`，也就没有「忘装配」的风险）、
+   采集/群列表域（`crawl_routes` 7 条路由 + 19 个对象：历史/全量/增量/按时间范围采集、
+   `GET /api/groups`、`refresh_local_groups`、群体积统计，含 `run_crawl_historical_task`/
+   `run_crawl_time_range_task`/`get_groups`，注入 7 项）。
+   **共享缓存必须按对象身份注入**：`_group_storage_cache` 与 `_group_storage_cache_lock`
+   留在 main（`_invalidate_group_storage_cache()` 原地清空它），`crawl_routes` 拿到的是**同一个
+   dict 对象**，不是副本——各持一份会出现「清了一边、另一边仍命中旧值」。测试里若要替换这份缓存，
+   必须把新 dict 同时挂到 `main` 与 `crawl_routes` 两个模块上，否则身份断裂、失效不生效
+   （`tests/test_group_list_cache.py::test_storage_sizes_cached_until_invalidated` 就是这么写的）。
+   目录扫描 TTL / 群体积 TTL 两个常量随域搬进 `crawl_routes`（含 `os.environ` 覆盖，语义不变）。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -485,6 +494,7 @@
 | `backend/topic_routes.py` | 话题域 router + 实现（15 条路由 / 20 个对象）：话题列表 `GET /api/topics`、详情、`export-md`、`export-pdf`+`export-pdf-task`+`/api/pdf-exports/{id}/download`、`refresh`、`fetch-comments`、`DELETE` 单帖、`fetch-single`、标签两条、`GET/DELETE /api/groups/{id}/topics`、`POST /api/topics/clear/{id}`；含 `_build_export_document`/`_fetch_article_markdown`/`_resolve_pdf_topic_ids`/`run_pdf_export_task`/`TopicsPdfExportRequest`；注入 2 项 `download_topic_archive_response`、`remove_sqlite_file`（晚绑定 lambda） |
 | `backend/file_routes.py` | 文件域 router + 实现（8 条路由 / 11 个对象）：`POST /api/files/collect`、`download`、`download-single`，`GET /api/files/status`、`check-local`、`stats/{group_id}`、`GET /api/files/{group_id}`、`POST /api/files/clear/{group_id}`；含 `FileDownloadRequest`、`run_file_download_task`、`run_single_file_download_task_with_info`；注入 1 项 `remove_sqlite_file`（与删除群/清空话题库共用，晚绑定 lambda）；下载并发闸 `file_downloader_instances` 仍取自 `runtime_state`，模块内不复制状态 |
 | `backend/account_routes.py` | 账号域 router + 实现（9 条路由 / 12 个对象）：`/api/accounts` 增删查、`assign-account`、`GET /api/groups/{id}/account`、`/api/accounts/{id}/self` 与 `self/refresh`、`/api/groups/{id}/self` 与 `self/refresh`；含 `AccountCreateRequest`/`AssignGroupAccountRequest`/`_fetch_and_store_account_self`；**零注入**（依赖全在 `crawler_registry`/`accounts_sql_manager`/`account_info_db`），无 `configure()` |
+| `backend/crawl_routes.py` | 采集/群列表域 router + 实现（7 条路由 / 19 个对象）：`POST /api/crawl/{historical,all,incremental,latest-until-complete,range}/{group_id}`、`GET /api/groups`、`POST /api/local-groups/refresh`；含 `run_crawl_historical_task`/`run_crawl_time_range_task`/`get_groups`/`_group_storage_sizes_for`/两个 TTL 常量；注入 7 项（`_group_storage_cache` 与锁**按对象身份**、`_persist_group_meta_local`、`capture_topic_time_baseline`、`fetch_home_groups`、`get_local_group_meta`、`scan_local_groups`，函数类走晚绑定 lambda） |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
 | `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |

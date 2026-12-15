@@ -9,6 +9,7 @@ Cookie 失效时一次探测要 1~10s，点进社群就整页空白「请稍候�
 3. 完整模式仍然包含网络群，行为不变。
 """
 
+from backend import crawl_routes
 import importlib
 import os
 
@@ -43,19 +44,19 @@ def _forbid_network(backend_main, monkeypatch, calls):
         raise AssertionError("本地优先路径不应发起网络请求")
 
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
-    monkeypatch.setattr(backend_main, "build_account_group_detection", lambda **kw: calls.append("detect") or {})
+    monkeypatch.setattr(crawl_routes, "build_account_group_detection", lambda **kw: calls.append("detect") or {})
 
 
 def test_local_only_groups_never_hit_network(backend_main, monkeypatch):
     calls = []
     _forbid_network(backend_main, monkeypatch, calls)
-    monkeypatch.setattr(backend_main, "get_cached_local_group_ids", lambda force_refresh=False: {111})
+    monkeypatch.setattr(crawl_routes, "get_cached_local_group_ids", lambda force_refresh=False: {111})
     monkeypatch.setattr(backend_main, "get_local_group_meta", lambda gid: {
         "group_id": gid, "name": f"本地群-{gid}", "type": "local", "source": "local",
     })
-    monkeypatch.setattr(backend_main, "_group_storage_sizes_for", lambda ids, allow_walk=True: {})
+    monkeypatch.setattr(crawl_routes, "_group_storage_sizes_for", lambda ids, allow_walk=True: {})
 
-    result = backend_main.get_groups(include_remote=False)
+    result = crawl_routes.get_groups(include_remote=False)
 
     assert calls == []
     assert result["local_only"] is True
@@ -72,11 +73,11 @@ def test_local_only_skips_storage_walk(backend_main, monkeypatch):
         return {int(gid): 0 for gid in local_ids}
 
     _forbid_network(backend_main, monkeypatch, [])
-    monkeypatch.setattr(backend_main, "get_cached_local_group_ids", lambda force_refresh=False: {222})
+    monkeypatch.setattr(crawl_routes, "get_cached_local_group_ids", lambda force_refresh=False: {222})
     monkeypatch.setattr(backend_main, "get_local_group_meta", lambda gid: {"group_id": gid, "name": "x", "source": "local"})
-    monkeypatch.setattr(backend_main, "_group_storage_sizes_for", fake_sizes)
+    monkeypatch.setattr(crawl_routes, "_group_storage_sizes_for", fake_sizes)
 
-    backend_main.get_groups(include_remote=False)
+    crawl_routes.get_groups(include_remote=False)
 
     assert seen["allow_walk"] is False
 
@@ -91,13 +92,13 @@ def test_full_mode_still_merges_remote_groups(backend_main, monkeypatch):
 
     backend_main.clear_home_groups_cache()
     monkeypatch.setattr(backend_main, "fetch_groups_from_api", fake_fetch)
-    monkeypatch.setattr(backend_main, "build_account_group_detection", lambda **kw: {})
-    monkeypatch.setattr(backend_main, "get_primary_cookie", lambda: "cookie-1")
-    monkeypatch.setattr(backend_main, "get_cached_local_group_ids", lambda force_refresh=False: {333})
-    monkeypatch.setattr(backend_main, "_group_storage_sizes_for", lambda ids, allow_walk=True: {})
-    monkeypatch.setattr(backend_main, "_persist_group_meta_local", lambda gid, info: None)
+    monkeypatch.setattr(crawl_routes, "build_account_group_detection", lambda **kw: {})
+    monkeypatch.setattr(crawl_routes, "get_primary_cookie", lambda: "cookie-1")
+    monkeypatch.setattr(crawl_routes, "get_cached_local_group_ids", lambda force_refresh=False: {333})
+    monkeypatch.setattr(crawl_routes, "_group_storage_sizes_for", lambda ids, allow_walk=True: {})
+    monkeypatch.setattr(crawl_routes, "_persist_group_meta_local", lambda gid, info: None)
 
-    result = backend_main.get_groups()
+    result = crawl_routes.get_groups()
 
     assert calls == ["cookie-1"]
     assert result["local_only"] is False

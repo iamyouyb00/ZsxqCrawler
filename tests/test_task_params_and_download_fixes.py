@@ -10,6 +10,7 @@ P2-5 前端不再用真值判断丢参数（在 frontend 测试中覆盖）
 P2-6 非法时间格式直接拒绝，而不是静默退化成默认区间
 """
 
+from backend import crawl_routes
 import importlib
 import os
 import sqlite3
@@ -296,14 +297,14 @@ def test_invalid_time_format_is_rejected(backend_main):
     from pydantic import ValidationError
 
     with pytest.raises(ValidationError):
-        backend_main.CrawlTimeRangeRequest(startTime="2026/11/01 8点")
+        crawl_routes.CrawlTimeRangeRequest(startTime="2026/11/01 8点")
 
 
 def test_valid_time_formats_accepted(backend_main):
     for value in ("2026-11-01", "2026-11-01T08:00", "2026-11-01T08:00:00+08:00"):
-        request = backend_main.CrawlTimeRangeRequest(startTime=value)
+        request = crawl_routes.CrawlTimeRangeRequest(startTime=value)
         assert request.startTime == value
 
 
 def test_empty_time_becomes_none(backend_main):
-    assert backend_main.CrawlTimeRangeRequest(startTime="   ").startTime is None
+    assert crawl_routes.CrawlTimeRangeRequest(startTime="   ").startTime is None
