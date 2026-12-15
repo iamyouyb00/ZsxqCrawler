@@ -239,8 +239,10 @@
 
 ## 1.8 视频不下载、不入库（v1.0.0 起的硬约定）
 
-- 采集流程**不再调用** `_download_column_video()`，也不再请求 m3u8 / 调用 ffmpeg；
+- 采集流程**不再调用**视频下载，也不再请求 m3u8 / 调用 ffmpeg；
   `downloadVideos` 请求字段仅为兼容旧前端保留，后端赋值处已删除，传什么都无效。
+  原 `_download_column_video()`（195 行 m3u8 + `subprocess` 实现）已在第五刀删除——
+  它当时已是零调用死代码，留着与本节约定互斥，等于给后来人留了一条"看起来还能走"的路。
 - `zsxq_columns_database._insert_video()` 已改成 no-op：采集、导入都不会再写 `videos` 表。
   封面仍按图片缓存（`image_cache_manager.download_and_cache`）落到 images 目录，但不写库。
 - `videos` 表**保留**在 schema 里只读：旧库的历史行还能被 `get_topic_videos()` 读出，
