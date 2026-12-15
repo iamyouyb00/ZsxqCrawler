@@ -376,7 +376,9 @@
    授权（`license_routes`，含 `require_export_license`）、设置
    （`settings_routes`，含 `/api/settings/crawler|downloader` 共 9 个路由）、图片文件缓存
    （`cache_routes`）、MCP（`mcp_routes`）、导出（`export_routes` 7 个路由 + `archive_utils`
-   清单/打包层 + `validators` 参数校验）、爬虫单例与账号/Cookie 域（`crawler_registry`）。
+   清单/打包层 + `validators` 参数校验）、爬虫单例与账号/Cookie 域（`crawler_registry`）、
+   收藏（`favorites_routes` 7 个路由，注入 11 项）、导入（`import_routes` 7 个路由 + 包校验/
+   解压/备份/报告整条链路，注入 3 项）。
    搬走后 main 保留 `from .xxx_routes import router`
    + `app.include_router(...)`，路由总数由 `static_check.py` 的接口面检查兜住（120 条，
    少一条就 FAIL），所以拆完必须跑它。
@@ -437,6 +439,8 @@
 | `backend/validators.py` | 请求参数校验共用实现：`validate_group_id`、`validate_pagination` |
 | `backend/license_routes.py` | 授权域 `APIRouter`（6 个端点）+ `require_export_license()` 导出闸门；main 与 export_routes 都从这里取同一个依赖 |
 | `backend/config_writer.py` | `config.toml` 就地改字段（保留注释）：`upsert_toml_value`/`read_config_text`/`get_writable_config_path`；设置域与 main 共用 |
+| `backend/favorites_routes.py` | 收藏域 router（本地收藏 ∪ 平台收藏缓存、缺失正文补采 7 个路由）；`configure()` 注入 11 项 main 侧能力 |
+| `backend/import_routes.py` | 导入域 router（包校验/预览/确认/报告 7 个路由）+ 整条解压、备份、合并、报告链路；`configure()` 注入 `scan_local_groups`/`get_active_task_ids`/`_persist_group_meta_local`。**相关测试 patch 目标要打 `import_routes`，打 `main` 会打空** |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
 | `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |

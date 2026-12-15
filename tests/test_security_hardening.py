@@ -123,20 +123,25 @@ def make_zip(entries):
 
 
 def test_import_archive_rejects_zip_slip_and_cleans_temp(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "data_dir", str(Path(__file__).parent))
+    # 导入域已搬到 backend/import_routes，patch 目标必须指向实现所在模块（打 main 会打空）。
+    from backend import import_routes
+
+    monkeypatch.setattr(import_routes, "data_dir", str(Path(__file__).parent))
     with pytest.raises(HTTPException) as exc:
-        backend_main._extract_archive_to_temp(make_zip([("../escape.txt", b"bad")]))
+        import_routes._extract_archive_to_temp(make_zip([("../escape.txt", b"bad")]))
     assert exc.value.status_code == 400
 
 
 def test_import_archive_limits(backend_main, monkeypatch):
-    monkeypatch.setattr(backend_main, "MAX_IMPORT_COMPRESSION_RATIO", 2)
+    from backend import import_routes
+
+    monkeypatch.setattr(import_routes, "MAX_IMPORT_COMPRESSION_RATIO", 2)
     with pytest.raises(HTTPException) as exc:
-        backend_main._validate_import_archive(make_zip([("bomb.txt", b"0" * 10000)]))
+        import_routes._validate_import_archive(make_zip([("bomb.txt", b"0" * 10000)]))
     assert exc.value.status_code == 413
-    monkeypatch.setattr(backend_main, "MAX_IMPORT_ENTRIES", 1)
+    monkeypatch.setattr(import_routes, "MAX_IMPORT_ENTRIES", 1)
     with pytest.raises(HTTPException) as exc:
-        backend_main._validate_import_archive(make_zip([("a", b"a"), ("b", b"b")]))
+        import_routes._validate_import_archive(make_zip([("a", b"a"), ("b", b"b")]))
     assert exc.value.status_code == 413
 
 
