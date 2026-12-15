@@ -43,14 +43,13 @@ export default function DownloadSettingsDialog({
 }: DownloadSettingsDialogProps) {
   const [, setLocalDownloadInterval] = useState<number | ''>(downloadInterval);
   const [, setLocalLongSleepInterval] = useState<number | ''>(longSleepInterval);
-  const [localFilesPerBatch, setLocalFilesPerBatch] = useState<number | ''>(filesPerBatch);
-
-  // 新增范围设置状态
+  // 「每批文件数」在后端只对应 download_files_per_batch 一个字段（long_delay_interval），
+  // 因此不再单独维护一份状态，避免出现「改了不生效」的重复控件。
   const [downloadIntervalMin, setDownloadIntervalMin] = useState<number | ''>(15);
   const [downloadIntervalMax, setDownloadIntervalMax] = useState<number | ''>(30);
   const [longSleepIntervalMin, setLongSleepIntervalMin] = useState<number | ''>(30);
   const [longSleepIntervalMax, setLongSleepIntervalMax] = useState<number | ''>(60);
-  const [longDelayInterval, setLongDelayInterval] = useState<number>(10);
+  const [longDelayInterval, setLongDelayInterval] = useState<number>(filesPerBatch || 10);
   const [useRandomInterval, setUseRandomInterval] = useState(true);
   const [selectedPreset, setSelectedPreset] = useState<'fast' | 'standard' | 'safe' | null>('fast');
   const [saving, setSaving] = useState(false);
@@ -62,7 +61,7 @@ export default function DownloadSettingsDialog({
     setSaveError(null);
     setLocalDownloadInterval(downloadInterval);
     setLocalLongSleepInterval(longSleepInterval);
-    setLocalFilesPerBatch(filesPerBatch);
+    setLongDelayInterval(filesPerBatch || 10);
 
     let cancelled = false;
     apiClient.getDownloaderSettings()
@@ -91,7 +90,7 @@ export default function DownloadSettingsDialog({
     // 长休眠下限可能来自配置（允许低至 10 秒），不能用 30 覆盖
     const finalLongSleepIntervalMin = Number(longSleepIntervalMin || 60);
     const finalLongSleepIntervalMax = Number(longSleepIntervalMax || 120);
-    const finalFilesPerBatch = Number(localFilesPerBatch || 10);
+    const finalFilesPerBatch = Math.min(Math.max(Number(longDelayInterval || 10), 1), 100);
 
     if (finalDownloadIntervalMin >= finalDownloadIntervalMax) {
       toast.error('随机下载间隔的最小值必须小于最大值');
@@ -145,7 +144,7 @@ export default function DownloadSettingsDialog({
     // 重置为原始值
     setLocalDownloadInterval(downloadInterval);
     setLocalLongSleepInterval(longSleepInterval);
-    setLocalFilesPerBatch(filesPerBatch);
+    setLongDelayInterval(filesPerBatch || 10);
     onOpenChange(false);
   };
 
@@ -158,21 +157,21 @@ export default function DownloadSettingsDialog({
         setDownloadIntervalMax(30);
         setLongSleepIntervalMin(30);
         setLongSleepIntervalMax(60);
-        setLocalFilesPerBatch(30);
+        setLongDelayInterval(30);
         break;
       case 'standard':
         setDownloadIntervalMin(30);
         setDownloadIntervalMax(60);
         setLongSleepIntervalMin(60);
         setLongSleepIntervalMax(180);
-        setLocalFilesPerBatch(15);
+        setLongDelayInterval(15);
         break;
       case 'safe':
         setDownloadIntervalMin(60);
         setDownloadIntervalMax(180);
         setLongSleepIntervalMin(180);
         setLongSleepIntervalMax(300);
-        setLocalFilesPerBatch(5);
+        setLongDelayInterval(5);
         break;
     }
   };
@@ -212,6 +211,9 @@ export default function DownloadSettingsDialog({
                 固定间隔
               </Button>
             </div>
+            <p className="text-xs text-gray-500">
+              随机：每次下载后在区间内取随机值，最像真人操作，最不容易被限流；固定：始终使用区间中点（下面会算出具体秒数），节奏稳定但更容易被识别。
+            </p>
           </div>
 
           {/* 下载间隔范围 */}
@@ -339,7 +341,7 @@ export default function DownloadSettingsDialog({
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="longDelayInterval">额外长休眠间隔（批次）</Label>
+            <Label htmlFor="longDelayInterval">多少文件触发一次长休眠（个）</Label>
             <Input
               id="longDelayInterval"
               type="number"
@@ -348,38 +350,10 @@ export default function DownloadSettingsDialog({
               value={longDelayInterval}
               onChange={(e) => setLongDelayInterval(Number(e.target.value) || 10)}
             />
-            <p className="text-xs text-gray-500">每完成多少个批次，额外触发一次长休眠；留空时使用默认值。</p>
-          </div>
-
-          {/* 批次大小 */}
-          <div className="space-y-2">
-            <Label htmlFor="filesPerBatch">每批文件数量</Label>
-            <Input
-              id="filesPerBatch"
-              type="number"
-              min="1"
-              max="100"
-              step="1"
-              value={localFilesPerBatch}
-              onChange={(e) => {
-                const value = e.target.value;
-                if (value === '') {
-                  setLocalFilesPerBatch('');
-                } else {
-                  const num = parseInt(value);
-                  if (!isNaN(num)) {
-                    setLocalFilesPerBatch(num);
-                  }
-                }
-              }}
-              onBlur={(e) => {
-                if (e.target.value === '') {
-                  setLocalFilesPerBatch(10);
-                }
-              }}
-              placeholder="10"
-            />
-            <p className="text-xs text-gray-500">下载多少个文件后触发长休眠</p>
+            <p className="text-xs text-gray-500">
+              每下载这么多个文件，就进入上面那一次长休眠。调小＝更早休息、单次任务更慢但更安全；调大＝一口气下更多，更容易被平台返回 1059。
+              这个值就是全局设置里的「每批文件数量」，任务里显示的是同一个数。
+            </p>
           </div>
 
           {/* 快速配置 */}

@@ -113,6 +113,9 @@ export default function CrawlLatestDialog({
                 按时间区间
               </Button>
             </div>
+            <p className="text-xs text-muted-foreground">
+              从最新开始：从库里最新话题往后增量抓，日常更新用它；按时间区间：只抓指定时间段的旧话题，用于补历史或补断层。
+            </p>
           </div>
 
           {mode === 'range' ? (
@@ -180,7 +183,7 @@ export default function CrawlLatestDialog({
                   }}
                 />
                 <p className="text-xs text-muted-foreground">
-                  用于时间区间采集的每页数量，默认 {defaultPerPage}。
+                  用于时间区间采集的每页数量，默认 {defaultPerPage}。调大＝每轮拿回更多话题、页数少一些；调大过头单次响应更慢，平台更容易判为异常，通常保持默认即可。
                 </p>
               </div>
             </div>

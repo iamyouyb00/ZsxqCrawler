@@ -37,17 +37,17 @@ type NumericKey =
   | 'gate_wait_timeout';
 
 const NUMERIC_FIELDS: Array<{ key: NumericKey; label: string; hint: string; step?: number }> = [
-  { key: 'ui_revision_active_interval', label: '活跃时指纹间隔（毫秒）', hint: '有任务在跑时多久问一次「数据变了吗」' },
-  { key: 'ui_revision_idle_interval', label: '空闲时指纹间隔（毫秒）', hint: '没有任务时多久问一次，越长越省' },
-  { key: 'ui_tasks_active_interval', label: '活跃时任务列表间隔（毫秒）', hint: '有任务时任务列表的刷新节奏' },
-  { key: 'ui_tasks_idle_interval', label: '空闲时任务列表间隔（毫秒）', hint: '没有任务时的刷新节奏' },
-  { key: 'groups_cache_ttl', label: '账号群列表缓存（秒）', hint: '同一 Cookie 的成功结果复用多久' },
-  { key: 'groups_failure_ttl', label: '账号群失败负缓存（秒）', hint: '失败后多久不再重试，避免撞限流' },
-  { key: 'account_detect_ttl', label: '账号探测缓存（秒）', hint: '群→账号映射复用多久' },
-  { key: 'account_detect_failure_ttl', label: '账号探测负缓存（秒）', hint: '探测失败后的冷却' },
-  { key: 'user_refresh_cooldown', label: '手动同步冷却（秒）', hint: '连点「同步账号信息」时的最小间隔' },
-  { key: 'gate_min_interval', label: '闸门最小间隔（秒）', hint: '共用闸门时，两次出网至少隔多久', step: 0.5 },
-  { key: 'gate_wait_timeout', label: '闸门最长等待（秒）', hint: '探测最多为让路等多久，超时直接放行', step: 0.5 },
+  { key: 'ui_revision_active_interval', label: '活跃时指纹间隔（毫秒）', hint: '有任务在跑时多久问一次「数据变了吗」。调小＝进度更跟手；调大＝更省 CPU' },
+  { key: 'ui_revision_idle_interval', label: '空闲时指纹间隔（毫秒）', hint: '没有任务时多久问一次。调大＝整夜空转更少；调大过头，任务结束后面板会更晚更新' },
+  { key: 'ui_tasks_active_interval', label: '活跃时任务列表间隔（毫秒）', hint: '有任务时任务列表的刷新节奏。调小＝日志滚动更顺；调大＝任务进度看起来一顿一顿的' },
+  { key: 'ui_tasks_idle_interval', label: '空闲时任务列表间隔（毫秒）', hint: '没有任务时的刷新节奏。空旷时建议保持 30 秒级，别设到几秒' },
+  { key: 'groups_cache_ttl', label: '账号群列表缓存（秒）', hint: '同一 Cookie 的成功结果复用多久。调大＝出网更少；调小＝群里加减后更快看到变化' },
+  { key: 'groups_failure_ttl', label: '账号群失败负缓存（秒）', hint: '失败后多久不再重试。调大＝更不容易反复撞限流；调小＝恢复得更快' },
+  { key: 'account_detect_ttl', label: '账号探测缓存（秒）', hint: '群→账号映射复用多久。调大＝省请求；调小＝切号后更快识别到新账号' },
+  { key: 'account_detect_failure_ttl', label: '账号探测负缓存（秒）', hint: '探测失败后的冷却。调大＝少打扰平台；调小＝Cookie 修好后更快恢复' },
+  { key: 'user_refresh_cooldown', label: '手动同步冷却（秒）', hint: '连点「同步账号信息」时的最小间隔。调大＝防手抖连点；调小＝你能更频繁地手动同步' },
+  { key: 'gate_min_interval', label: '闸门最小间隔（秒）', hint: '共用闸门时，两次出网至少隔多久。调大＝更像真人；调大过头，页面探测会明显变慢', step: 0.5 },
+  { key: 'gate_wait_timeout', label: '闸门最长等待（秒）', hint: '探测最多为让路等多久，超时直接放行。调大＝更严格排队但页面可能等到超时；调小＝响应快、让路少', step: 0.5 },
 ];
 
 export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: RuntimeSettingsDialogProps) {
@@ -102,6 +102,7 @@ export default function RuntimeSettingsDialog({ open, onOpenChange, onSaved }: R
           <DialogTitle>后台刷新与探测</DialogTitle>
           <DialogDescription>
             这些参数决定「页面多久刷一次」和「后台探测多久出网一次」。保存后立即生效，不需要重启。
+            注意单位：间隔是毫秒（1 秒 = 1000 毫秒），缓存与冷却、闸门是秒。间隔调小＝状态更实时但请求更多；调大＝更省，但任务结束后页面会更晚才变。
           </DialogDescription>
         </DialogHeader>
 

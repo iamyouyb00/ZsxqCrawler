@@ -175,6 +175,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       onChange={(e) => setGroupId(e.target.value)}
                       placeholder="仅命令行交互模式使用"
                     />
+                    <p className="text-xs text-muted-foreground">只影响命令行脚本的默认星球；桌面界面的采集目标在「社群管理」里按星球选择，改这里不会影响已建任务。</p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="debug-download-dir">下载目录</Label>
@@ -184,6 +185,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       onChange={(e) => setDownloadDir(e.target.value)}
                       placeholder="downloads"
                     />
+                    <p className="text-xs text-muted-foreground">文件与导出件的落盘位置，相对路径基于数据目录。改这里只影响之后新建的下载，已下载文件不会被搬动，也不会重新下载。</p>
                   </div>
                 </div>
                 <div className="space-y-2">
@@ -194,6 +196,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                     onChange={(e) => setDatabasePath(e.target.value)}
                     placeholder="留空则由程序自动管理数据库目录"
                   />
+                  <p className="text-xs text-muted-foreground">留空＝沿用数据目录下的三套库；填写后只对新打开连接生效（需重启应用），旧库不会自动迁移，切错路径会显示成「空库」。</p>
                 </div>
               </section>
 
@@ -216,6 +219,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       value={runtime.min_delay}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, min_delay: Number(e.target.value) }))}
                     />
+                    <p className="text-xs text-muted-foreground">两次平台请求之间的下限。调小会更快但更容易触发 1059；必须小于最大值。</p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="debug-max-delay">最大请求延迟（秒）</Label>
@@ -228,6 +232,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       value={runtime.max_delay}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, max_delay: Number(e.target.value) }))}
                     />
+                    <p className="text-xs text-muted-foreground">两次平台请求之间的上限，实际等待会在最小与最大之间随机。调大更安全但更慢。</p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="debug-long-interval">长休眠间隔（请求数）</Label>
@@ -239,6 +244,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       value={runtime.long_delay_interval}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, long_delay_interval: Number(e.target.value) }))}
                     />
+                    <p className="text-xs text-muted-foreground">每发多少个请求就长休眠一次。调小＝更早休息更稳；调大＝连发更多，长任务更容易被限流打断。</p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="debug-timestamp-offset">时间校正（毫秒）</Label>
@@ -250,6 +256,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                       value={runtime.timestamp_offset_ms}
                       onChange={(e) => setRuntime((prev) => ({ ...prev, timestamp_offset_ms: Number(e.target.value) }))}
                     />
+                    <p className="text-xs text-muted-foreground">给本地时间加一点偏移，用来兜住与本机时钟的细微差；一般保持 1 毫秒即可，调大会让增量判断偏向漏采。</p>
                   </div>
                 </div>
                 <label className="flex cursor-pointer items-center gap-2 text-sm">
@@ -261,6 +268,7 @@ export default function DebugSettingsDialog({ onSaved, triggerLabel = '打开调
                   />
                   开启调试日志
                 </label>
+                <p className="text-xs text-muted-foreground">打开后平台请求会打印完整请求与响应摘要，排障时有用；日常开着会明显增大日志体积，排查完建议关掉。</p>
               </section>
 
               {hasOpenFolderApi && (

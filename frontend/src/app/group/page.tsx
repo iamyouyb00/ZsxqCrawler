@@ -3893,7 +3893,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                         <span className="flex items-center gap-2 text-xs font-medium text-slate-700"><Settings className="h-3.5 w-3.5" />下载频率设置</span>
                         <Button variant="ghost" size="sm" className="h-6 px-2 text-xs text-blue-600" onClick={() => setShowSettingsDialog(true)}>配置</Button>
                       </div>
-                      <p className="mt-1.5 text-xs text-slate-500">{useRandomInterval ? `${downloadIntervalMin}–${downloadIntervalMax}` : downloadInterval} 秒/文件 · 每 {filesPerBatch} 个长休眠</p>
+                      <p className="mt-1.5 text-xs text-slate-500">{downloadIntervalMin}–{downloadIntervalMax} 秒/文件 · 每 {filesPerBatch} 个文件长休眠</p>
                     </div>
 
                     <Dialog open={downloadTimeDialogOpen} onOpenChange={setDownloadTimeDialogOpen}>
@@ -4114,6 +4114,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                 onChange={(e) => setPagedPages(Number(e.target.value) || 10)}
                 className="h-8 text-xs"
               />
+              <p className="text-[11px] text-slate-500">本次往更早（历史）或更新（增量）翻多少页；页数越多耗时越久，中途可随时停止。</p>
             </div>
             <div className="space-y-2">
               <label className="text-xs font-medium text-gray-700" htmlFor="detail-paged-per-page">每页数量</label>
@@ -4126,6 +4127,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                 onChange={(e) => setPagedPerPage(Number(e.target.value) || 20)}
                 className="h-8 text-xs"
               />
+              <p className="text-[11px] text-slate-500">每页向平台要多少条话题；调大能减少翻页次数，但单次响应更慢，平台更容易判为异常。</p>
             </div>
           </div>
           <DialogFooter>

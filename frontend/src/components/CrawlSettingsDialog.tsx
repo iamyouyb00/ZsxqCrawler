@@ -226,6 +226,9 @@ export default function CrawlSettingsDialog({
                 固定间隔
               </Button>
             </div>
+            <p className="text-xs text-gray-500">
+              随机：每次请求后在区间内取随机秒数，最接近真人翻页，最不容易被限流；固定：始终使用区间中点（下面会算出具体秒数），节奏稳定但更容易被平台识别。
+            </p>
           </div>
 
           {/* 爬取间隔范围 */}

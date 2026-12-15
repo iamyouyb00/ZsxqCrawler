@@ -90,7 +90,10 @@ export default function CollectionPacingCards() {
         <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Activity className="h-4 w-4" />采集设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            <p className="text-sm text-muted-foreground">请求间隔、长休眠、每批页数、轻量同步窗口与采集时图片保存策略；话题、评论、文件与图片请求都按这里的节奏执行。</p>
+            <p className="text-sm text-muted-foreground">
+              请求间隔、长休眠、每批页数、轻量同步窗口与采集时图片保存策略；话题、评论、文件与图片请求都按这里的节奏执行。
+              间隔与每批页数调小＝更安全但更慢；调大＝更快，但更容易被平台返回 1059。
+            </p>
             {loading && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />正在加载节奏设置…
@@ -103,7 +106,9 @@ export default function CollectionPacingCards() {
         <Card>
           <CardHeader><CardTitle className="flex items-center gap-2"><Download className="h-4 w-4" />下载设置</CardTitle></CardHeader>
           <CardContent className="space-y-3">
-            <p className="text-sm text-muted-foreground">文件下载间隔、长休眠与批次大小。</p>
+            <p className="text-sm text-muted-foreground">
+              文件下载间隔、长休眠与多少文件触发一次长休眠（每批文件数）。调小＝单次任务更慢更安全；调大＝下得更快，更容易被限流。
+            </p>
             <Button variant="outline" onClick={() => setDownloadOpen(true)} disabled={loading}>编辑下载设置</Button>
           </CardContent>
         </Card>
@@ -143,10 +148,18 @@ export default function CollectionPacingCards() {
       <DownloadSettingsDialog
         open={downloadOpen}
         onOpenChange={setDownloadOpen}
-        downloadInterval={downloadSettings.download_interval_max}
-        longSleepInterval={downloadSettings.long_delay_max}
-        filesPerBatch={10}
-        onSettingsChange={() => undefined}
+        downloadInterval={(downloadSettings.download_interval_min + downloadSettings.download_interval_max) / 2}
+        longSleepInterval={(downloadSettings.long_delay_min + downloadSettings.long_delay_max) / 2}
+        filesPerBatch={downloadSettings.long_delay_interval}
+        onSettingsChange={(values) => setDownloadSettings((prev) => ({
+          ...prev,
+          download_interval_min: values.downloadIntervalMin ?? prev.download_interval_min,
+          download_interval_max: values.downloadIntervalMax ?? prev.download_interval_max,
+          long_delay_min: values.longSleepIntervalMin ?? prev.long_delay_min,
+          long_delay_max: values.longSleepIntervalMax ?? prev.long_delay_max,
+          // 界面上只有一个「多少文件触发长休眠」，它同时就是后端的每批文件数
+          long_delay_interval: values.filesPerBatch,
+        }))}
       />
 
       <RuntimeSettingsDialog

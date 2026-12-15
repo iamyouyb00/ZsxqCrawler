@@ -243,6 +243,7 @@ export default function AccountPanel() {
             <div className="space-y-2">
               <Label htmlFor="acc-name">账号名称（可选）</Label>
               <Input id="acc-name" placeholder="例如：个人号/备用号" value={name} onChange={(e) => setName(e.target.value)} />
+              <p className="text-xs text-muted-foreground">只用于界面上区分多个账号，不参与采集逻辑。</p>
             </div>
             <div className="space-y-2">
               <Label htmlFor="acc-cookie">Cookie</Label>
@@ -253,6 +254,7 @@ export default function AccountPanel() {
                 onChange={(e) => setCookie(e.target.value)}
                 className="h-24 resize-none overflow-x-hidden overflow-y-auto whitespace-pre-wrap break-all"
               />
+              <p className="text-xs text-muted-foreground">采集、下载与账号探测都用这个身份出网；Cookie 失效会直接表现为 401 或持续 1059，换号后建议点一次「校验账号」。</p>
             </div>
           </div>
           <DialogFooter className="mt-4">

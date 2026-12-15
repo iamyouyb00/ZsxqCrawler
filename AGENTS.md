@@ -208,6 +208,11 @@
   `groups_failure_ttl=30`、`account_detect_ttl=300`、`account_detect_failure_ttl=30`），否则升级会静默改变行为。
   读取走 `load_runtime_settings()`（2 秒进程内缓存）；保存后必须调 `invalidate_runtime_settings_cache()`，
   保证"不重启生效"。UI 唯一入口：采集中心 `CollectionPacingCards` →「后台刷新与探测」→ `RuntimeSettingsDialog`。
+- **每个可调参数都要写清「改了会怎样」**：设置项旁边必须有说明（调大/调小的后果、单位换算、
+  影响哪条链路）。新增参数不写说明会被 `frontend/tests/settings-hints.test.mjs` 拦下。
+  另外**不允许出现改了不生效的控件**：下载设置的「每批文件数」在后端只有 `download_files_per_batch`
+  一个字段（`/api/settings/downloader` 的 `long_delay_interval`），不能再单独摆一个输入框。
+  这类"看着能调、其实没提交"的控件比缺说明更坑，合并前实测过：改它保存后接口里根本没有该字段。
 - **出网闸门（`backend/request_gate.py`）three 条硬约束**：只让"最小间隔"、**不把采集长休眠算进去**
   （否则概览页会被排过 12s 超时）；等待有上限，超时**降级放行**不报错；用户手动同步（`via_user=True`）不过闸门。
   采集侧登记在 `CrawlPacer.next_delay()`，探测侧登记/等待在 `fetch_groups_from_api(via_user=)`。
