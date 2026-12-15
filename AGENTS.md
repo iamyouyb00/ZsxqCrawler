@@ -494,9 +494,20 @@
    **单例的写操作一定要走 registry**：`crawler_instance` 搬到新模块后，main 侧 `crawler_instance = None`
    只会改本地名字、registry 不知情。原三处已改成 `crawler_registry.reset_crawler()` 与
    `crawler_registry.get_crawler_instance()`；新增写点不要再直接赋值。
-   拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么把
+   拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么
    依赖当作参数传入。测试侧同理：patch 目标必须指向实现所在模块（`crawler_registry`），
    打在 main 上会因为 main 只有别名而打空。
+   **拆分已收口：main.py 停在 755 行，这就是它的地板**（`12322 → 755`，-93.9%，共 19 刀）。
+   剩下的东西**不是「还没搬」，而是「本来就该留在装配层」**：`lifespan`（启动/关闭编排）、
+   两条 HTTP 中间件（令牌校验、请求日志）、`/`+`/api/health`+`/api/shutdown` 三条入口、
+   四个被 3 个以上域注入的共享能力（`remove_sqlite_file`、`close_runtime_handles`、
+   `_ensure_no_active_tasks`、`_invalidate_group_storage_cache`）、`_build_export_manifest`
+   与 `_download_topic_archive_response`（导出清单/话题 ZIP 响应构造），以及 15 个 `configure()`。
+   把这些再搬出去 main 仍要保留转交（`configure()` 的入参就是它们），只是把函数体挪个位置，
+   覆盖率、可读性、依赖方向都不会变好——**别为了行数继续拆**。
+   以后**只在这两种情况下再开一刀**：① 某个能力被第 2 个域复用时（先下沉到独立模块，
+   再让两边直接 import）；② 某段逻辑出现真实 bug 且改动面超出单域时（顺手连测试一起挪）。
+   判断口径：新模块必须能说清「谁依赖它、为什么不能留在调用方」，说不清就别拆。
    **每刀收尾的自检清单（四道门禁之外，必须逐项过）**：① 路由集合对比——用 AST 抓
    `app./router.` 装饰器，比对拆前拆后的 `(method, path)` 集合，必须一模一样（实测
    120 路径 / 131 方法-路径对）；搬的是**能力层**（如 `group_catalog`、`crawl_helpers`、
