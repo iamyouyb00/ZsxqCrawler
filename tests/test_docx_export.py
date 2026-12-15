@@ -214,15 +214,16 @@ def test_remote_fallback_used_when_blob_missing(tmp_path, monkeypatch):
 
 def test_export_document_router_switches_format():
     """同一份详情能按 format 产出 pdf/docx 两种字节流。"""
-    from backend import main as backend_main
+    # 话题导出已搬到 topic_routes（第九刀），取实现所在模块，不打 main 别名。
+    from backend import topic_routes
 
-    payload_pdf = backend_main.TopicsPdfExportRequest(group_id="888", format="pdf")
-    payload_docx = backend_main.TopicsPdfExportRequest(group_id="888", format="docx")
+    payload_pdf = topic_routes.TopicsPdfExportRequest(group_id="888", format="pdf")
+    payload_docx = topic_routes.TopicsPdfExportRequest(group_id="888", format="docx")
 
-    pdf_bytes, pdf_ext, pdf_media = backend_main._build_export_document(
+    pdf_bytes, pdf_ext, pdf_media = topic_routes._build_export_document(
         [_topic_detail()], payload_pdf, "888"
     )
-    docx_bytes, docx_ext, docx_media = backend_main._build_export_document(
+    docx_bytes, docx_ext, docx_media = topic_routes._build_export_document(
         [_topic_detail()], payload_docx, "888"
     )
 

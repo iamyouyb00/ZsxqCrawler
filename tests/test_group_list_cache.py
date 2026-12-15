@@ -9,6 +9,7 @@ import time
 import pytest
 
 from backend import image_routes
+from backend import topic_routes
 
 
 @pytest.fixture(scope="module")
@@ -103,7 +104,9 @@ def test_storage_sizes_cached_until_invalidated(backend_main, monkeypatch):
 def test_async_group_routes_are_not_coroutines(backend_main):
     """路由改为同步 def 后由 FastAPI 线程池执行，避免同步 IO 卡住事件循环。"""
     for name in ("get_groups", "get_group_topics", "get_image_blob", "get_image_blob_stats", "get_local_image"):
-        # 图片读取类路由已搬到 image_routes（第八刀），按归属模块取 handler。
-        module = image_routes if hasattr(image_routes, name) else backend_main
+        # 图片读取类路由在 image_routes（第八刀），话题分页在 topic_routes（第九刀），按归属模块取 handler。
+        module = topic_routes if hasattr(topic_routes, name) else (
+            image_routes if hasattr(image_routes, name) else backend_main
+        )
         handler = getattr(module, name)
         assert not asyncio.iscoroutinefunction(handler), f"{name} still async"

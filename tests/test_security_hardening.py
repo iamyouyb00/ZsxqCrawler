@@ -16,6 +16,7 @@ from starlette.requests import Request
 from backend import image_routes
 from backend import columns_routes  # 专栏域与通用出网工具都已搬出 main，patch 必须打实现模块
 from backend import crawl_helpers
+from backend import topic_routes
 from backend import image_cache_manager
 from backend import task_runtime  # 任务租约释放的实现已搬到 task_runtime
 from backend.zsxq_file_downloader import ZSXQFileDownloader
@@ -286,7 +287,8 @@ def test_article_fetch_rejects_private_dns_and_strips_credentials(backend_main, 
     ]))
     get = Mock()
     monkeypatch.setattr(backend_main.requests, "get", get)
-    assert backend_main._fetch_article_markdown("https://article.example/post", {"Cookie": "secret"}, "title") == ""
+    # 文章抓取已随话题域搬到 topic_routes（第九刀），patch 目标要打实现模块。
+    assert topic_routes._fetch_article_markdown("https://article.example/post", {"Cookie": "secret"}, "title") == ""
     get.assert_not_called()
 
 
