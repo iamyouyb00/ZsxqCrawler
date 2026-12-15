@@ -598,6 +598,12 @@
     `scripts/static_check.py --only version` 校验；该检查同时要求 `CHANGELOG.md` 有对应
     `## [x.y.z]` 段（或「未发布」段）且 `docs/*.md` 的「适用版本」一致。发版同步四处：
     `package.json`、`backend/version.py`、`CHANGELOG.md`、`docs/*.md`。
+    **这四步连同打包、tag、Release 已固化成 `scripts/release.ps1`**（v1.1.0 起）：
+    `pwsh -NoProfile -File scripts\release.ps1 -Version x.y.z`，先用 `-DryRun` 看一遍。
+    它会挡掉三种常见错误：工作区不干净、新版本号不比当前大、CHANGELOG 的 `[未发布]`
+    段是空的（发版前必须写清改了什么）。版本号改完立刻跑 `--only version`，
+    不通过会自动 `git checkout` 回滚，不留半成品。它**不做安装验收**——装完仍要按
+    `docs/打包指导.md` §8 手工过一遍。
 11. **可调参数只有一处真值，副本由门禁兜住**。真值全在后端，前端常量与文档只是副本：
     - 采集/下载节奏：`CRAWL_SETTING_DEFAULTS` + `CRAWL_SETTING_LIMITS`（`backend/crawl_pacing.py`）
       ↔ `frontend/src/lib/crawl-defaults.ts` 的 `CRAWL_DEFAULTS` / `CRAWL_LIMITS`
