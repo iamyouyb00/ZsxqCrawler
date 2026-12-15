@@ -1115,23 +1115,36 @@ def _restore_task_logs_from_disk(days: int = 7, limit: int = 500) -> None:
 _restore_task_logs_from_disk()
 
 
-_COUNTED_FAILURE_PATTERN = re.compile(r"(?:失败|错误)\s*[:：=]?\s*(\d+)")
+_COUNTED_FAILURE_PATTERN = re.compile(
+    r"(?:失败|错误|failed)\s*[:：='\"]{0,3}\s*(\d+)", re.IGNORECASE
+)
 
 
 def _infer_task_log_level(log_message: str) -> str:
     """根据任务日志内容推断日志级别，便于错误文件聚合。
 
-    「失败 0」这类统计行（例如「已处理 50，入库 50，失败 0」）只是汇总，
-    只有失败数量大于 0 时才判定为错误，避免正常完成的任务污染错误日志。
+    两类「看着像错误、其实是正常收尾」的行必须放行：
+
+    - 统计行里的 0：``已处理 50，入库 50，失败 0``、``{'failed': 0, ...}``
+      这类完成汇总含 ``失败/错误/failed`` 字样，只有计数 > 0 才算错误；
+    - 「本轮没采到新话题」：``采集完成，但本地最新话题时间未推进……请检查``
+      含「异常」二字，但平台本来就可能没有新帖，记为 WARNING 即可。
+
+    否则正常跑完的任务会把错误日志刷满，真故障反而被淹没。
     """
     message = str(log_message)
     lowered = message.lower()
     counted_failures = [int(count) for count in _COUNTED_FAILURE_PATTERN.findall(message)]
-    has_error = any(marker in message for marker in ("❌", "异常", "traceback")) or any(
+    only_zero_counts = bool(counted_failures) and all(count == 0 for count in counted_failures)
+
+    has_error = any(marker in message for marker in ("❌", "traceback"))
+    soft_error = any(marker in message for marker in ("异常", "失败", "错误")) or any(
         marker in lowered for marker in ("failed", "error")
     )
-    if not has_error and any(marker in message for marker in ("失败", "错误")):
-        has_error = not counted_failures or any(count > 0 for count in counted_failures)
+    if not has_error and soft_error:
+        has_error = not only_zero_counts
+    if has_error and any(marker in message for marker in ("未推进", "未获取到新话题")):
+        has_error = False
     if has_error:
         return "ERROR"
     if any(marker in message for marker in ("⚠️", "警告", "重试")) or any(

@@ -9,6 +9,9 @@
 
 ## [未发布]
 
+### 修复
+- 任务日志级别误判：下载完成汇总 `{'failed': 0, ...}` 因为含 `failed` 被写成 ERROR，「采集完成但时间未推进……请检查」因为含「异常」也被写成 ERROR，导致正常跑完的任务把错误日志刷满（今日 22 条 ERROR 里 13 条属此类）。现在带计数的统计行只有计数 > 0 才算错误，「本轮没采到新话题」降为 WARNING。回归 `tests/test_task_log_window.py` 新增 2 项
+
 ### 新增
 - 限流量化工具 `scripts/diag_rate_limit.py`：只读 `app.log`，输出 1059 事件数（按小时/按来源）、风控簇（间隔 ≤60 秒归簇）、以及每簇首个事件后 60 秒内的本地请求数与后台活动条数，用 `--since` 可切窗口做整改前后对比。口径：只认 `code=1059` 或与风控字样同现的行，端口号之类的普通数字不算。回归 `tests/test_diag_rate_limit.py`（5 项）
 - 后台出网任务并发闸（`backend/outbound_queue.py` + `[runtime] max_platform_tasks`，默认 1）：采集/下载列表/图片入库/专栏/精华/收藏补采/话题图片保存这些持续打平台的任务，同时最多跑 N 路；名额在 `_spawn_task_worker` 统一取、`finally` 释放，排队期间任务状态 pending 并写明在等什么，用户可随时停止。`scheduled_cycle` 与导出类不在白名单（前者会派生子任务、限 1 时父子互等会死锁）。设置面板「后台刷新与探测」新增该项并写明调大的后果。回归 `tests/test_outbound_queue_and_favorites.py`（9 项）

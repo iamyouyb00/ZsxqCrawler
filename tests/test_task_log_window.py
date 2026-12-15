@@ -137,3 +137,30 @@ def test_summary_zero_failures_is_info(backend_main):
     assert backend_main._infer_task_log_level("failed to fetch") == "ERROR"
     assert backend_main._infer_task_log_level("[images] 重试 1/3") == "WARNING"
     assert backend_main._infer_task_log_level("[topics] 已处理 50，入库 50") == "INFO"
+
+
+def test_success_summary_dict_is_not_error(backend_main):
+    """下载完成汇总里的 {'failed': 0} 是正常收尾，不能当成错误。"""
+    assert (
+        backend_main._infer_task_log_level(
+            "  └ 下载完成：{'total_files': 0, 'downloaded': 0, 'skipped': 0, 'failed': 0, 'errors': 0}"
+        )
+        == "INFO"
+    )
+    assert (
+        backend_main._infer_task_log_level(
+            "  └ 下载完成：{'total_files': 5, 'downloaded': 2, 'skipped': 0, 'failed': 3}"
+        )
+        == "ERROR"
+    )
+
+
+def test_no_new_topic_round_is_warning(backend_main):
+    """「时间未推进…请检查」含「异常」，但没新帖是正常现象，只记 WARNING。"""
+    assert (
+        backend_main._infer_task_log_level(
+            "⚠️ 本次采集完成，但本地最新话题时间未推进（仍为 2026-12-14T15:31:10.525+0800）；"
+            "可能未获取到新话题或时间戳异常，请检查。"
+        )
+        == "WARNING"
+    )
