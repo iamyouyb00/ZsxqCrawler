@@ -100,10 +100,11 @@ def test_complete_crawl_task_surfaces_partial_failure():
 
 
 def test_page_outbound_cache_respects_ttl():
-    from backend import main as backend_main
+    # 页面出网缓存实现落在 crawl_helpers（main 只在启动时导入别名，第十三刀后 ruff 已清掉）
+    from backend import crawl_helpers
 
-    backend_main.clear_page_outbound_cache()
-    backend_main._page_cache_put("group_info", "123", {"name": "A"})
-    assert backend_main._page_cache_get("group_info", "123", 60) == {"name": "A"}
-    assert backend_main._page_cache_get("group_info", "123", 0) is None
-    backend_main.clear_page_outbound_cache()
+    crawl_helpers.clear_page_outbound_cache()
+    crawl_helpers._page_cache_put("group_info", "123", {"name": "A"})
+    assert crawl_helpers._page_cache_get("group_info", "123", 60) == {"name": "A"}
+    assert crawl_helpers._page_cache_get("group_info", "123", 0) is None
+    crawl_helpers.clear_page_outbound_cache()

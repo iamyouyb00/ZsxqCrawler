@@ -136,7 +136,8 @@ def test_backfill_stops_immediately_on_invalid_cookie(
     )
     monkeypatch.setattr(path_manager, "get_files_db_path", lambda gid: "")
     monkeypatch.setattr(path_manager, "get_columns_db_path", lambda gid: "")
-    monkeypatch.setattr(backend_main, "get_cookie_for_group", lambda gid, **kw: "dead-cookie")
+    # 图片入库域自己持有 Cookie 解析入口，patch 要打 image_routes 而非 main
+    monkeypatch.setattr(image_routes, "get_cookie_for_group", lambda gid, **kw: "dead-cookie")
 
     calls = []
 

@@ -460,8 +460,8 @@ _cache_managers = {}
 
 
 def _group_cookie_provider(group_id: str):
-    """延迟导入避免 main 与缓存管理器之间的循环依赖。"""
-    from .main import get_cookie_for_group
+    """延迟导入避免与账号域形成循环依赖（实现已在 crawler_registry，不经 main 转手）。"""
+    from .crawler_registry import get_cookie_for_group
 
     return get_cookie_for_group(str(group_id))
 

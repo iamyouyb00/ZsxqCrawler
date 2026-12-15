@@ -10,6 +10,7 @@ Cookie 失效时一次探测要 1~10s，点进社群就整页空白「请稍候�
 """
 
 from backend import crawl_routes
+from backend import group_routes
 import importlib
 import os
 
@@ -109,16 +110,17 @@ def test_full_mode_still_merges_remote_groups(backend_main, monkeypatch):
 
 def test_group_meta_endpoint_returns_local_data(backend_main, monkeypatch):
     _forbid_network(backend_main, monkeypatch, [])
-    monkeypatch.setattr(backend_main, "get_local_group_meta", lambda gid: {
+    # 第十三刀后群元信息路由在 group_routes，patch 目标要打实现所在模块
+    monkeypatch.setattr(group_routes, "get_local_group_meta", lambda gid: {
         "group_id": gid, "name": "秒开社群", "source": "local",
     })
 
-    assert backend_main.get_group_meta_local_http("444")["name"] == "秒开社群"
+    assert group_routes.get_group_meta_local_http("444")["name"] == "秒开社群"
 
 
 def test_group_meta_endpoint_rejects_bad_id(backend_main):
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as excinfo:
-        backend_main.get_group_meta_local_http("not-a-number")
+        group_routes.get_group_meta_local_http("not-a-number")
     assert excinfo.value.status_code == 400

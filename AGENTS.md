@@ -92,7 +92,7 @@
 - Cookie 偶发 `code=401, Unauthorized` 但配置内 Cookie 仍能拉图时，优先核对账号库回退逻辑，
   不要直接判"Cookie 全失效"。
 
-### 1.4 关键常量（`backend/main.py`）
+### 1.4 关键常量（实现落在 `backend/image_routes.py`）
 
 | 常量 | 值 | 含义 |
 |------|----|------|
@@ -418,7 +418,19 @@
    dict 对象**，不是副本——各持一份会出现「清了一边、另一边仍命中旧值」。测试里若要替换这份缓存，
    必须把新 dict 同时挂到 `main` 与 `crawl_routes` 两个模块上，否则身份断裂、失效不生效
    （`tests/test_group_list_cache.py::test_storage_sizes_cached_until_invalidated` 就是这么写的）。
-   目录扫描 TTL / 群体积 TTL 两个常量随域搬进 `crawl_routes`（含 `os.environ` 覆盖，语义不变）。
+   目录扫描 TTL / 群体积 TTL 两个常量随域搬进 `crawl_routes`（含 `os.environ` 覆盖，语义不变）、
+   群详情域（`group_routes` 7 条路由 + 9 个对象：`{id}/info`、`meta`、`digests`、`digests/fetch`、
+   `stats`、`gap-candidates`、`database-info`，含 `DigestFetchRequest`/`fetch_group_digests`(172 行)/
+   `GROUP_INFO_CACHE_TTL_SECONDS`，注入 1 项 `get_local_group_meta`——本地群元信息被导入域、
+   采集/群列表域共用，各持一份会出现两套口径）。
+   **ruff --fix 会吃掉「只被测试 patch 的 re-export」**：第十三刀搬完 main 里 `_page_cache_put`/
+   `get_cookie_for_group` 变成未使用导入被自动删除，`tests/test_image_backfill_cookie_precheck.py`
+   与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；更隐蔽的是
+   `image_cache_manager._group_cookie_provider()` 里的**函数内** `from .main import get_cookie_for_group`，
+   mypy 报 `Module "backend.main" has no attribute ...` 且运行时同样炸——已改成直接
+   `from .crawler_registry import get_cookie_for_group`。搬完任何一刀都要 grep 一遍
+   `from .main import` / `import backend.main`（含函数内延迟导入），并跑
+   `scripts/static_check.py --only mypy --mypy` 看基线是否被顶高。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -449,7 +461,7 @@
 
 | 文件 | 职责 / 本轮相关点 |
 |------|------------------|
-| `backend/main.py` | 路由、任务编排；采集图片开关、话题图片状态/保存/删除、`run_image_backfill_task`、`_count_pending_images` |
+| `backend/main.py` | 应用装配与启动编排：`lifespan`、`include_router` 与各域 `configure()`、`/api/health`、`/api/shutdown`、`/api/config`、`/api/overview/revision`、`/api/tasks` 系列（含 SSE）、`/api/task-logs/history`、`/api/proxy/image`，以及 `fetch_groups_from_api`/`scan_local_groups`/`get_local_group_meta` 等仍被多域注入的共用能力 |
 | `backend/crawler_registry.py` | 爬虫单例 + Cookie 解析 + 账号探测缓存 + `config.toml` Cookie 自愈；出网层由 `configure(fetch_home_groups=..., clear_home_groups_cache=...)` 注入 |
 | `backend/image_blob_store.py` | BLOB 入库与迁移：`store_image`、失败分类、话题计数/删除、`list_pending_images_recent`、`ensure_image_indexes` |
 | `backend/image_cache_manager.py` | `download_image_bytes`（占位图 1734B/MD5 识别、20MB 上限） |
@@ -494,6 +506,7 @@
 | `backend/topic_routes.py` | 话题域 router + 实现（15 条路由 / 20 个对象）：话题列表 `GET /api/topics`、详情、`export-md`、`export-pdf`+`export-pdf-task`+`/api/pdf-exports/{id}/download`、`refresh`、`fetch-comments`、`DELETE` 单帖、`fetch-single`、标签两条、`GET/DELETE /api/groups/{id}/topics`、`POST /api/topics/clear/{id}`；含 `_build_export_document`/`_fetch_article_markdown`/`_resolve_pdf_topic_ids`/`run_pdf_export_task`/`TopicsPdfExportRequest`；注入 2 项 `download_topic_archive_response`、`remove_sqlite_file`（晚绑定 lambda） |
 | `backend/file_routes.py` | 文件域 router + 实现（8 条路由 / 11 个对象）：`POST /api/files/collect`、`download`、`download-single`，`GET /api/files/status`、`check-local`、`stats/{group_id}`、`GET /api/files/{group_id}`、`POST /api/files/clear/{group_id}`；含 `FileDownloadRequest`、`run_file_download_task`、`run_single_file_download_task_with_info`；注入 1 项 `remove_sqlite_file`（与删除群/清空话题库共用，晚绑定 lambda）；下载并发闸 `file_downloader_instances` 仍取自 `runtime_state`，模块内不复制状态 |
 | `backend/account_routes.py` | 账号域 router + 实现（9 条路由 / 12 个对象）：`/api/accounts` 增删查、`assign-account`、`GET /api/groups/{id}/account`、`/api/accounts/{id}/self` 与 `self/refresh`、`/api/groups/{id}/self` 与 `self/refresh`；含 `AccountCreateRequest`/`AssignGroupAccountRequest`/`_fetch_and_store_account_self`；**零注入**（依赖全在 `crawler_registry`/`accounts_sql_manager`/`account_info_db`），无 `configure()` |
+| `backend/group_routes.py` | 群详情域 router + 实现（7 条路由 / 9 个对象）：`GET /api/groups/{id}/info`、`meta`、`digests`、`digests/fetch`、`stats`、`gap-candidates`、`database-info`；含 `DigestFetchRequest`、`fetch_group_digests`(172 行)、`GROUP_INFO_CACHE_TTL_SECONDS`；注入 1 项 `get_local_group_meta`（晚绑定 lambda）。平台出网仍走 `crawl_helpers` 页面缓存（群信息 5 分钟 TTL），读路径不写库 |
 | `backend/crawl_routes.py` | 采集/群列表域 router + 实现（7 条路由 / 19 个对象）：`POST /api/crawl/{historical,all,incremental,latest-until-complete,range}/{group_id}`、`GET /api/groups`、`POST /api/local-groups/refresh`；含 `run_crawl_historical_task`/`run_crawl_time_range_task`/`get_groups`/`_group_storage_sizes_for`/两个 TTL 常量；注入 7 项（`_group_storage_cache` 与锁**按对象身份**、`_persist_group_meta_local`、`capture_topic_time_baseline`、`fetch_home_groups`、`get_local_group_meta`、`scan_local_groups`，函数类走晚绑定 lambda） |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
