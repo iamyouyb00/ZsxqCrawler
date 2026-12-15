@@ -380,7 +380,9 @@
    收藏（`favorites_routes` 7 个路由，注入 11 项）、导入（`import_routes` 7 个路由 + 包校验/
    解压/备份/报告整条链路，注入 3 项）、任务框架（`task_runtime`：任务生命周期/日志窗口/
    SSE 广播/后台登记/出网并发闸 23 个函数 + 7 个常量，注入 2 项）、统计域（`stats_routes`
-   2 个路由：`/api/database/stats`、`DELETE /api/local-data/reset`，注入 3 项）。
+   2 个路由：`/api/database/stats`、`DELETE /api/local-data/reset`，注入 3 项）、
+   定时调度域（`schedule_routes` 4 个路由 + 定时轮次任务，注入 6 项；`ScheduleManager`
+   单例仍由 main 的 lifespan 持有，通过注入的 `get_schedule_manager()` 晚绑定取）。
    **任务框架是其它域共同的骨架**：它搬走之后，统计/定时/专栏/图片这些「依赖任务五件套」
    的域才能直接 `from .task_runtime import create_task, update_task, ...`，不必再注入 7 个回调。
    任务序号 `task_counter` 的唯一真值在 `runtime_state`（`next_task_sequence()` /
@@ -449,6 +451,7 @@
 | `backend/import_routes.py` | 导入域 router（包校验/预览/确认/报告 7 个路由）+ 整条解压、备份、合并、报告链路；`configure()` 注入 `scan_local_groups`/`get_active_task_ids`/`_persist_group_meta_local`。**相关测试 patch 目标要打 `import_routes`，打 `main` 会打空** |
 | `backend/task_runtime.py` | 任务框架：`create_task`/`update_task`/`stop_task`/`pause_task`/`resume_task`/`complete_crawl_task`/`add_task_log`/日志窗口与级别推断/SSE 广播片段/后台线程与协程登记/`_spawn_task_worker` 出网并发闸/组任务互斥。状态容器全部来自 `runtime_state`（同一批对象）；只注入 `check_topic_time_progress`、`invalidate_group_storage_cache`。**测试 patch 目标要打 `task_runtime`**（`update_task`、`log_task_event`、`TASK_LOG_MEMORY_LIMIT`、`MAX_RETAINED_FINISHED_TASKS`、`_infer_task_log_level`、`_release_group_task` 都在这里） |
 | `backend/stats_routes.py` | 统计域 router（`GET /api/database/stats`、`DELETE /api/local-data/reset`）；任务/日志/群缓存状态全部取自 `runtime_state`（`_local_groups_cache` 的唯一真值已移到这里），只注入 `_ensure_no_active_tasks`/`_invalidate_group_storage_cache`/`close_runtime_handles` |
+| `backend/schedule_routes.py` | 定时调度域 router（`/api/settings/schedule` GET/POST、`/api/schedule/run-now`、`/api/schedule/skip-current`）+ `run_scheduled_cycle_task`/`trigger_scheduled_cycle`；注入 `get_schedule_manager`（晚绑定 lambda 读 main 的 `_schedule_manager`）、`_topic_time_reached_window`、`capture_topic_time_baseline`、`check_topic_time_progress`、`scan_local_groups`、`trigger_crawl_image_backfill` |
 | `backend/settings_routes.py` | 设置域 router（`/api/settings/crawl`、`/api/settings/runtime`、`/api/runtime/rate-limit`） |
 | `backend/cache_routes.py` | 图片**文件缓存**统计与清理（`/api/cache/images/*`）；只影响浏览加速，不算入库 |
 | `backend/mcp_routes.py` | MCP 图标与接入提示词（`/api/assets/mcp.svg`、`/api/mcp/prompt`） |

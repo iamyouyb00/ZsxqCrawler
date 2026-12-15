@@ -329,20 +329,23 @@ def test_column_file_stop_check_prevents_partial_write(backend_main, tmp_path, m
 
 
 def test_schedule_run_now_passes_all_groups_to_worker(backend_main, monkeypatch):
-    # 任务日志的实现已搬到 task_runtime，patch 目标必须指向实现所在模块（打 main 会打空）。
+    from backend import schedule_routes
+
+    # 任务日志与定时域都已搬出 main：patch 目标必须指向实现所在模块（打 main 会打空）。
     monkeypatch.setattr(task_runtime, "log_task_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(backend_main, "_shutdown_event", threading.Event())
     settings = SimpleNamespace(run_crawl=True, run_download=False)
+    # 定时单例仍由 main 持有，schedule_routes 通过注入的 get_schedule_manager() 晚绑定读取。
     monkeypatch.setattr(backend_main, "_schedule_manager", SimpleNamespace(settings=lambda: settings))
-    monkeypatch.setattr(backend_main, "_scheduled_target_groups", lambda _settings: ["112233", "445566"])
+    monkeypatch.setattr(schedule_routes, "_scheduled_target_groups", lambda _settings: ["112233", "445566"])
     spawn = Mock()
-    monkeypatch.setattr(backend_main, "_spawn_task_worker", spawn)
-    result = backend_main.run_schedule_now()
+    monkeypatch.setattr(schedule_routes, "_spawn_task_worker", spawn)
+    result = schedule_routes.run_schedule_now()
     task_id = result["task_id"]
     try:
         assert backend_main.current_tasks[task_id]["group_ids"] == ["112233", "445566"]
         assert spawn.call_args.args[0] == task_id
-        assert spawn.call_args.args[1] is backend_main.run_scheduled_cycle_task
+        assert spawn.call_args.args[1] is schedule_routes.run_scheduled_cycle_task
         assert spawn.call_args.args[3] == ["112233", "445566"]
     finally:
         task_runtime._release_group_task(task_id)
