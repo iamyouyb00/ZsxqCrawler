@@ -41,9 +41,6 @@ if project_root not in sys.path:
 
 # 导入现有的业务逻辑模块
 from .zsxq_interactive_crawler import load_config
-from .runtime_settings import (
-    RUNTIME_SETTING_DEFAULTS,
-)
 from .zsxq_database import ZSXQDatabase
 from .db_path_manager import get_db_path_manager
 from . import accounts_sql_manager as accounts_sql_module
@@ -474,23 +471,6 @@ class ConfigModel(BaseModel):
 
 # config.toml 读写（_toml_literal / _upsert_toml_value / _get_writable_config_path
 # / _read_config_text）实现在 backend/config_writer.py，这里用别名导入保留旧调用名。
-
-
-class GroupInfo(BaseModel):
-    group_id: int
-    name: str
-    type: str
-    background_url: Optional[str] = None
-    owner: Optional[dict] = None
-    statistics: Optional[dict] = None
-
-class TaskResponse(BaseModel):
-    task_id: str
-    status: str  # pending, running, completed, failed
-    message: str
-    result: Optional[Dict[str, Any]] = None
-    created_at: datetime
-    updated_at: datetime
 
 # 辅助函数
 
@@ -1047,15 +1027,10 @@ def fetch_groups_from_api(cookie: str) -> List[dict]:
 # 具体秒数来自 [runtime]（采集中心 → 后台刷新与探测），未配置时回落到下面这组默认值，
 # 与 backend/runtime_settings.py 的默认值保持一致。
 # 缓存按 Cookie 分桶：账号检测与首页共用同一份结果，避免同一个 Cookie 被探测多次。
-GROUPS_FETCH_CACHE_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["groups_cache_ttl"])
-GROUPS_FETCH_FAILURE_TTL_SECONDS = int(RUNTIME_SETTING_DEFAULTS["groups_failure_ttl"])
+# TTL 不在这里写死：每次读 `_runtime_settings()`，改了设置即时生效（见 fetch_home_groups）。
 _groups_fetch_cache: Dict[str, Dict[str, Any]] = {}
 _groups_fetch_locks: Dict[str, threading.Lock] = {}
 _groups_fetch_meta_lock = threading.Lock()
-
-# 兼容旧名字（首页语义）
-HOME_GROUPS_CACHE_TTL_SECONDS = GROUPS_FETCH_CACHE_TTL_SECONDS
-HOME_GROUPS_FAILURE_TTL_SECONDS = GROUPS_FETCH_FAILURE_TTL_SECONDS
 
 # 页面级出网的短 TTL 缓存。
 # 群详情（名称/简介/人数）与「是否有专栏」变化极慢，但原来每次进群都打一次平台接口，

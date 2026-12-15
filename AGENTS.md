@@ -469,6 +469,24 @@
    拆分时**不要**让新模块 `import backend.main`：要么把共享逻辑下移到独立模块，要么把
    依赖当作参数传入。测试侧同理：patch 目标必须指向实现所在模块（`crawler_registry`），
    打在 main 上会因为 main 只有别名而打空。
+   **每刀收尾的自检清单（四道门禁之外，必须逐项过）**：① 路由集合对比——用 AST 抓
+   `app./router.` 装饰器，比对拆前拆后的 `(method, path)` 集合，必须一模一样（实测
+   120 路径 / 131 方法-路径对）；② 正文逐函数对比——把拆前 main 的每个顶层函数与拆后
+   实现模块同名函数做归一化比对（`@app.`→`@router.`、去私有下划线前缀、剔掉为避开循环依赖
+   新增的函数内 import），差异只允许「注入改名的调用点」；③ 运行时状态身份——`current_tasks`/
+   `task_logs`/`_group_storage_cache`/`_local_groups_cache`/`file_downloader_instances` 必须
+   `is` 同一对象；④ `configure()` 覆盖——每个模块的 `configure(` 定义都要在 main 里有对应调用
+   （实测 14 对 14）；⑤ 文档同步——`AGENTS.md`、`CHANGELOG.md` 之外，`docs/开发指南.md`
+   （模块表/路由出处/加端点示例/导出实现位置）、`docs/软件大纲.md`（main.py 职责）、
+   `docs/维护手册.md`（常量位置）、`docs/测试手册.md`（用例归属）这四处**最容易漏**，
+   第 5 至 14 刀就漏了一整轮，事后才补齐。
+   **已知结构债（未修，别当 bug 重新发现）**：`crawl_routes`/`file_routes`/`group_routes`/
+   `topic_routes` 都 `from .image_routes import active_topic_image_jobs` 只为读话题图片任务状态，
+   形成「路由域反向依赖路由域」。要解耦应把该状态与访问器下沉到独立模块（读的是
+   `_topic_image_jobs` + `current_tasks`，无其它依赖），不要在调用方另建一份 dict。
+   `main.py` 里 `_resolve_ffmpeg_path()` 自 v1.0.0 起只有 `test_security_hardening.py` 引用
+   （视频不下载后已无调用方），删它要连带评估 `electron/main.js` 的 vendored ffmpeg 注入
+   与安装包体积，别只删函数。
 
 ---
 
