@@ -519,9 +519,23 @@
    `trigger_crawl_image_backfill`（采集完自动入库），`file_routes`/`topic_routes` 要
    `_clear_group_image_cache`/`_topic_image_bytes_resolver`。要彻底解耦只能把这些也下沉，
    收益不再明显——需要时先评估再动，别为了「零依赖」拆散图片域。
-   `main.py` 里 `_resolve_ffmpeg_path()` 自 v1.0.0 起只有 `test_security_hardening.py` 引用
-   （视频不下载后已无调用方），删它要连带评估 `electron/main.js` 的 vendored ffmpeg 注入
-   与安装包体积，别只删函数。
+   **ffmpeg 残留：已评估，结论是「暂时不动」，别重复盘一遍**（v1.0.0 起视频不下载、不入库）：
+   - **包内没有 ffmpeg，清理省不到体积**。`dist/win-unpacked/resources` 与已安装的
+     `C:\Program Files\zsxq-crawler-desktop\resources` 下只有 `assets`/`backend`/`docs`，
+     没有 `vendor`；`assets/vendor` 本地也是空的；`electron-builder.yml` 第 16 行
+     `- '!assets/vendor/ffmpeg/**/*'` 还会把 vendor 挡在包外。149.8 MB 的 Setup 里不含它。
+     「删 ffmpeg 缩安装包」这条路走不通，别再当优化项提。
+   - `scripts/prepare-ffmpeg.js`（45 行）**不下载任何东西**：只把 `ZSXQ_FFMPEG_PATH` 指向的
+     本地二进制校验 sha256 后复制进 `assets/vendor/ffmpeg/<os>-<arch>/`；没设该变量就打印一行
+     提示后 `exit 0`。三个 `.bat`（`build.bat`/`build-offline.bat`/`build-portable.bat`）调它时
+     也没设 `ZSXQ_REQUIRE_FFMPEG`，所以缺 ffmpeg 从不让打包失败。
+   - 真正的死代码只有三块：`main._resolve_ffmpeg_path()`（9 行，唯一引用是
+     `test_security_hardening.py::test_ffmpeg_path_requires_absolute_file`）、
+     `electron/main.js` 的 `getVendoredFfmpegPath()` + PATH/`ZSXQ_FFMPEG_PATH` 注入（约 25 行，
+     永远取不到路径后回退）、构建脚本里那几行注释。合计约 150 行。
+   - **要做就成主题一起做**：删函数 + 删 `prepare-ffmpeg.js` 与三个 bat 的调用 + 拆 `main.js` 的
+     注入与 840 行附近的关闭提示，并**真出一条包**确认后端能正常起（这几处恰好只能靠出包验证）。
+     单独摘出来做，改的都是打包链最难本地验证的一段，不划算。
 
 ---
 
