@@ -12,6 +12,9 @@ from typing import Any, Optional
 ANTI_CRAWL_ERROR_CODE = 1059
 GLOBAL_API_RETRY_CODES = {ANTI_CRAWL_ERROR_CODE}
 GLOBAL_API_MAX_RETRIES = 10
+# 内容级不可恢复的错误码：1007=话题不存在/已删除，1011=作者被拉黑。
+# 与 1059（账号级风控）必须分开判：只有这类才允许标记永久跳过。
+TOPIC_GONE_ERROR_CODES = (1007, 1011)
 
 
 def normalize_error_code(error_code: Any) -> Optional[int]:
