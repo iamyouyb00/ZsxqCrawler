@@ -466,8 +466,25 @@ def collect_files(group_id: str, mode: Literal["latest", "incremental"] = "incre
                 if is_task_stopped(task_id):
                     return
 
-                add_task_log(task_id, "✅ 文件列表收集完成！")
-                update_task(task_id, "completed", "文件列表收集完成", result)
+                raw_collect_errors = getattr(downloader, "last_collect_errors", 0)
+                try:
+                    collect_errors = int(raw_collect_errors or 0)
+                except (TypeError, ValueError):
+                    collect_errors = 0
+
+                payload = dict(result) if isinstance(result, dict) else {"result": result}
+                if collect_errors:
+                    final_message = (
+                        f"文件列表收集完成（⚠️ 收集失败 {collect_errors} 次，列表可能不完整，可重试）"
+                    )
+                    payload["partial"] = True
+                    payload["errors"] = collect_errors
+                    payload["collect_errors"] = collect_errors
+                    add_task_log(task_id, f"⚠️ {final_message}")
+                else:
+                    final_message = "文件列表收集完成"
+                    add_task_log(task_id, "✅ 文件列表收集完成！")
+                update_task(task_id, "completed", final_message, payload)
             except Exception as e:
                 if not is_task_stopped(task_id):
                     add_task_log(task_id, f"❌ 文件列表收集失败: {str(e)}")

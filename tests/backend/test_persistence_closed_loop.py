@@ -1225,3 +1225,42 @@ class FileDatabaseNestedCommentParentTest(unittest.TestCase):
         finally:
             db.conn.close()
             tmp.cleanup()
+
+
+class FileCollectPartialVisibilityTest(unittest.TestCase):
+    def test_collect_files_marks_partial_when_collect_errors(self):
+        from unittest.mock import patch
+        from backend import file_routes
+
+        updates = []
+
+        class FakeDownloader:
+            last_collect_errors = 2
+
+            def __init__(self, *_a, **_k):
+                self.log_callback = None
+                self.stop_check_func = None
+
+            def collect_incremental_files(self):
+                return {"total_files": 3, "new_files": 1}
+
+        class FakePathManager:
+            def get_files_db_path(self, _group_id):
+                return os.path.join(tempfile.gettempdir(), "unused_files.db")
+
+        with patch.object(file_routes, "create_task", return_value="task-partial"), \
+             patch.object(file_routes, "update_task", side_effect=lambda *a, **k: updates.append(a)), \
+             patch.object(file_routes, "add_task_log", lambda *a, **k: None), \
+             patch.object(file_routes, "is_task_stopped", return_value=False), \
+             patch.object(file_routes, "get_cookie_for_group", lambda *a, **k: "cookie"), \
+             patch.object(file_routes, "_spawn_task_worker", lambda _tid, fn, *a, **k: fn(*a)), \
+             patch("backend.zsxq_file_downloader.ZSXQFileDownloader", FakeDownloader), \
+             patch("backend.db_path_manager.get_db_path_manager", return_value=FakePathManager()):
+            file_routes.collect_files("123", mode="incremental")
+        self.assertEqual(len(updates), 2)
+        _, status, message, payload = updates[-1]
+        self.assertEqual(status, "completed")
+        self.assertIn("收集失败 2 次", message)
+        self.assertTrue(payload.get("partial"))
+        self.assertEqual(payload.get("errors"), 2)
+        self.assertEqual(payload.get("collect_errors"), 2)
