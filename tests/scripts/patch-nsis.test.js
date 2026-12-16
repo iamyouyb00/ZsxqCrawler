@@ -5,10 +5,11 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { makeFixtureDir } = require("./test-fixtures");
-const { patchTemplates } = require("./patch-nsis");
+const { makeFixtureDir } = require("../fixtures/test-fixtures");
+const { patchTemplates } = require("../../scripts/patch-nsis");
 
-const sourceDir = path.join(__dirname, "..", "node_modules", "app-builder-lib", "templates", "nsis", "include");
+// 用例上移两级到 tests/scripts/，模板与安装器宏仍在仓库根下的 node_modules / assets
+const sourceDir = path.join(__dirname, "..", "..", "node_modules", "app-builder-lib", "templates", "nsis", "include");
 const files = ["allowOnlyOneInstallerInstance.nsh", "installUtil.nsh", "extractAppPackage.nsh"];
 const quiet = { log() {} };
 
@@ -63,7 +64,7 @@ test("patched templates retain old uninstaller and remove unsafe extraction fall
 // assets/installer.nsh is our own macro, not a patched template, and it is where the
 // silent "installer window flashes and closes" bug lived. Keep a source-level guard.
 test("customCheckAppRunning never falls through into the abort label", () => {
-  const source = fs.readFileSync(path.join(__dirname, "..", "assets", "installer.nsh"), "utf8");
+  const source = fs.readFileSync(path.join(__dirname, "..", "..", "assets", "installer.nsh"), "utf8");
   const rawLines = source.split(/\r?\n/);
   const lines = rawLines.map((line) => line.trim());
 

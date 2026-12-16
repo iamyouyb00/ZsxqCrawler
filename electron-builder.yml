@@ -10,7 +10,6 @@ npmRebuild: false
 
 files:
   - electron/**/*
-  - '!electron/**/*.test.js'
   - frontend/out/**/*
   - assets/**/*
   - '!assets/vendor/ffmpeg/**/*'

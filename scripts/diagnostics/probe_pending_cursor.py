@@ -1,6 +1,6 @@
 """验证 list_pending_images_recent 的游标语义：批量入库后是否会重复选中已入库图片。
 
-用法: python scripts/probe_pending_cursor.py <group_id>
+用法: python scripts/diagnostics/probe_pending_cursor.py <group_id>
 只读，不修改任何数据。
 """
 import os

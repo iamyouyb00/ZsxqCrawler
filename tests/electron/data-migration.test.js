@@ -5,8 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { makeFixtureDir } = require("../scripts/test-fixtures");
-const { migrateData, STATE_FILE } = require("./data-migration");
+const { makeFixtureDir } = require("../fixtures/test-fixtures");
+const { migrateData, STATE_FILE } = require("../../electron/data-migration");
 
 const quiet = { log() {}, warn() {} };
 

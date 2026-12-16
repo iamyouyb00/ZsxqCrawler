@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""`scripts/diag_rate_limit.py` 的口径测试：只解析文本，不碰网络与数据库。"""
+"""`scripts/diagnostics/diag_rate_limit.py` 的口径测试：只解析文本，不碰网络与数据库。"""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "diag_rate_limit.py"
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "diagnostics" / "diag_rate_limit.py"
 
 
 @pytest.fixture(scope="module")

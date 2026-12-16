@@ -20,7 +20,8 @@
 4. **等待必须可中断。**
    ``sleep_until_ready(should_stop=...)`` 每 0.5 秒检查停止标志，用户点「停止」立即返回。
 
-回归测试：``tests/test_rate_limit_guard.py``。
+回归测试：``tests/backend/test_rate_limit_and_partial_failure.py``、
+``tests/backend/test_favorites_sync_rate_limit.py``。
 """
 
 from __future__ import annotations

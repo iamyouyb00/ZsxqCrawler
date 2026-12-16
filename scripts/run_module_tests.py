@@ -30,7 +30,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 
-# 模块 -> 测试文件（相对 tests/）。顺序与「先核心链路、后外围」一致。
+# 模块 -> 测试文件（相对 tests/backend/）。顺序与「先核心链路、后外围」一致。
 MODULES: dict[str, dict] = {
     "image": {
         "label": "图片入库（回调/游标/预检/兜底）",
@@ -142,7 +142,7 @@ MODULES: dict[str, dict] = {
 
 
 def _discover_all() -> set[str]:
-    return {path.name for path in (ROOT / "tests").glob("test_*.py")}
+    return {path.name for path in (ROOT / "tests" / "backend").glob("test_*.py")}
 
 
 def _other_files() -> list[str]:
@@ -157,7 +157,7 @@ def _resolve(modules: list[str]) -> list[str]:
         raise SystemExit(
             f"未知模块: {', '.join(unknown)}\n可用模块: {', '.join(sorted(MODULES))}"
         )
-    tests_dir = ROOT / "tests"
+    tests_dir = ROOT / "tests" / "backend"
     paths: list[str] = []
     for name in modules:
         for filename in MODULES[name]["files"]:
@@ -183,7 +183,7 @@ def main(argv=None) -> int:
         for name, cfg in MODULES.items():
             print(f"\n  {name:10s} {cfg['label']}")
             for filename in cfg["files"]:
-                mark = "" if (ROOT / "tests" / filename).is_file() else "  [缺失]"
+                mark = "" if (ROOT / "tests" / "backend" / filename).is_file() else "  [缺失]"
                 print(f"             - {filename}{mark}")
             print(f"             提示: {cfg['hint']}")
         other = _other_files()

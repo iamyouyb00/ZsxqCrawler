@@ -4,7 +4,7 @@ import test from 'node:test';
 import {
   createImageLoadQueue,
   DEFAULT_IMAGE_LOAD_LIMITS,
-} from '../src/lib/image-load-queue.ts';
+} from '../../frontend/src/lib/image-load-queue.ts';
 
 function flush() {
   return new Promise((resolve) => setImmediate(resolve));

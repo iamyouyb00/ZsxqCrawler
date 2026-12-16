@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 
-const root = path.join(__dirname, "..");
+const root = path.join(__dirname, "..", "..");
 
 const readText = (relative) => fs.readFileSync(path.join(root, relative)).toString("latin1");
 

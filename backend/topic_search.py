@@ -13,7 +13,7 @@
 - 索引由 `index_topic()` 从库里聚合正文重建，调用方负责放在同一个事务里（采集导入路径）。
 - 老库没有索引时 `table_exists()` 为 False，搜索退回 LIKE；用 `scripts/rebuild_fts.py` 补。
 
-回归用例：`tests/test_topic_search_fts.py`。
+回归用例：`tests/backend/test_topic_search_fts.py`。
 """
 
 from __future__ import annotations

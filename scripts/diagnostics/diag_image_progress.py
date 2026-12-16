@@ -1,7 +1,7 @@
 """图片入库进度诊断。
 
 用法:
-    python scripts/diag_image_progress.py [group_id ...]
+    python scripts/diagnostics/diag_image_progress.py [group_id ...]
 
 输出每个群三库（topics/files/columns）的：
 - 总数 / 已入库 / 待入库 / 已跳过

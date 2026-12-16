@@ -11,7 +11,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-const ROOT = path.join(__dirname, "..");
+const ROOT = path.join(__dirname, "..", "..");
 // 每个测试进程独立目录：node --test 默认并行跑多个用例文件，共享同一个
 // fixture 根时 Windows 上创建/删除 junction 会互相干扰（表现为偶发失败）。
 const FIXTURE_ROOT = path.join(ROOT, ".pytest_tmp", "node-fixtures", String(process.pid));

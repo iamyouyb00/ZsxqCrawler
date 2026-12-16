@@ -14,11 +14,11 @@
 
 前端 TypeScript
   4. tsc --noEmit  全部 .ts/.tsx 类型检查（等价于 npm run typecheck）
-  5. 前端逻辑       frontend/tests/*.test.mjs（node --test，纯逻辑不渲染组件）
+  5. 前端逻辑       tests/frontend/*.test.mjs（node --test，纯逻辑不渲染组件）
 
 桌面外壳与构建脚本
-  6. node --check  逐个检查 electron/ 与 scripts/ 下所有 .js 语法
-  7. node --test   electron/*.test.js 与 scripts/*.test.js（逻辑回归）
+  6. node --check  逐个检查 electron/、scripts/ 与 tests/ 下所有 .js 语法
+  7. node --test   tests/electron/*.test.js 与 tests/scripts/*.test.js（逻辑回归）
 
 文档一致性
   8. 接口面        backend/main.py 中 @app.* 装饰器数量与 api.ts 调用面
@@ -173,7 +173,11 @@ def check_tsc() -> Result:
 
 def check_node_syntax() -> Result:
     node = "node"
-    targets = sorted((ROOT / "electron").glob("*.js")) + sorted((ROOT / "scripts").glob("*.js"))
+    targets = (
+        sorted((ROOT / "electron").glob("*.js"))
+        + sorted((ROOT / "scripts").glob("*.js"))
+        + sorted((ROOT / "tests").rglob("*.js"))
+    )
     failures = []
     for path in targets:
         code, out = run([node, "--check", str(path)], timeout=120)
@@ -207,7 +211,7 @@ def check_node_shell_tests() -> Result:
     return _run_node_tests(
         "Electron / 构建脚本测试",
         ROOT,
-        ("electron/*.test.js", "scripts/*.test.js"),
+        ("tests/electron/*.test.js", "tests/scripts/*.test.js"),
     )
 
 
@@ -215,8 +219,8 @@ def check_node_frontend_tests() -> Result:
     """前端纯逻辑测试（不渲染组件，只测参数拼装与字符串处理）。"""
     return _run_node_tests(
         "前端逻辑测试",
-        ROOT / "frontend",
-        ("tests/*.test.mjs", "tests/*.test.js"),
+        ROOT,
+        ("tests/frontend/*.test.mjs", "tests/frontend/*.test.js"),
     )
 
 

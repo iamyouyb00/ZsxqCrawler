@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { apiClient, mergeAbortSignals } from '../src/lib/api.ts';
-import { getSafeHttpUrl } from '../src/lib/safe-url.ts';
-import { claimUniqueLogEvent, isTerminalTaskStatus } from '../src/lib/task-log-utils.ts';
+import { apiClient, mergeAbortSignals } from '../../frontend/src/lib/api.ts';
+import { getSafeHttpUrl } from '../../frontend/src/lib/safe-url.ts';
+import { claimUniqueLogEvent, isTerminalTaskStatus } from '../../frontend/src/lib/task-log-utils.ts';
 
 function installAbortableFetch(t) {
   const originalFetch = globalThis.fetch;

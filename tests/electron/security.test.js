@@ -7,7 +7,7 @@ const test = require("node:test");
 const {
   getContentSecurityPolicy, getGroupDownloadsDir, getInlineScriptHashes, getTrustedOrigin,
   isAllowedLocalUrl, isAllowedNavigationRoute, isSafeExternalUrl, isValidGroupId,
-} = require("./security");
+} = require("../../electron/security");
 
 test("groupId accepts only positive decimal IDs without path syntax", () => {
   for (const groupId of [1, 123456789, "1", "123456789", "001"]) {

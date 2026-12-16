@@ -1,4 +1,4 @@
-"""验证单张图片能否下载并判断占位图/过期。用法: python scripts/probe_image_fetch.py <group_id> <n>"""
+"""验证单张图片能否下载并判断占位图/过期。用法: python scripts/diagnostics/probe_image_fetch.py <group_id> <n>"""
 import os
 import sys
 

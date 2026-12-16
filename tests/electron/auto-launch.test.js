@@ -5,9 +5,9 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { makeFixtureDir } = require("../scripts/test-fixtures");
+const { makeFixtureDir } = require("../fixtures/test-fixtures");
 
-const { createAutoLaunch, isEphemeralExecutable } = require("./auto-launch");
+const { createAutoLaunch, isEphemeralExecutable } = require("../../electron/auto-launch");
 
 function makePrefsPath(name) {
   const dir = makeFixtureDir("auto-launch-");

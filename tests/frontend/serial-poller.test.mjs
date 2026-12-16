@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { createSerialPoller } from '../src/lib/serial-poller.ts';
+import { createSerialPoller } from '../../frontend/src/lib/serial-poller.ts';
 
 async function flushPromises() {
   for (let index = 0; index < 8; index += 1) await Promise.resolve();

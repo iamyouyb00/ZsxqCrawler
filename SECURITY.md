@@ -105,7 +105,7 @@
 
 ```powershell
 # 安全相关回归（令牌、路径穿越、URL 校验、凭据加密）
-.\.venv\Scripts\python.exe -m pytest tests\test_security_hardening.py tests\test_secret_store.py -q
+.\.venv\Scripts\python.exe -m pytest tests\backend\test_security_hardening.py tests\test_secret_store.py -q
 # Electron 侧 CSP 与导航白名单
 node --test electron\security.test.js
 # 全量门禁

@@ -5,10 +5,10 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { makeFixtureDir } = require("./test-fixtures");
-const { checkReleaseGate } = require("./release-gate");
+const { makeFixtureDir } = require("../fixtures/test-fixtures");
+const { checkReleaseGate } = require("../../scripts/release-gate");
 
-const root = path.join(__dirname, "..");
+const root = path.join(__dirname, "..", "..");
 
 // 测试夹具固定落在仓库内：受限 TEMP（沙箱/企业策略）下 mkdtempSync 会被
 // EPERM 拒绝，而静态门禁必须在任何环境都能跑。

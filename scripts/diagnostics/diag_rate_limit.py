@@ -14,8 +14,8 @@
 
 典型用法：
 
-    python scripts/diag_rate_limit.py --log "%APPDATA%\\zsxq-crawler-desktop\\output\\logs\\2026\\12\\15\\app.log"
-    python scripts/diag_rate_limit.py --log app.log --since "11:08" --json
+    python scripts/diagnostics/diag_rate_limit.py --log "%APPDATA%\\zsxq-crawler-desktop\\output\\logs\\2026\\12\\15\\app.log"
+    python scripts/diagnostics/diag_rate_limit.py --log app.log --since "11:08" --json
 """
 
 from __future__ import annotations

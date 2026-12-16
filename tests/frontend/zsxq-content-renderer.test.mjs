@@ -5,7 +5,7 @@ import {
   createSafeHtmlWithHighlight,
   extractPlainText,
   renderZsxqContent,
-} from '../src/lib/zsxq-content-renderer.ts';
+} from '../../frontend/src/lib/zsxq-content-renderer.ts';
 
 test('普通 HTML 与 onerror 属性只作为转义文本显示', () => {
   const rendered = renderZsxqContent('<img src=x onerror="alert(1)">A & B');

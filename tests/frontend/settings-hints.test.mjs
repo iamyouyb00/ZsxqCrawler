@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+const SRC = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'frontend', 'src');
 
 function read(relative) {
   return readFileSync(join(SRC, relative), 'utf8');

@@ -1,4 +1,4 @@
-"""查看最近任务与日志。用法: python scripts/diag_tasks.py [limit]"""
+"""查看最近任务与日志。用法: python scripts/diagnostics/diag_tasks.py [limit]"""
 import os
 import sqlite3
 import sys

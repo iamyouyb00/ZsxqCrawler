@@ -9,7 +9,19 @@
 
 ## [未发布]
 
-（暂无）
+- **测试目录集中整理**：全部自动化用例统一收口到仓库根 `tests/` 下，按被测对象划分为
+  `tests/backend/`（原 `tests/test_*.py`，52 个）、`tests/frontend/`（原 `frontend/tests/*.test.mjs`，9 个）、
+  `tests/electron/`（原 `electron/*.test.js`，3 个）、`tests/scripts/`（原 `scripts/*.test.js`，3 个）、
+  `tests/fixtures/`（原 `scripts/test-fixtures.js`）；`tests/conftest.py` 留在根上继续覆盖全部 pytest 用例。
+  同步改依赖路径：`scripts/run_module_tests.py`（指向 `tests/backend/`）、`scripts/static_check.py`
+  （Node 用例与语法检查指向新目录）、`package.json`（`npm test` → `tests/electron` + `tests/scripts`）、
+  `frontend/package.json`（`npm --prefix frontend test` → `node --test ../tests/frontend/*.test.mjs`）、
+  Electron/前端用例内部的 `require` 与源码相对路径；`electron-builder.yml` 去掉已失效的
+  `!electron/**/*.test.js` 排除项。文档（`AGENTS.md`、`docs/测试手册.md`、`docs/开发指南.md` 等）
+  路径引用一并更新，`docs/测试手册.md` 新增 §1.4「测试目录结构」。
+- **运维脚本分组**：8 个只读诊断/探针脚本（`diag_*.py`、`probe_*.py`）从 `scripts/` 根移到
+  `scripts/diagnostics/`，`scripts/` 根只保留构建、发版、迁移与门禁入口脚本；文档与
+  `test_diag_rate_limit.py` 的脚本路径同步更新；顺手清理仓库根 8 个 gitignore 的 `zsxq-tests-*` 测试临时目录。
 
 ---
 

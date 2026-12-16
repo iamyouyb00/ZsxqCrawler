@@ -65,14 +65,14 @@
   `database is locked`（不等 busy_timeout，避免自死锁），函数内部做了有界重试仍可能失败。
   调用方**只有成功才能计 skipped**，否则日志会虚报（曾出现「日志跳过 324 / 库里 169 行」），
   而且那些图仍留在 pending，下一轮会把确认的死链再请求一遍。回归测试
-  `tests/test_image_skip_mark_persistence.py`。
+  `tests/backend/test_image_skip_mark_persistence.py`。
 - **手动停止 ≠ 中断**：`image_backfill_progress` 的 `state=stopped` 表示用户点了「停止」，
   启动续跑（`list_incomplete_groups()` 只认 `running`）不会捞它；崩溃/关窗/达上限仍留
   `running`，下次启动自动续跑。写入口只有 `POST /api/tasks/{id}/stop` →
   `mark_image_backfill_stopped()`，不要在任务线程里自己判。收尾批次还会写一次
   `update_progress`，其 UPSERT 用 `CASE` 保证 `stopped` 不被 `running` 顶掉；用户再点
   「图片入库」时 `mark_running()` 会改回 `running` 并重新计数。回归测试
-  `tests/test_image_backfill_progress.py`（`test_mark_stopped_excluded_from_resume` 等 4 项）。
+  `tests/backend/test_image_backfill_progress.py`（`test_mark_stopped_excluded_from_resume` 等 4 项）。
 - **话题批量入库必须原子**：`import_topic_data(..., atomic=True)`（SAVEPOINT/ROLLBACK），
   否则失败会留下半成品话题并虚报成功；`store_batch_data` 已按此实现并把失败计入 `stats['errors']`。
 - **长任务不要挂在后端进程里**：后端 uvicorn 曾被外部终止（无崩溃栈），全量图片入库要用
@@ -92,7 +92,7 @@
   正常收敛（不足一页/空页）时才删除旧条目；被 1059 打断、整页重复、达到翻页上限都算不完整，
   只增量 upsert。另有 `PLATFORM_FAVORITE_SHRINK_MIN=3` 骤减保护：缓存≥3 条而本轮不足一半时
   保留旧缓存。平台会给出 `succeeded=true` 但只回 1 条的限流响应，硬覆盖会把用户收藏清空。
-  回归测试 `tests/test_favorites_sync_guard.py`。
+  回归测试 `tests/backend/test_favorites_sync_guard.py`。
 - Cookie 偶发 `code=401, Unauthorized` 但配置内 Cookie 仍能拉图时，优先核对账号库回退逻辑，
   不要直接判"Cookie 全失效"。
 
@@ -183,7 +183,7 @@
 |------|----------|----------|
 | 图片反复闪烁/抖动 | 失败一次就切换来源（local→network）并替换 DOM 元素，重新发起请求；修复入口插在文档流里，出现/消失改变高度 | `ImageGallery.tsx`：来源只由 props 决定、`<img>` 常驻、失败就地重试、修复入口改浮层 |
 | 显示「本地」但迟迟不加载 | 浏览器对同一 origin 只开 6 条连接；网络图走 `/api/proxy-image` 每次要等远端（最长 20s）。一个群 8000 张图只有几百张入库，翻到图片多的一页时 6 条连接全被代理请求占满，本地 BLOB 排在队尾 | 前端 `image-load-queue.ts` 本地/网络分流限流（本地 4 + 网络 2，合计不超过同源 6）；后端 `image_request_pool.py` 让代理下载走独立执行器，不占默认 40 线程池 |
-| **安装版整页图片全白**（开发模式正常） | 打包后前端由静态服务在随机端口提供，图片全部来自 `http://127.0.0.1:<backendPort>`，与页面**不同源**。CSP 的 `img-src` 若只写 `'self'`，浏览器会在发起请求前就拦掉所有 `<img>`：接口正常、控制台报 `violates ... img-src`、后端日志里**收不到任何图片请求** | `electron/security.js` 的 `getContentSecurityPolicy()`：`img-src` 必须显式带上 `http://127.0.0.1:<backendPort>`（dev 用 `http://127.0.0.1:*`）；回归用例在 `electron/security.test.js` |
+| **安装版整页图片全白**（开发模式正常） | 打包后前端由静态服务在随机端口提供，图片全部来自 `http://127.0.0.1:<backendPort>`，与页面**不同源**。CSP 的 `img-src` 若只写 `'self'`，浏览器会在发起请求前就拦掉所有 `<img>`：接口正常、控制台报 `violates ... img-src`、后端日志里**收不到任何图片请求** | `electron/security.js` 的 `getContentSecurityPolicy()`：`img-src` 必须显式带上 `http://127.0.0.1:<backendPort>`（dev 用 `http://127.0.0.1:*`）；回归用例在 `tests/electron/security.test.js` |
 
 关键约束：
 
@@ -219,25 +219,25 @@
 - **revision 只在"数据真的可能变了"时 +1**：`runtime_state.bump_data_revision()` 只在任务进入
   `completed/failed/cancelled`（`update_task` 收尾）、`/api/import/confirm*` 成功、删除群/话题/文件库、
   重置全部数据之后调用。`running` 之类的中间状态推进修订号等于没做优化（前端每轮都会刷新）。
-  回归 `tests/test_overview_revision.py`（4 项）。
+  回归 `tests/backend/test_overview_revision.py`（4 项）。
 - **后台刷新参数统一在 `[runtime]` 段**（`backend/runtime_settings.py`）：间隔毫秒、TTL 秒、
   手动同步冷却、出网闸门开关。默认值必须等于历史写死的常量（`groups_cache_ttl=60`、
   `groups_failure_ttl=30`、`account_detect_ttl=300`、`account_detect_failure_ttl=30`），否则升级会静默改变行为。
   读取走 `load_runtime_settings()`（2 秒进程内缓存）；保存后必须调 `invalidate_runtime_settings_cache()`，
   保证"不重启生效"。UI 唯一入口：采集中心 `CollectionPacingCards` →「后台刷新与探测」→ `RuntimeSettingsDialog`。
 - **每个可调参数都要写清「改了会怎样」**：设置项旁边必须有说明（调大/调小的后果、单位换算、
-  影响哪条链路）。新增参数不写说明会被 `frontend/tests/settings-hints.test.mjs` 拦下。
+  影响哪条链路）。新增参数不写说明会被 `tests/frontend/settings-hints.test.mjs` 拦下。
   另外**不允许出现改了不生效的控件**：下载设置的「每批文件数」在后端只有 `download_files_per_batch`
   一个字段（`/api/settings/downloader` 的 `long_delay_interval`），不能再单独摆一个输入框。
   这类"看着能调、其实没提交"的控件比缺说明更坑，合并前实测过：改它保存后接口里根本没有该字段。
 - **出网闸门（`backend/request_gate.py`）three 条硬约束**：只让"最小间隔"、**不把采集长休眠算进去**
   （否则概览页会被排过 12s 超时）；等待有上限，超时**降级放行**不报错；用户手动同步（`via_user=True`）不过闸门。
   采集侧登记在 `CrawlPacer.next_delay()`，探测侧登记/等待在 `fetch_groups_from_api(via_user=)`。
-  默认关闭（`share_request_gate=false`）。回归 `tests/test_runtime_settings.py`（7 项）。
+  默认关闭（`share_request_gate=false`）。回归 `tests/backend/test_runtime_settings.py`（7 项）。
 - **启动补跑必须落盘去重**：`schedule_manager` 的 `_fired_sessions`（「该时段实例已补跑过」）要写进
   `schedule_history.json`（键 `fired_sessions`，`prune_session_keys()` 只留今天/昨天/明天）。只放内存的话
   每次重启都会把当天跑完的时段再补一遍：实测 3 分钟重启两次 → 同一 08:00-09:00 补采两次，附带两次平台
-  `1059`。回归 `tests/test_schedule_catch_up.py::test_catch_up_not_repeated_after_restart`。
+  `1059`。回归 `tests/backend/test_schedule_catch_up.py::test_catch_up_not_repeated_after_restart`。
 
 ---
 
@@ -253,7 +253,7 @@
   前端视频区块与 `getLocalVideoUrl` 仍在（数据存在才显示），不要再往表里写。
 - 历史数据清理用 `scripts/purge_videos.py`：默认只读预览，`--apply` 才删 `videos` 行与
   `column_videos/`；判定口径与代码一致（只处理纯数字群目录）。
-- 回归用例 `tests/test_columns_video_policy.py`（3 项）锁住「不写 videos / 图片仍入库 /
+- 回归用例 `tests/backend/test_columns_video_policy.py`（3 项）锁住「不写 videos / 图片仍入库 /
   旧行仍可读」。改了采集详情入库逻辑要先跑它。
 
 ---
@@ -273,7 +273,7 @@
 - 功能拦截：导出类接口挂 `require_export_license` → `check_feature_access("export")`。
   **当前默认关闭授权体系**：`ZSXQ_LICENSE_DISABLED` 默认 `1`，试用期无限长、所有功能放行；
   要恢复正式校验，设 `ZSXQ_LICENSE_DISABLED=0`，再按需设 `ZSXQ_LICENSE_ENFORCE=1`。
-- 回归：`tests/test_license_signature.py`（含「任意字符串不能激活」「改库无效」
+- 回归：`tests/backend/test_license_signature.py`（含「任意字符串不能激活」「改库无效」
   「导出接口必须挂闸门」「临时关闭时试用无限长」）。改授权必须先跑它。
 
 ### 凭据（`backend/secret_store.py`）
@@ -287,12 +287,12 @@
 - **启动自愈**：`_heal_config_cookie()` 在 lifespan 里跑一次——config 的 Cookie 格式坏或已
   确认 401、而账号库里有合法值时，用后者加密写回 config.toml（留
   `config.toml.bak-cookie-<时间戳>` 备份），并清账号探测缓存与爬虫实例。每进程只尝试一次，
-  账号库也没有合法值时不动配置。回归 `tests/test_cookie_fallback_and_sync.py`。
+  账号库也没有合法值时不动配置。回归 `tests/backend/test_cookie_fallback_and_sync.py`。
 - 历史明文自动迁移：`load_config()` 首次读取时就地改写 config.toml；
   `AccountsSQLManager._ensure_schema()` 启动时把账号库明文行加密。都不需要手工脚本。
 - 非 Windows 平台没有等价系统方案且离线打包不允许新依赖，那里保持明文并告警——
   这是已知限制，不要在文档里写成「已加密」。
-- 回归：`tests/test_secret_store.py`。**不要**在日志、异常、接口回显里打印 Cookie 明文。
+- 回归：`tests/backend/test_secret_store.py`。**不要**在日志、异常、接口回显里打印 Cookie 明文。
 
 ---
 
@@ -330,12 +330,12 @@
 - **收藏同步遇 1059 回 429，不回 502**：1059 是账号级风控不是服务端故障，回 502 会让前端
   当「后端挂了」、用户连点就连吃两个 502；首屏就撞冷却时也必须 429，不能返回「同步成功 0 条」
   （那看起来像平台收藏被清空）。两条路径都在写库之前拦下，文案带剩余冷却秒数与「本次未改动本地缓存」。
-  回归 `tests/test_favorites_sync_rate_limit.py`。
+  回归 `tests/backend/test_favorites_sync_rate_limit.py`。
 - 判断是否真的入库，看库里的行数与 `pending`，不看任务状态——见 1.1。
 
-回归：`tests/test_rate_limit_and_partial_failure.py`（8 项）、
-`tests/test_outbound_queue_and_favorites.py`（9 项）、
-`tests/test_topic_import_atomicity.py::test_store_batch_counts_platform_refusal_as_error`。
+回归：`tests/backend/test_rate_limit_and_partial_failure.py`（8 项）、
+`tests/backend/test_outbound_queue_and_favorites.py`（9 项）、
+`tests/backend/test_topic_import_atomicity.py::test_store_batch_counts_platform_refusal_as_error`。
 
 ---
 
@@ -349,7 +349,7 @@
 - **为什么自己切 bigram**：`unicode61` 把整段汉字当一个 token，搜「增长」匹配不到「业绩增长」；
   `trigram` 要求查询 ≥3 字符，而中文两字词（「复盘」「招聘」）最常见。索引侧与查询侧必须
   **用同一套切分**（`[\u4e00-\u9fff]+|[A-Za-z0-9_]{2,}`，汉字取相邻双字、英文取整词），
-  任一侧改了都会静默搜不到——回归 `tests/test_topic_search_fts.py` 锁的就是这条对称性。
+  任一侧改了都会静默搜不到——回归 `tests/backend/test_topic_search_fts.py` 锁的就是这条对称性。
 - **单字查询返回 None**：调用方必须退回 LIKE。不要为了「增」这种单字查询去改索引结构。
 - **写入时机**：`_import_topic_data_once` 在 RELEASE SAVEPOINT 之前调 `index_topic()`，
   与话题同一事务；索引失败只损失搜索速度，不能阻断导入。
@@ -386,7 +386,11 @@
    .\.venv\Scripts\python.exe scripts\static_check.py
    ```
 2. **新增测试文件要登记两处**：`scripts/run_module_tests.py` 的模块清单、`docs/测试手册.md`
-   的用例清单表；否则静态门禁/文档一致性检查会发现不了它。
+   的用例清单表；否则静态门禁/文档一致性检查会发现不了它。所有自动化用例统一放在仓库根
+   `tests/` 下：`tests/backend/`（pytest 用例，`tests/conftest.py` 留在根）、`tests/frontend/`
+   （`*.test.mjs`）、`tests/electron/` 与 `tests/scripts/`（`*.test.js`）、`tests/fixtures/`
+   （Node 共用夹具 `test-fixtures.js`）。新增用例按被测对象放进对应子目录，不要再放回
+   `frontend/`、`electron/` 或 `scripts/`。
 3. **CI 是硬约束，不是建议**：`.github/workflows/ci.yml` 在 push/PR 时跑全量 pytest、ruff、
    mypy 基线对比、前端 tsc/node --test/eslint、Electron 测试与 `static_check.py`。
    本地能过、CI 过不了通常说明依赖没装全（尤其 `frontend/node_modules`）。
@@ -410,7 +414,7 @@
    且 `blob_skip_at` 只来自 1007/1011/missing，不来自 1059/网络错误。
 6. **测试临时目录不要写系统 TEMP**：受限环境（沙箱/企业策略）下 `mkdtemp` 会直接失败。
    Python 侧用 pytest 的 `tmp_path`（`--basetemp=.pytest_tmp/base`），Node 侧用
-   `scripts/test-fixtures.js` 的 `makeFixtureDir()`，需要显式覆盖时设 `ZSXQ_TEST_TMP`。
+   `tests/fixtures/test-fixtures.js` 的 `makeFixtureDir()`，需要显式覆盖时设 `ZSXQ_TEST_TMP`。
 7. 导出行为（Markdown / ZIP / PDF / DOCX）是独立回归面，**不要为了图片链路改动它们的行为**。
    授权闸门只决定"能否导出"，不改变导出内容。
 8. 编码：Windows 环境下 PowerShell 读中文先设
@@ -462,7 +466,7 @@
    留在 main（`_invalidate_group_storage_cache()` 原地清空它），`crawl_routes` 拿到的是**同一个
    dict 对象**，不是副本——各持一份会出现「清了一边、另一边仍命中旧值」。测试里若要替换这份缓存，
    必须把新 dict 同时挂到 `main` 与 `crawl_routes` 两个模块上，否则身份断裂、失效不生效
-   （`tests/test_group_list_cache.py::test_storage_sizes_cached_until_invalidated` 就是这么写的）。
+   （`tests/backend/test_group_list_cache.py::test_storage_sizes_cached_until_invalidated` 就是这么写的）。
    目录扫描 TTL / 群体积 TTL 两个常量随域搬进 `crawl_routes`（含 `os.environ` 覆盖，语义不变）、
    群详情域（`group_routes` 7 条路由 + 9 个对象：`{id}/info`、`meta`、`digests`、`digests/fetch`、
    `stats`、`gap-candidates`、`database-info`，含 `DigestFetchRequest`/`fetch_group_digests`(172 行)/
@@ -498,7 +502,7 @@
    （与清空话题库/文件库共用）、`_group_storage_cache` 与锁（**按对象身份**，只删本群体积条目）。
    正文沿用 main 私有名，模块内用同名占位符承接，`configure()` 用 `globals().update()` 替换。
    **ruff --fix 会吃掉「只被测试 patch 的 re-export」**：第十三刀搬完 main 里 `_page_cache_put`/
-   `get_cookie_for_group` 变成未使用导入被自动删除，`tests/test_image_backfill_cookie_precheck.py`
+   `get_cookie_for_group` 变成未使用导入被自动删除，`tests/backend/test_image_backfill_cookie_precheck.py`
    与 `test_rate_limit_and_partial_failure.py` 当场 AttributeError；第十四刀同一坑再犯一次：
    `task_logs`/`task_log_offsets`/`task_log_sequences`/`task_log_metadata`/`sse_connections`/
    `_log_absolute_range`/`pause_task`/`resume_task`/`read_task_log_file`/`get_data_revision`
@@ -645,20 +649,20 @@
 | `backend/image_request_pool.py` | 代理下载独立执行器与失败负缓存（避免占满通用线程池） |
 | `frontend/src/components/ImageGallery.tsx` | 图片墙：视口内加载、本地/网络分流限流、失败就地重试、修复入口 |
 | `frontend/src/lib/image-load-queue.ts` | 图片加载闸门：本地优先、网络限流，保证本地 BLOB 不被排队 |
-| `scripts/diag_image_progress.py` | 进度/签名/失败分布诊断（真实 schema：`blob_skip_at`/`blob_fail_count`/`original_url`） |
-| `scripts/probe_pending_cursor.py` | 待入库游标不重不漏验证 |
-| `scripts/probe_image_fetch.py` | 真实可下载且非占位图验证 |
-| `scripts/diag_image_reachability.py` | 可达性统计（明明能下却没下的） |
-| `tests/test_image_pending_order.py` | 新话题优先、游标不重不漏 |
-| `tests/test_image_backfill_progress.py` | 进度表状态机、续跑、完成度口径 |
-| `tests/test_image_backfill_cookie_precheck.py` | Cookie 预检分级、失效即停 |
-| `tests/test_image_refresh_errors.py` | 1007/1011/网络/业务失败分类 |
-| `tests/test_image_refresh_transient.py` | 网络/5xx/429 退避重试、耗尽标 `transient` |
-| `tests/test_image_failure_counting.py` | 失败必计数、达阈值才跳过、重置可救回 |
-| `tests/test_image_save_policy.py` | 全局开关、代理不回填、来源、话题防重/删除/并发关闭 |
-| `tests/test_image_transient_failure.py` | 1059 等临时故障永不写 `blob_skip_at` |
-| `tests/test_topic_import_atomicity.py` | 话题原子入库、失败整体回滚并计 `errors` |
-| `tests/test_image_url_fallback.py` | URL 兜底与历史补齐 |
+| `scripts/diagnostics/diag_image_progress.py` | 进度/签名/失败分布诊断（真实 schema：`blob_skip_at`/`blob_fail_count`/`original_url`） |
+| `scripts/diagnostics/probe_pending_cursor.py` | 待入库游标不重不漏验证 |
+| `scripts/diagnostics/probe_image_fetch.py` | 真实可下载且非占位图验证 |
+| `scripts/diagnostics/diag_image_reachability.py` | 可达性统计（明明能下却没下的） |
+| `tests/backend/test_image_pending_order.py` | 新话题优先、游标不重不漏 |
+| `tests/backend/test_image_backfill_progress.py` | 进度表状态机、续跑、完成度口径 |
+| `tests/backend/test_image_backfill_cookie_precheck.py` | Cookie 预检分级、失效即停 |
+| `tests/backend/test_image_refresh_errors.py` | 1007/1011/网络/业务失败分类 |
+| `tests/backend/test_image_refresh_transient.py` | 网络/5xx/429 退避重试、耗尽标 `transient` |
+| `tests/backend/test_image_failure_counting.py` | 失败必计数、达阈值才跳过、重置可救回 |
+| `tests/backend/test_image_save_policy.py` | 全局开关、代理不回填、来源、话题防重/删除/并发关闭 |
+| `tests/backend/test_image_transient_failure.py` | 1059 等临时故障永不写 `blob_skip_at` |
+| `tests/backend/test_topic_import_atomicity.py` | 话题原子入库、失败整体回滚并计 `errors` |
+| `tests/backend/test_image_url_fallback.py` | URL 兜底与历史补齐 |
 | `scripts/run_module_tests.py` | 模块 → 测试文件映射（新增测试必须登记） |
 | `docs/测试手册.md` | 用例清单与第 4 节图片专项验证（T1–T4） |
 | `backend/runtime_state.py` | 进程内任务/日志/SSE 状态容器与锁；新路由从这里 import，不要再加到 `main.py` |

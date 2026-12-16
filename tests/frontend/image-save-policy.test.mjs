@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-import { apiClient } from '../src/lib/api.ts';
+import { apiClient } from '../../frontend/src/lib/api.ts';
 
 function captureFetch(t) {
   const originalFetch = globalThis.fetch;
@@ -76,7 +76,7 @@ test('网络图片与本地图片使用不同安全地址', () => {
 
 test('图片来源变化后重新加载本地图片，来源判定兼容 account|local', () => {
   const source = readFileSync(
-    new URL('../src/components/ImageGallery.tsx', import.meta.url),
+    new URL('../../frontend/src/components/ImageGallery.tsx', import.meta.url),
     'utf8',
   );
 
@@ -92,7 +92,7 @@ test('图片来源变化后重新加载本地图片，来源判定兼容 account
 
 test('图片墙提供人为修复入口并真正调用后端重试接口', () => {
   const source = readFileSync(
-    new URL('../src/components/ImageGallery.tsx', import.meta.url),
+    new URL('../../frontend/src/components/ImageGallery.tsx', import.meta.url),
     'utf8',
   );
 
@@ -109,7 +109,7 @@ test('图片墙提供人为修复入口并真正调用后端重试接口', () =>
 
 test('图片墙按视口懒加载并限制网络图并发，避免本地图排队', () => {
   const source = readFileSync(
-    new URL('../src/components/ImageGallery.tsx', import.meta.url),
+    new URL('../../frontend/src/components/ImageGallery.tsx', import.meta.url),
     'utf8',
   );
 

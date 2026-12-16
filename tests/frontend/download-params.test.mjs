@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { apiClient } from '../src/lib/api.ts';
+import { apiClient } from '../../frontend/src/lib/api.ts';
 
 /**
  * 下载请求体构造：此前用真值判断（`if (timeRange.lastDays)`）会静默丢掉
