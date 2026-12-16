@@ -310,6 +310,22 @@ def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
         raise HTTPException(status_code=500, detail=f"启动专栏采集失败: {str(e)}")
 
 
+async def _wait_rate_limit_cooldown(task_id: str) -> bool:
+    """后台专栏任务遇到账号级 1059 冷却时让路（可被停止打断）。"""
+    notified = False
+    while rate_limit_guard.should_defer():
+        if is_task_stopped(task_id):
+            return False
+        if not notified:
+            add_task_log(
+                task_id,
+                f"⏳ 账号处于 1059 冷却中（剩余 {int(rate_limit_guard.wait_seconds())} 秒），等待后继续...",
+            )
+            notified = True
+        await asyncio.sleep(1)
+    return not is_task_stopped(task_id)
+
+
 async def _fetch_column_topics_page(
     topics_url: str,
     headers: Dict[str, str],
@@ -322,6 +338,8 @@ async def _fetch_column_topics_page(
     requests_used = 0
     for retry in range(max_retries):
         if is_task_stopped(task_id):
+            break
+        if not await _wait_rate_limit_cooldown(task_id):
             break
 
         if retry > 0:
@@ -365,6 +383,8 @@ async def _fetch_column_topics_page(
         if not topics_data.get('succeeded'):
             error_code = topics_data.get('code', 'unknown')
             error_message = topics_data.get('error_message', '未知错误')
+            if str(error_code) == '1059':
+                _note_rate_limit("columns_topics")
 
             if should_retry_api_code(error_code, retry, max_retries):
                 wait_time = retry_wait_seconds(retry)
@@ -382,6 +402,7 @@ async def _fetch_column_topics_page(
             break
 
         topics_list = topics_data.get('resp_data', {}).get('topics', [])
+        rate_limit_guard.mark_success()
         if retry > 0:
             add_task_log(task_id, f"   ✅ 文章列表重试成功 (第{retry+1}次尝试)")
         break
@@ -620,6 +641,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 for retry in range(max_retries):
                     if is_task_stopped(task_id):
                         break
+                    if not await _wait_rate_limit_cooldown(task_id):
+                        break
                     
                     # 检查是否需要长休眠
                     if request_count > 0 and request_count % items_per_batch == 0:
@@ -656,6 +679,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                     if not detail_data.get('succeeded'):
                         error_code = detail_data.get('code')
                         error_message = detail_data.get('error_message', '未知错误')
+                        if str(error_code) == '1059':
+                            _note_rate_limit("columns_detail")
                         
                         if should_retry_api_code(error_code, retry, max_retries):
                             wait_time = retry_wait_seconds(retry)
@@ -673,6 +698,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             break
                     else:
                         # 成功获取详情
+                        rate_limit_guard.mark_success()
                         topic_detail = detail_data.get('resp_data', {}).get('topic', {})
                         if retry > 0:
                             add_task_log(task_id, f"      ✅ 重试成功 (第{retry+1}次尝试)")
