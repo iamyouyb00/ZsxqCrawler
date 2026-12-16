@@ -476,6 +476,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         for retry in range(max_retries):
             if is_task_stopped(task_id):
                 break
+            if not await _wait_rate_limit_cooldown(task_id):
+                break
             
             try:
                 resp = await async_requests_get(columns_url, headers=headers, timeout=30)
@@ -507,6 +509,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             if not data.get('succeeded'):
                 error_code = data.get('code')
                 error_msg = data.get('error_message', '未知错误')
+                if normalize_error_code(error_code) == 1059:
+                    _note_rate_limit("columns_directory")
                 
                 # 检查是否是会员过期
                 if 'expired' in error_msg.lower() or data.get('resp_data', {}).get('expired'):
@@ -526,6 +530,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                     raise Exception(f"API返回失败: {error_msg} (code={error_code})")
             else:
                 # 成功获取
+                rate_limit_guard.mark_success()
                 columns = data.get('resp_data', {}).get('columns', [])
                 if retry > 0:
                     add_task_log(task_id, f"   ✅ 重试成功 (第{retry+1}次尝试)")
