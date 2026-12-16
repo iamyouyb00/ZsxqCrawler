@@ -1264,3 +1264,45 @@ class FileCollectPartialVisibilityTest(unittest.TestCase):
         self.assertTrue(payload.get("partial"))
         self.assertEqual(payload.get("errors"), 2)
         self.assertEqual(payload.get("collect_errors"), 2)
+
+
+@unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
+class CrawlerRateLimitCooldownWaitTest(unittest.TestCase):
+    def test_wait_returns_after_cooldown_clears(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie', group_id='999',
+            db_path=os.path.join(tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+        try:
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', side_effect=[0.5, 0.0]), \
+                    mock.patch.object(crawler, '_interruptible_sleep') as sleeper:
+                self.assertTrue(crawler._wait_rate_limit_cooldown())
+            sleeper.assert_called_once_with(0.5)
+        finally:
+            crawler.db.conn.close()
+            tmp.cleanup()
+
+    def test_wait_stops_when_stopped(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        tmp = tempfile.TemporaryDirectory()
+        crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie', group_id='999',
+            db_path=os.path.join(tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+        try:
+            crawler.stop_check_func = lambda: True
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', return_value=100), \
+                    mock.patch.object(crawler, '_interruptible_sleep') as sleeper:
+                self.assertFalse(crawler._wait_rate_limit_cooldown())
+            sleeper.assert_not_called()
+        finally:
+            crawler.db.conn.close()
+            tmp.cleanup()

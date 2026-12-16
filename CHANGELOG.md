@@ -48,7 +48,8 @@
   - 修复评论详情读取时孤儿回复被吞掉：父评论已删除或分页截断时，子评论原本只挂在 `all_comments` 里却不会出现在顶层结果中；话题库 `get_topic_detail` 与专栏库 `get_topic_comments` 现在把缺失父评论的回复提升为顶层展示。
   - 修复文件库嵌套评论丢失父级关系：`insert_comments` 展开 `replied_comments` 时子回复未补 `parent_comment_id`，多层回复全部变成顶层评论；现在按父评论 ID 补齐后再入队，与话题库/专栏库保持一致。
   - 文件列表收集任务部分失败可见：`collect_files` 路由原先忽略 `last_collect_errors`，翻页失败后仍报「文件列表收集完成」；现在写入 `partial/errors/collect_errors` 并在消息中提示收集失败次数，与下载任务口径一致。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（36 项）。
+  - 爬虫 1059 重试前等待账号冷却：`fetch_comments_safe` 与 `fetch_topics_safe` 命中 1059 原本只按 1–30 秒短退避重试，会在账号冷却期内继续请求；现在新增 `_wait_rate_limit_cooldown()`，按 `rate_limit_guard.wait_seconds()` 分段可中断等待，任务停止时立即退出。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（38 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

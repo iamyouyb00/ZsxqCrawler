@@ -175,6 +175,18 @@ class ZSXQInteractiveCrawler:
             if self.is_stopped():
                 return
             time.sleep(0.1)  # 短暂睡眠，允许快速响应停止信号
+
+    def _wait_rate_limit_cooldown(self) -> bool:
+        """1059 命中后等待账号冷却结束；被停止时返回 False。"""
+        while True:
+            if self.is_stopped():
+                return False
+            remaining = float(rate_limit_guard.wait_seconds() or 0)
+            if remaining <= 0:
+                return True
+            self.log(f"⏳ 账号处于 1059 冷却中（剩余 {int(remaining)} 秒），等待后继续...")
+            # 分段睡，冷却时间变更/用户停止时能及时退出
+            self._interruptible_sleep(min(remaining, 1.0))
     
     def clean_cookie(self, cookie: str) -> str:
         """清理Cookie字符串，去除不合法字符
@@ -418,6 +430,8 @@ class ZSXQInteractiveCrawler:
                             rate_limit_guard.mark_1059("crawler_comments")
 
                         if should_retry_api_code(error_code, retry, max_retries):
+                            if is_global_retry_code(error_code) and not self._wait_rate_limit_cooldown():
+                                return None
                             wait_time = retry_wait_seconds(retry)
                             self.log(f"⚠️ 命中全局重试错误码 {error_code}，等待{wait_time}秒后重试 (第{retry+1}/{max_retries}次)")
                             time.sleep(wait_time)
@@ -664,6 +678,8 @@ class ZSXQInteractiveCrawler:
                             rate_limit_guard.mark_1059("crawler_topics")
 
                         if should_retry_api_code(error_code, retry, max_retries):
+                            if is_global_retry_code(error_code) and not self._wait_rate_limit_cooldown():
+                                return None
                             wait_time = retry_wait_seconds(retry)
                             self.log(f"   ⚠️ 命中全局重试错误码 {error_code}，等待{wait_time}秒后重试 (第{retry+1}/{max_retries}次)")
                             time.sleep(wait_time)
