@@ -384,7 +384,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
 
                 add_task_log(task_id, f"📋 需补采 {len(missing)} 条（按正常采集节奏逐条拉取）")
                 headers = build_stealth_headers(cookie)
-                ok = failed = skipped = 0
+                ok = failed = skipped = comment_errors = 0
 
                 for index, topic_id in enumerate(missing, 1):
                     if stop_check():
@@ -435,13 +435,21 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
                         failed += 1
                         add_task_log(task_id, f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 详情为空")
                         continue
+                    rate_limit_guard.mark_success()
 
                     stats = crawler.store_batch_data(
                         {"succeeded": True, "resp_data": {"topics": [topic]}}
                     )
+                    comment_errors += int(stats.get("comment_errors", 0) or 0)
                     if stats.get("errors"):
                         failed += 1
                         add_task_log(task_id, f"❌ [{index}/{len(missing)}] 话题 {topic_id} 入库失败（已整体回滚）")
+                    elif stats.get("comment_errors"):
+                        ok += 1
+                        add_task_log(
+                            task_id,
+                            f"⚠️ [{index}/{len(missing)}] 话题 {topic_id} 已入库，但评论未抓全（已记待办下轮补采）",
+                        )
                     else:
                         ok += 1
                         add_task_log(task_id, f"✅ [{index}/{len(missing)}] 话题 {topic_id} 已入库")
@@ -452,6 +460,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
                     "new_topics": ok,
                     "updated_topics": 0,
                     "errors": failed,
+                    "comment_errors": comment_errors,
                     "skipped": skipped,
                     "missing_before": len(missing),
                 }
