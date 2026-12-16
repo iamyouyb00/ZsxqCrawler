@@ -1338,3 +1338,59 @@ class FileDownloaderRateLimitCooldownWaitTest(unittest.TestCase):
                 mock.patch.object(dl_mod.time, 'sleep') as sleeper:
             self.assertFalse(downloader._wait_rate_limit_cooldown())
         sleeper.assert_not_called()
+
+
+class DigestFetchRateLimitWaitTest(unittest.TestCase):
+    def test_digest_1059_waits_account_cooldown_before_retry(self):
+        from unittest import mock
+        from backend import group_routes
+
+        responses = [
+            mock.Mock(json=lambda: {"succeeded": False, "code": 1059, "info": "rate limited"}),
+            mock.Mock(json=lambda: {"succeeded": True, "resp_data": {"topics": [{"topic_id": 1, "create_time": ""}]}}),
+        ]
+
+        class FakeCrawler:
+            def __init__(self, *_a, **_k):
+                self.stop_check_func = None
+
+            def set_custom_intervals(self, **_k):
+                pass
+
+            def get_stealth_headers(self):
+                return {}
+
+            def store_batch_data(self, *_a, **_k):
+                return {"new_topics": 1, "updated_topics": 0, "skipped_topics": 0, "errors": 0, "comment_errors": 0}
+
+            def smart_delay(self):
+                pass
+
+        class FakePathManager:
+            def get_topics_db_path(self, _gid):
+                return os.path.join(tempfile.gettempdir(), "unused_topics.db")
+
+        completed = []
+        updates = []
+        with mock.patch.object(group_routes, "create_task", return_value="t-dig"), \
+             mock.patch.object(group_routes, "update_task", side_effect=lambda *a, **k: updates.append(a)), \
+             mock.patch.object(group_routes, "add_task_log"), \
+             mock.patch.object(group_routes, "is_task_stopped", return_value=False), \
+             mock.patch.object(group_routes, "get_cookie_for_group", return_value="cookie"), \
+             mock.patch.object(group_routes, "get_db_path_manager", return_value=FakePathManager()), \
+             mock.patch.object(group_routes, "ZSXQInteractiveCrawler", FakeCrawler), \
+             mock.patch.object(group_routes, "trigger_crawl_image_backfill"), \
+             mock.patch.object(group_routes, "_note_rate_limit") as note, \
+             mock.patch.object(group_routes, "complete_crawl_task", side_effect=lambda *a, **k: completed.append(a)), \
+             mock.patch.object(group_routes.rate_limit_guard, "should_defer", return_value=False), \
+             mock.patch.object(group_routes.rate_limit_guard, "sleep_until_ready", return_value=True) as waiter, \
+             mock.patch.object(group_routes.requests, "get", side_effect=responses) as getter, \
+             mock.patch.object(group_routes.asyncio, "to_thread", new=lambda fn, *a, **k: (fn(*a, **k), True)[1]), \
+             mock.patch.object(group_routes, "_spawn_background_task", side_effect=lambda coro, **_k: True):
+            group_routes.fetch_group_digests("123", group_routes.DigestFetchRequest())
+        if not completed:
+            self.fail(f"updates={updates!r} getter_calls={getter.call_count}")
+        note.assert_called_once_with("digest_fetch")
+        waiter.assert_called_once()
+        self.assertEqual(getter.call_count, 2)
+        self.assertEqual(len(completed), 1)

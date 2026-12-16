@@ -330,8 +330,15 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                             add_task_log(
                                 task_id,
                                 f"⚠️ 平台风控拦截（code 1059），"
-                                f"等待后重试（第 {attempt + 1}/{max_page_retries} 次）",
+                                f"等待冷却结束后重试（第 {attempt + 1}/{max_page_retries} 次）",
                             )
+                            if attempt < max_page_retries - 1:
+                                if not rate_limit_guard.sleep_until_ready(
+                                    should_stop=lambda: is_task_stopped(task_id)
+                                ):
+                                    add_task_log(task_id, "🛑 精华主题采集已停止")
+                                    return
+                            continue
                         if attempt < max_page_retries - 1:
                             if not _interruptible_sleep(task_id, 15 + attempt * 15):
                                 add_task_log(task_id, "🛑 精华主题采集已停止")
