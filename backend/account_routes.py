@@ -61,7 +61,7 @@ def create_account(request: AccountCreateRequest):
 
         # 后台异步抓取该账号的 self 信息并落库（不阻塞响应）
         if new_id and request.cookie:
-            _spawn_background_task(asyncio.to_thread(_fetch_and_store_account_self, new_id, request.cookie))
+            _spawn_background_task(asyncio.to_thread(_fetch_and_store_account_self_background, new_id, request.cookie))
 
         return {"account": safe_acc}
     except HTTPException:
@@ -111,8 +111,16 @@ def get_group_account(group_id: str):
         raise HTTPException(status_code=500, detail=f"获取群组账号失败: {str(e)}")
 
 
+class AccountSelfRateLimited(Exception):
+    """账号 self 接口命中平台 1059 风控；由路由转为 429 并携带剩余冷却秒数。"""
+
+    def __init__(self, remaining_seconds: int):
+        self.remaining_seconds = remaining_seconds
+        super().__init__(f"rate limited, retry after {remaining_seconds}s")
+
+
 def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict[str, Any]]:
-    """同步抓取 /v3/users/self 并写入数据库；失败时返回 None。供后台线程或 to_thread 调用。"""
+    """同步抓取 /v3/users/self 并写入数据库；1059 抛 AccountSelfRateLimited，其余失败返回 None。"""
     try:
         if not cookie:
             return None
@@ -123,6 +131,7 @@ def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict
         if not data.get('succeeded'):
             if normalize_error_code(data.get('code')) == 1059:
                 _note_rate_limit("account_self")
+                raise AccountSelfRateLimited(int(rate_limit_guard.wait_seconds()))
             return None
         rate_limit_guard.mark_success()
 
@@ -141,9 +150,26 @@ def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict
         db = get_account_info_db()
         db.upsert_self_info(account_id, self_info, raw_json=data)
         return db.get_self_info(account_id)
+    except AccountSelfRateLimited:
+        raise
     except Exception as e:
         print(f"⚠️ 抓取账号 {account_id} self 信息失败: {e}")
         return None
+
+
+def _refresh_self_error(exc: AccountSelfRateLimited) -> HTTPException:
+    return HTTPException(
+        status_code=429,
+        detail=f"平台限流（1059），已登记冷却，请约 {exc.remaining_seconds} 秒后重试",
+    )
+
+
+def _fetch_and_store_account_self_background(account_id: str, cookie: str) -> None:
+    """新建账号后的后台预热：风控/网络失败静默降级，不能把异常抛给调度器。"""
+    try:
+        _fetch_and_store_account_self(account_id, cookie)
+    except AccountSelfRateLimited:
+        pass
 
 
 @router.get("/api/accounts/{account_id}/self")
@@ -173,7 +199,10 @@ async def refresh_account_self(account_id: str):
         if not cookie:
             raise HTTPException(status_code=400, detail="Account has no configured Cookie")
 
-        info = await asyncio.to_thread(_fetch_and_store_account_self, account_id, cookie)
+        try:
+            info = await asyncio.to_thread(_fetch_and_store_account_self, account_id, cookie)
+        except AccountSelfRateLimited as exc:
+            raise _refresh_self_error(exc)
         if info is None:
             raise HTTPException(status_code=502, detail="抓取或解析 /v3/users/self 失败")
         return {"self": info}
@@ -213,7 +242,10 @@ async def refresh_group_account_self(group_id: str):
         if not cookie:
             raise HTTPException(status_code=400, detail="未找到可用Cookie，请先配置账号或默认Cookie")
 
-        info = await asyncio.to_thread(_fetch_and_store_account_self, account_id, cookie)
+        try:
+            info = await asyncio.to_thread(_fetch_and_store_account_self, account_id, cookie)
+        except AccountSelfRateLimited as exc:
+            raise _refresh_self_error(exc)
         if info is None:
             raise HTTPException(status_code=502, detail="抓取或解析 /v3/users/self 失败")
         return {"self": info}

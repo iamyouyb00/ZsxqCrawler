@@ -583,6 +583,21 @@ class ZSXQFileDatabase:
             VALUES (?, ?, ?)
             ''', (topic_id, owner_id, answer.get('text', '')))
 
+    @staticmethod
+    def _count_comment_images(comments_data: List[Dict[str, Any]]) -> int:
+        """统计评论树里会被 insert_comments 写入的图片数量（含多层回复）。"""
+        total = 0
+        pending: List[Dict[str, Any]] = [c for c in (comments_data or []) if isinstance(c, dict)]
+        while pending:
+            comment = pending.pop(0)
+            if not comment.get('comment_id'):
+                continue
+            replies = comment.get('replied_comments') or []
+            if replies:
+                pending.extend([r for r in replies if isinstance(r, dict)])
+            total += sum(1 for image in (comment.get('images') or []) if isinstance(image, dict))
+        return total
+
     def insert_comments(self, topic_id: int, comments_data: List[Dict[str, Any]]) -> int:
         """插入评论信息（含 show_comments 内嵌的 replied_comments），返回实际写入条数"""
         inserted = 0
@@ -669,21 +684,34 @@ class ZSXQFileDatabase:
         if not solution_data:
             return None
             
-        owner = solution_data.get('owner', {})
+        owner = solution_data.get('owner', {}) or {}
         owner_id = self.insert_user(owner)
-        
-        self.cursor.execute('''
-        INSERT OR REPLACE INTO solutions (topic_id, task_id, owner_user_id, text)
-        VALUES (?, ?, ?, ?)
-        ''', (
-            topic_id,
-            solution_data.get('task_id'),
-            owner_id,
-            solution_data.get('text', '')
-        ))
-        
-        solution_id = self.cursor.lastrowid
-        
+        task_id = solution_data.get('task_id')
+        self.cursor.execute(
+            'SELECT id FROM solutions WHERE topic_id = ? AND task_id IS ? ORDER BY id LIMIT 1',
+            (topic_id, task_id),
+        )
+        existing = self.cursor.fetchone()
+        if existing:
+            solution_id = existing[0]
+            self.cursor.execute(
+                'UPDATE solutions SET owner_user_id = ?, text = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?',
+                (owner_id, solution_data.get('text', ''), solution_id),
+            )
+            # 重导时先清掉旧的解决方案文件，避免留下孤儿行
+            self.cursor.execute('DELETE FROM solution_files WHERE solution_id = ?', (solution_id,))
+        else:
+            self.cursor.execute('''
+            INSERT INTO solutions (topic_id, task_id, owner_user_id, text)
+            VALUES (?, ?, ?, ?)
+            ''', (
+                topic_id,
+                task_id,
+                owner_id,
+                solution_data.get('text', '')
+            ))
+            solution_id = self.cursor.lastrowid
+
         # 插入解决方案文件
         files = solution_data.get('files', [])
         for file in files:
@@ -803,6 +831,7 @@ class ZSXQFileDatabase:
                     comments = topic_data.get('show_comments', [])
                     if comments:
                         stats['comments'] += self.insert_comments(topic_id, comments)
+                        stats['images'] += self._count_comment_images(comments)
                     
                     # 处理点赞详情
                     likes_detail = topic_data.get('likes_detail', {})

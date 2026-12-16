@@ -384,7 +384,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
 
                 add_task_log(task_id, f"📋 需补采 {len(missing)} 条（按正常采集节奏逐条拉取）")
                 headers = build_stealth_headers(cookie)
-                ok = failed = skipped = comment_errors = 0
+                ok = failed = skipped = comment_errors = rate_limited = 0
 
                 for index, topic_id in enumerate(missing, 1):
                     if stop_check():
@@ -418,6 +418,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
                             )
                             continue
                         if code == 1059:
+                            rate_limited += 1
                             note_rate_limit("favorites_fetch")
                             add_task_log(
                                 task_id,
@@ -461,6 +462,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
                     "updated_topics": 0,
                     "errors": failed,
                     "comment_errors": comment_errors,
+                    "rate_limited": rate_limited,
                     "skipped": skipped,
                     "missing_before": len(missing),
                 }

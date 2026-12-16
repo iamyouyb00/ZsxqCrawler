@@ -736,20 +736,42 @@ class ZSXQDatabase:
         # 轻量同步补齐统计与状态字段（旧版只更新 comments_count，点赞/阅读/digested/sticky
         # 与标题变化永远看不到）；正文与点赞明细仍保留历史版本，不覆盖。
         title = topic_data.get('title')
+        tourist_likes = topic_data.get('tourist_likes_count')
+        rewards = topic_data.get('rewards_count')
+        annotation = topic_data.get('annotation')
+        user_specific = topic_data.get('user_specific')
+        user_liked = None
+        user_subscribed = None
+        if isinstance(user_specific, dict):
+            if 'liked' in user_specific:
+                user_liked = bool(user_specific.get('liked'))
+            if 'subscribed' in user_specific:
+                user_subscribed = bool(user_specific.get('subscribed'))
         self.cursor.execute(
             '''UPDATE topics
-               SET comments_count = ?, likes_count = ?, reading_count = ?, readers_count = ?,
-                   digested = ?, sticky = ?, title = COALESCE(NULLIF(?, ''), title),
+               SET comments_count = ?, likes_count = ?,
+                   tourist_likes_count = COALESCE(?, tourist_likes_count),
+                   rewards_count = COALESCE(?, rewards_count),
+                   reading_count = ?, readers_count = ?, digested = ?, sticky = ?,
+                   title = COALESCE(NULLIF(?, ''), title),
+                   annotation = COALESCE(?, annotation),
+                   user_liked = COALESCE(?, user_liked),
+                   user_subscribed = COALESCE(?, user_subscribed),
                    imported_at = CURRENT_TIMESTAMP
                WHERE topic_id = ?''',
             (
                 after,
                 topic_data.get('likes_count', 0),
+                tourist_likes,
+                rewards,
                 topic_data.get('reading_count', 0),
                 topic_data.get('readers_count', 0),
                 bool(topic_data.get('digested', False)),
                 bool(topic_data.get('sticky', False)),
                 title or '',
+                annotation if isinstance(annotation, str) else None,
+                user_liked,
+                user_subscribed,
                 topic_id,
             ),
         )

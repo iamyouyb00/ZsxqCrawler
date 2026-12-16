@@ -875,13 +875,14 @@ class ZSXQColumnsDatabase:
         return result
     
     def get_topic_images(self, topic_id: int) -> List[Dict[str, Any]]:
-        """获取文章的所有图片"""
+        """获取文章正文（talk）图片；问答与评论图片各自归属独立字段/评论，避免重复展示。"""
         self.cursor.execute('''
             SELECT image_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
                    large_url, large_width, large_height, original_url, original_width,
                    original_height, original_size, local_path,
                    CASE WHEN image_data IS NOT NULL AND length(image_data) > 0 THEN 'local' ELSE 'network' END
-            FROM images WHERE topic_id = ?
+            FROM images
+            WHERE topic_id = ? AND comment_id IS NULL AND COALESCE(owner_type, 'talk') = 'talk'
         ''', (topic_id,))
         
         images = []

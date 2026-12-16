@@ -535,6 +535,14 @@ def complete_crawl_task(
         merged_result["errors"] = errors
         message = f"{message}（⚠️ {errors} 条未入库，可重试）"
     try:
+        rate_limited = int(merged_result.get("rate_limited") or 0)
+    except (TypeError, ValueError):
+        rate_limited = 0
+    if rate_limited > 0:
+        merged_result["partial"] = True
+        merged_result["rate_limited"] = rate_limited
+        message = f"{message}（⚠️ {rate_limited} 条受平台风控未完成，稍后重试）"
+    try:
         comment_errors = int(merged_result.get("comment_errors") or 0)
     except (TypeError, ValueError):
         comment_errors = 0

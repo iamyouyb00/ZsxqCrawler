@@ -31,7 +31,14 @@
 - 文件库评论图片落库：`images` 表新增并迁移 `comment_id` 列，`insert_comments` 展开评论时写入 `comment.images`；`get_database_stats` 补上 `questions`/`answers` 计数（旧库启动时自动补列；升级后新导入/重导的评论图片会写入，历史评论图片仍只存在 raw_json 中，需重导补齐）。
   - 话题库 `_import_comments` 自身同步写入评论作者/被回复人到 `users`：轻量同步 `sync_existing_topic`、刷新等入口不会先跑 `_import_all_users`，此前新评论作者会缺失用户名。
   - 删除单个话题时同步清理 `comment_fetch_pending` 待办与 FTS 搜索索引（新增 `topic_search.remove_topic`），避免已删话题残留索引/待办。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（12 项）。
+  - 缺失收藏补采任务命中 1059 计入 `rate_limited` 并写入任务结果，`complete_crawl_task` 据此标记 `partial` 并提示未完成条数（不再当全部成功）。
+  - 专栏评论接口命中 1059 登记账号级冷却并返回 429；评论返回/入库统一递归展开多层 `replied_comments`，`total` 按整棵评论树计数。
+  - 专栏正文图片查询过滤 `comment_id` 与 `owner_type`，问答/评论图片不再混入正文图库导致重复展示与导出。
+  - 删除单个话题成功后调用 `bump_data_revision()`，概览页统计及时刷新。
+  - 账号 self 刷新区分 1059（429 + 剩余冷却秒数）与普通抓取/解析失败（502）；新建账号后台预热静默降级。
+  - 轻量同步补齐 `tourist_likes_count`/`rewards_count`/`annotation` 与 `user_specific` 的 liked/subscribed，字段缺失时保留旧值。
+  - 文件库导入 `stats["images"]` 纳入评论图片；重导解决方案改为按 `(topic_id, task_id)` 更新并清理旧 `solution_files`，避免孤儿行。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（21 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

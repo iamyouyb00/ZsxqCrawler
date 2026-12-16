@@ -889,6 +889,8 @@ def delete_single_topic(topic_id: str, group_id: str):
 
         deleted = crawler.db.cursor.rowcount
         crawler.db.conn.commit()
+        if deleted > 0:
+            bump_data_revision()
 
         return {"success": True, "deleted_topic_id": str(topic_id), "deleted": deleted > 0}
     except Exception as e:

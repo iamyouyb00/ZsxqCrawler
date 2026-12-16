@@ -1087,6 +1087,44 @@ def delete_all_columns(group_id: str):
         raise HTTPException(status_code=500, detail=f"删除专栏数据失败: {str(e)}")
 
 
+def _normalize_comment_tree(comments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """递归保留评论的全部层级 replied_comments，避免深层回复在返回/入库前丢失。"""
+    normalized: List[Dict[str, Any]] = []
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        processed = {
+            'comment_id': comment.get('comment_id'),
+            'parent_comment_id': comment.get('parent_comment_id') or comment.get('reply_comment_id'),
+            'reply_comment_id': comment.get('reply_comment_id'),
+            'text': comment.get('text', ''),
+            'create_time': comment.get('create_time'),
+            'likes_count': comment.get('likes_count', 0),
+            'rewards_count': comment.get('rewards_count', 0),
+            'replies_count': comment.get('replies_count', 0),
+            'sticky': comment.get('sticky', False),
+            'owner': comment.get('owner'),
+            'repliee': comment.get('repliee'),
+            'images': comment.get('images', []),
+        }
+        replies = comment.get('replied_comments') or []
+        if replies:
+            processed['replied_comments'] = _normalize_comment_tree(replies)
+        normalized.append(processed)
+    return normalized
+
+
+def _count_comment_tree(comments: List[Dict[str, Any]]) -> int:
+    """统计评论树节点总数（含任意深度回复）。"""
+    total = 0
+    stack = [c for c in comments or [] if isinstance(c, dict)]
+    while stack:
+        comment = stack.pop()
+        total += 1
+        stack.extend(r for r in (comment.get('replied_comments') or []) if isinstance(r, dict))
+    return total
+
+
 @router.get("/api/groups/{group_id}/columns/topics/{topic_id}/comments")
 async def get_column_topic_full_comments(group_id: str, topic_id: str):
     """获取专栏文章的完整评论列表（从API实时获取并持久化到数据库）"""
@@ -1137,8 +1175,19 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
                 error_msg = resp_data.get('message') or resp_data.get('error_msg') or data.get('error_msg') or data.get('message')
                 error_code = resp_data.get('code') or resp_data.get('error_code') or data.get('code')
                 log_error(f"Comments API failed: code={error_code}, message={error_msg}, full_response={json.dumps(data, ensure_ascii=False)[:500]}")
+                if normalize_error_code(error_code) == 1059:
+                    _note_rate_limit("columns_comments")
+                    remaining = int(rate_limit_guard.wait_seconds())
+                    raise HTTPException(
+                        status_code=429,
+                        detail=(
+                            f"平台限流（1059），已登记冷却，请约 {remaining} 秒后重试"
+                            f"（第 {page + 1} 页，已获取 {len(all_comments)} 条）"
+                        ),
+                    )
                 raise HTTPException(status_code=400, detail=f"API error: {error_msg or 'Request failed'} (code: {error_code})")
 
+            rate_limit_guard.mark_success()
             page_comments = data.get('resp_data', {}).get('comments', []) or []
             all_comments.extend(page_comments)
             if len(page_comments) < 30:
@@ -1158,41 +1207,8 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
 
         comments = all_comments
 
-        # 处理评论数据，包括 replied_comments
-        processed_comments = []
-        for comment in comments:
-            processed = {
-                'comment_id': comment.get('comment_id'),
-                'parent_comment_id': comment.get('parent_comment_id'),
-                'text': comment.get('text', ''),
-                'create_time': comment.get('create_time'),
-                'likes_count': comment.get('likes_count', 0),
-                'rewards_count': comment.get('rewards_count', 0),
-                'replies_count': comment.get('replies_count', 0),
-                'sticky': comment.get('sticky', False),
-                'owner': comment.get('owner'),
-                'repliee': comment.get('repliee'),
-                'images': comment.get('images', []),
-            }
-
-            # 处理嵌套的 replied_comments
-            replied_comments = comment.get('replied_comments', [])
-            if replied_comments:
-                processed['replied_comments'] = [
-                    {
-                        'comment_id': rc.get('comment_id'),
-                        'parent_comment_id': rc.get('parent_comment_id'),
-                        'text': rc.get('text', ''),
-                        'create_time': rc.get('create_time'),
-                        'likes_count': rc.get('likes_count', 0),
-                        'owner': rc.get('owner'),
-                        'repliee': rc.get('repliee'),
-                        'images': rc.get('images', []),
-                    }
-                    for rc in replied_comments
-                ]
-
-            processed_comments.append(processed)
+        # 递归处理评论数据（含任意深度的 replied_comments）
+        processed_comments = _normalize_comment_tree(comments)
 
         # 持久化评论到数据库：写入失败必须报错，不能前端拿到评论却本地没存却返回成功
         db = None
@@ -1210,8 +1226,8 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
                 except Exception:
                     pass
 
-        # 计算总评论数（包括嵌套回复）
-        total_count = sum(1 + len(c.get('replied_comments', [])) for c in processed_comments)
+        # 计算总评论数（包括任意深度的嵌套回复）
+        total_count = _count_comment_tree(processed_comments)
 
         return {
             'success': True,

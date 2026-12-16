@@ -99,6 +99,34 @@ class CommentPendingTest(unittest.TestCase):
         self.db.cursor.execute('SELECT COUNT(*) FROM topic_tags WHERE topic_id = ?', (TOPIC_ID,))
         self.assertEqual(self.db.cursor.fetchone()[0], 1)
 
+    def test_light_sync_updates_extra_stats_and_preserves_when_absent(self):
+        self.db.import_topic_data(_topic(), atomic=True)
+        self.db.conn.commit()
+        payload = _topic(
+            tourist_likes_count=7,
+            rewards_count=3,
+            annotation='精选批注',
+            user_specific={'liked': True, 'subscribed': True},
+        )
+        self.db.sync_existing_topic(payload)
+        self.db.conn.commit()
+        self.db.cursor.execute(
+            'SELECT tourist_likes_count, rewards_count, annotation, user_liked, user_subscribed '
+            'FROM topics WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.assertEqual(self.db.cursor.fetchone(), (7, 3, '精选批注', 1, 1))
+
+        # 字段缺失（如旧接口/精简响应）时保留库内旧值，不能被默认 0 覆盖
+        self.db.sync_existing_topic(_topic())
+        self.db.conn.commit()
+        self.db.cursor.execute(
+            'SELECT tourist_likes_count, rewards_count, annotation, user_liked, user_subscribed '
+            'FROM topics WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.assertEqual(self.db.cursor.fetchone(), (7, 3, '精选批注', 1, 1))
+
     def test_show_comments_imports_nested_replies(self):
         comments = [{
             'comment_id': 1001,
@@ -282,6 +310,7 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
         cur.execute('SELECT text FROM comments WHERE topic_id = 22 ORDER BY comment_id')
         self.assertEqual([r[0] for r in cur.fetchall()], ['评论', '嵌套回复'])
         self.assertEqual(stats['comments'], 2)
+        self.assertEqual(stats['images'], 2)
         self.assertGreaterEqual(stats['users'], 5)
         # 重复导入不产生重复问答行
         self.db.import_file_response(payload)
@@ -289,6 +318,25 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
         self.assertEqual(cur.fetchone()[0], 1)
         cur.execute('SELECT COUNT(*) FROM answers WHERE topic_id = 22')
         self.assertEqual(cur.fetchone()[0], 1)
+
+    def test_reimport_solution_replaces_files_without_orphans(self):
+        self.db.insert_solution(22, {
+            'task_id': 5,
+            'owner': {'user_id': 1, 'name': '答主'},
+            'text': '旧方案',
+            'files': [{'file_id': 9001, 'name': 'old.pdf'}],
+        })
+        self.db.insert_solution(22, {
+            'task_id': 5,
+            'owner': {'user_id': 1, 'name': '答主'},
+            'text': '新方案',
+            'files': [{'file_id': 9002, 'name': 'new.pdf'}],
+        })
+        cur = self.db.cursor
+        cur.execute('SELECT text FROM solutions WHERE topic_id = 22 AND task_id = 5')
+        self.assertEqual([r[0] for r in cur.fetchall()], ['新方案'])
+        cur.execute('SELECT file_id FROM solution_files')
+        self.assertEqual([r[0] for r in cur.fetchall()], [9002])
 
 
 class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
@@ -356,6 +404,10 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
             [(r[0], r[1]) for r in cur.fetchall()],
             [(81, None), (82, 81), (83, 82)],
         )
+        # 正文图片只返回 talk 图；问答图在 question/answer，评论图在评论列表，不能重复混入
+        self.assertEqual(self.db.get_topic_images(31), [])
+        comment_images = [img for c in self.db.get_topic_comments(31) for img in c.get('images', [])]
+        self.assertEqual([img['image_id'] for img in comment_images], ['603'])
 
 
 class FetchMoreCommentsPendingOnErrorTest(unittest.TestCase):
@@ -529,3 +581,203 @@ class TopicSearchRemoveTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+class CompleteCrawlTaskRateLimitedTest(unittest.TestCase):
+    def test_rate_limited_marks_partial_and_warns(self):
+        from unittest import mock
+        import backend.task_runtime as task_runtime
+
+        with mock.patch.object(task_runtime, 'check_topic_time_progress', return_value=None), \
+                mock.patch.object(task_runtime, 'update_task') as upd:
+            task_runtime.complete_crawl_task(
+                't1', '1', '缺失收藏补采完成', {'errors': 0, 'rate_limited': 2}
+            )
+        args = upd.call_args[0]
+        self.assertEqual(args[1], 'completed')
+        self.assertIn('2 条受平台风控未完成', args[2])
+        self.assertTrue(args[3]['partial'])
+        self.assertEqual(args[3]['rate_limited'], 2)
+
+
+class ColumnsCommentsClosedLoopTest(unittest.TestCase):
+    def test_normalize_comment_tree_keeps_deep_replies(self):
+        import backend.columns_routes as columns_routes
+
+        comments = [{
+            'comment_id': 1,
+            'owner': {'user_id': 1, 'name': 'a'},
+            'text': 'l1',
+            'replied_comments': [{
+                'comment_id': 2,
+                'owner': {'user_id': 2, 'name': 'b'},
+                'text': 'l2',
+                'replied_comments': [{
+                    'comment_id': 3,
+                    'owner': {'user_id': 3, 'name': 'c'},
+                    'text': 'l3',
+                    'reply_comment_id': 2,
+                }],
+            }],
+        }]
+        processed = columns_routes._normalize_comment_tree(comments)
+        self.assertEqual(columns_routes._count_comment_tree(processed), 3)
+        third = processed[0]['replied_comments'][0]['replied_comments'][0]
+        self.assertEqual(third['comment_id'], 3)
+        self.assertEqual(third['parent_comment_id'], 2)
+
+    def test_columns_comments_1059_returns_429_and_registers_cooldown(self):
+        import asyncio
+        from unittest import mock
+        from fastapi import HTTPException
+        import backend.columns_routes as columns_routes
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'resp_data': {'code': 1059}}
+
+        with mock.patch.object(columns_routes, 'get_cookie_for_group', return_value='name=value; token=0123456789abcdef'), \
+                mock.patch.object(columns_routes, 'build_stealth_headers', return_value={}), \
+                mock.patch.object(columns_routes, 'async_requests_get', new=mock.AsyncMock(return_value=FakeResp())), \
+                mock.patch.object(columns_routes, '_note_rate_limit') as note, \
+                mock.patch.object(columns_routes.rate_limit_guard, 'wait_seconds', return_value=33):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(columns_routes.get_column_topic_full_comments('1', '2'))
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn('33', str(ctx.exception.detail))
+        note.assert_called_once_with('columns_comments')
+
+    def test_columns_comments_route_persists_deep_replies_and_counts_all(self):
+        import asyncio
+        from unittest import mock
+        import backend.columns_routes as columns_routes
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {
+                    'succeeded': True,
+                    'resp_data': {'comments': [{
+                        'comment_id': 11,
+                        'owner': {'user_id': 1, 'name': 'a'},
+                        'text': 'l1',
+                        'replied_comments': [{
+                            'comment_id': 12,
+                            'owner': {'user_id': 2, 'name': 'b'},
+                            'text': 'l2',
+                            'replied_comments': [{
+                                'comment_id': 13,
+                                'owner': {'user_id': 3, 'name': 'c'},
+                                'text': 'l3',
+                                'reply_comment_id': 12,
+                            }],
+                        }],
+                    }]},
+                }
+
+        class FakeDB:
+            def __init__(self):
+                self.saved = None
+                self.closed = False
+
+            def import_comments(self, topic_id, comments):
+                self.saved = (topic_id, comments)
+                return 3
+
+            def close(self):
+                self.closed = True
+
+        fake_db = FakeDB()
+        with mock.patch.object(columns_routes, 'get_cookie_for_group', return_value='name=value; token=0123456789abcdef'), \
+                mock.patch.object(columns_routes, 'build_stealth_headers', return_value={}), \
+                mock.patch.object(columns_routes, 'async_requests_get', new=mock.AsyncMock(return_value=FakeResp())), \
+                mock.patch.object(columns_routes, 'get_columns_db', return_value=fake_db), \
+                mock.patch.object(columns_routes.rate_limit_guard, 'mark_success'):
+            result = asyncio.run(columns_routes.get_column_topic_full_comments('1', '2'))
+        self.assertEqual(result['total'], 3)
+        self.assertTrue(fake_db.closed)
+        topic_id, saved = fake_db.saved
+        self.assertEqual(topic_id, 2)
+        third = saved[0]['replied_comments'][0]['replied_comments'][0]
+        self.assertEqual(third['comment_id'], 13)
+        self.assertEqual(third['parent_comment_id'], 12)
+
+
+class DeleteSingleTopicRevisionTest(unittest.TestCase):
+    def test_delete_bumps_data_revision(self):
+        from unittest import mock
+        import backend.topic_routes as topic_routes
+
+        class FakeCursor:
+            rowcount = 1
+
+            def execute(self, sql, params=None):
+                self.last_sql = sql
+
+            def fetchone(self):
+                return (1,)
+
+        class FakeConn:
+            def commit(self):
+                pass
+
+            def rollback(self):
+                pass
+
+        class FakeDB:
+            def __init__(self):
+                self.cursor = FakeCursor()
+                self.conn = FakeConn()
+
+        class FakeCrawler:
+            def __init__(self):
+                self.db = FakeDB()
+
+        fake = FakeCrawler()
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake), \
+                mock.patch.object(topic_routes.topic_search, 'remove_topic', return_value=True), \
+                mock.patch.object(topic_routes, 'bump_data_revision') as bump:
+            result = topic_routes.delete_single_topic('123', '456')
+        self.assertTrue(result['success'])
+        bump.assert_called_once_with()
+
+
+class AccountSelfRateLimitTest(unittest.TestCase):
+    def test_fetch_self_raises_rate_limited_exception(self):
+        from unittest import mock
+        import backend.account_routes as account_routes
+
+        class FakeResp:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059}
+
+        with mock.patch.object(account_routes.requests, 'get', return_value=FakeResp()), \
+                mock.patch.object(account_routes, '_note_rate_limit') as note, \
+                mock.patch.object(account_routes.rate_limit_guard, 'wait_seconds', return_value=45):
+            with self.assertRaises(account_routes.AccountSelfRateLimited) as ctx:
+                account_routes._fetch_and_store_account_self('acc1', 'name=value; token=0123456789abcdef')
+        self.assertEqual(ctx.exception.remaining_seconds, 45)
+        note.assert_called_once_with('account_self')
+
+    def test_refresh_account_self_returns_429_on_rate_limit(self):
+        import asyncio
+        from unittest import mock
+        from fastapi import HTTPException
+        import backend.account_routes as account_routes
+
+        class FakeMgr:
+            def get_account_by_id(self, account_id, mask_cookie=False):
+                return {'id': account_id, 'cookie': 'name=value; token=0123456789abcdef'}
+
+        exc = account_routes.AccountSelfRateLimited(45)
+        with mock.patch.object(account_routes, 'get_accounts_sql_manager', return_value=FakeMgr()), \
+                mock.patch.object(account_routes, '_fetch_and_store_account_self', side_effect=exc):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(account_routes.refresh_account_self('acc1'))
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn('45', str(ctx.exception.detail))
