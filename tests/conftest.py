@@ -11,13 +11,13 @@
 会话根目录的选取顺序（任一候选目录「能建 output/logs 且能写探针文件」即采用）：
 
 1. `ZSXQ_TEST_TMP`：显式指定，CI 与企业受控机器用这个；
-2. 系统临时目录下的 `mkdtemp()`：本地默认；
-3. 仓库内 `.pytest_tmp/session-<pid>-<rand>`：系统临时目录不可写时的兜底。
+2. 仓库内 `.pytest_tmp/session-<pid>-<rand>`：本地默认，避免写系统 TEMP；
+3. 系统临时目录下的 `mkdtemp()`：仅仓库目录不可写时兜底。
 
 之所以要三级回退：`mkdtemp()` 建出的目录在某些受限环境（沙箱、组策略、
 带显式 DACL 的 TEMP）里对当前令牌不可写，此时 `mkdir` 会抛
 `PermissionError [WinError 5]`，而 conftest 在 import 阶段抛异常会让
-**整套用例一个都跑不起来**。回退到仓库内目录可以绕过这个限制。
+**整套用例一个都跑不起来**。优先用仓库内目录可以避开这个限制。
 """
 
 import atexit
@@ -92,11 +92,11 @@ def _candidates():
     override = os.environ.get("ZSXQ_TEST_TMP")
     if override:
         yield Path(override).expanduser()
+    yield _REPO_ROOT / ".pytest_tmp" / f"session-{os.getpid()}-{os.urandom(4).hex()}"
     try:
         yield Path(tempfile.mkdtemp(prefix="zsxq-tests-"))
     except OSError:
         pass
-    yield _REPO_ROOT / ".pytest_tmp" / f"session-{os.getpid()}-{os.urandom(4).hex()}"
 
 
 def _usable(root: Path) -> bool:
@@ -124,6 +124,7 @@ _session_root = _pick_session_root()
 
 os.environ["ZSXQ_DATA_DIR"] = str(_session_root)
 os.environ["ZSXQ_LOG_DIR"] = str(_session_root / "output" / "logs")
+os.environ["ZSXQ_TEST_TMP_ROOT"] = str(_session_root)
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 # Loguru 的 enqueue 走 multiprocessing 命名管道，受限环境（沙箱/只读 CI runner）
 # 下会在 import 阶段抛 PermissionError，让整套用例收集失败。测试不需要异步写盘。

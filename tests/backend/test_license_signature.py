@@ -7,7 +7,7 @@
 
 import json
 import os
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 from datetime import date, timedelta
 
@@ -60,7 +60,7 @@ class LicenseSignatureTest(unittest.TestCase):
                 os.environ[key] = value
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = temporary_directory()
         self._data_backup = os.environ.get("ZSXQ_DATA_DIR")
         os.environ["ZSXQ_DATA_DIR"] = self._tmp.name
 
@@ -190,7 +190,7 @@ class LicenseEnforcementTest(unittest.TestCase):
                 os.environ[key] = value
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = temporary_directory()
         self._data_backup = os.environ.get("ZSXQ_DATA_DIR")
         os.environ["ZSXQ_DATA_DIR"] = self._tmp.name
 
@@ -261,7 +261,7 @@ class LicenseTemporarilyDisabledTest(unittest.TestCase):
                 os.environ[key] = value
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = temporary_directory()
         self._data_backup = os.environ.get("ZSXQ_DATA_DIR")
         os.environ["ZSXQ_DATA_DIR"] = self._tmp.name
 

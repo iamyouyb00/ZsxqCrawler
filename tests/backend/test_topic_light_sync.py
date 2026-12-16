@@ -3,7 +3,7 @@
 """已入库话题轻量同步与图片永久跳过测试。"""
 
 import os
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 from datetime import datetime, timedelta, timezone
 
@@ -63,7 +63,7 @@ def _image(image_id, url):
 
 class TopicLightSyncTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.db = ZSXQDatabase(os.path.join(self.tmp.name, 'topics.db'))
 
     def tearDown(self):
@@ -153,7 +153,7 @@ class LightSyncWindowTest(unittest.TestCase):
     """轻量同步窗口：只同步最近 N 天的话题，更早的完全跳过。"""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie',
             group_id='999',

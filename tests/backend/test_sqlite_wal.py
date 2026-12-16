@@ -4,7 +4,7 @@
 
 import os
 import sqlite3
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 
 from backend.image_blob_store import migrate_images_columns, tune_sqlite_conn
@@ -15,7 +15,7 @@ from backend.zsxq_file_database import ZSXQFileDatabase
 
 class TuneSqliteConnTest(unittest.TestCase):
     def test_wal_mode_on_file_db(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             path = os.path.join(tmp, "topics.db")
             conn = tune_sqlite_conn(sqlite3.connect(path))
             self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -29,7 +29,7 @@ class TuneSqliteConnTest(unittest.TestCase):
         conn.close()
 
     def test_migrate_enables_wal(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             path = os.path.join(tmp, "t.db")
             conn = sqlite3.connect(path)
             conn.execute("CREATE TABLE images (image_id INTEGER PRIMARY KEY, original_url TEXT)")
@@ -38,7 +38,7 @@ class TuneSqliteConnTest(unittest.TestCase):
             conn.close()
 
     def test_database_managers_use_wal(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             topics = ZSXQDatabase(os.path.join(tmp, "a.db"))
             files = ZSXQFileDatabase(os.path.join(tmp, "b.db"))
             columns = ZSXQColumnsDatabase(os.path.join(tmp, "c.db"))

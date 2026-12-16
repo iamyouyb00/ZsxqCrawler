@@ -310,6 +310,10 @@ def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
         raise HTTPException(status_code=500, detail=f"启动专栏采集失败: {str(e)}")
 
 
+class ColumnTaskStopped(RuntimeError):
+    """专栏任务被用户停止时使用的专用异常，不得计入采集失败统计。"""
+
+
 async def _wait_rate_limit_cooldown(task_id: str) -> bool:
     """后台专栏任务遇到账号级 1059 冷却时让路（可被停止打断）。"""
     notified = False
@@ -407,6 +411,28 @@ async def _fetch_column_topics_page(
             add_task_log(task_id, f"   ✅ 文章列表重试成功 (第{retry+1}次尝试)")
         break
     return topics_list, requests_used
+
+
+def _record_column_task_cancelled(task_id: str, db: Any, log_id: Any, reason: str,
+                                  columns_count: int = 0, topics_count: int = 0,
+                                  details_count: int = 0, files_count: int = 0) -> None:
+    """统一收尾：停止任务写 cancelled，不记录“采集完成”，也不触发后续回填。"""
+    add_task_log(task_id, "")
+    add_task_log(task_id, f"🛑 {reason}")
+    update_task(task_id, "cancelled", reason)
+    try:
+        if db is not None and log_id:
+            db.update_crawl_log(
+                log_id,
+                columns_count=columns_count,
+                topics_count=topics_count,
+                details_count=details_count,
+                files_count=files_count,
+                status="cancelled",
+                error_message=reason,
+            )
+    except Exception:
+        pass
 
 
 async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSettingsRequest):
@@ -537,6 +563,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 break
         
         if columns is None:
+            if is_task_stopped(task_id):
+                raise ColumnTaskStopped("专栏采集已被用户停止")
             raise Exception("获取专栏目录失败")
         add_task_log(task_id, f"✅ 获取到 {len(columns)} 个专栏目录")
         
@@ -588,6 +616,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 )
                 request_count += requests_used
                 if page_topics is None:
+                    if is_task_stopped(task_id):
+                        raise ColumnTaskStopped("专栏采集已被用户停止")
                     list_failed = True
                     break
                 new_topics = []
@@ -711,6 +741,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 
                 # 如果没有获取到详情（或入库失败），计失败数，任务收尾会如实提示
                 if not topic_detail:
+                    if is_task_stopped(task_id):
+                        raise ColumnTaskStopped("专栏采集已被用户停止")
                     details_failed += 1
                     add_task_log(task_id, f"   ❌ 文章 {topic_id} 详情获取失败，已计入失败数")
                     continue
@@ -759,6 +791,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                 elif result == "skipped":
                                     files_skipped += 1
                                 # "skipped" 时日志已在函数内输出
+                            except ColumnTaskStopped:
+                                raise
                             except Exception as fe:
                                 files_failed += 1
                                 log_exception(f"文件下载失败: file_id={file_id}, file_name={file_name}, topic_id={topic_id}")
@@ -826,6 +860,9 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                 # 更新进度
                 update_task(task_id, "running", f"进度: {details_count} 篇文章, {files_count} 个文件, {videos_count} 个视频, {images_count} 张图片")
         
+        if is_task_stopped(task_id):
+            raise ColumnTaskStopped("专栏采集已被用户停止")
+
         # 完成
         add_task_log(task_id, "")
         add_task_log(task_id, "=" * 50)
@@ -874,17 +911,35 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             )
         update_task(task_id, "completed", result_msg, result_payload)
         
+    except ColumnTaskStopped as stop_exc:
+        reason = str(stop_exc) or "专栏采集已被用户停止"
+        _record_column_task_cancelled(
+            task_id, db, log_id, reason,
+            columns_count=locals().get("columns_count", 0) or 0,
+            topics_count=locals().get("topics_count", 0) or 0,
+            details_count=locals().get("details_count", 0) or 0,
+            files_count=locals().get("files_count", 0) or 0,
+        )
     except Exception as e:
-        error_msg = str(e)
-        add_task_log(task_id, "")
-        add_task_log(task_id, f"❌ 采集失败: {error_msg}")
-        update_task(task_id, "failed", f"采集失败: {error_msg}")
-        
-        try:
-            if db and log_id:
-                db.update_crawl_log(log_id, status='failed', error_message=error_msg)
-        except Exception:
-            pass
+        if is_task_stopped(task_id):
+            _record_column_task_cancelled(
+                task_id, db, log_id, "专栏采集已被用户停止",
+                columns_count=locals().get("columns_count", 0) or 0,
+                topics_count=locals().get("topics_count", 0) or 0,
+                details_count=locals().get("details_count", 0) or 0,
+                files_count=locals().get("files_count", 0) or 0,
+            )
+        else:
+            error_msg = str(e)
+            add_task_log(task_id, "")
+            add_task_log(task_id, f"❌ 采集失败: {error_msg}")
+            update_task(task_id, "failed", f"采集失败: {error_msg}")
+            
+            try:
+                if db and log_id:
+                    db.update_crawl_log(log_id, status='failed', error_message=error_msg)
+            except Exception:
+                pass
     finally:
         if db is not None:
             try:
@@ -903,7 +958,7 @@ def _write_column_file_part(response, part_path: str, expected_size: int, task_i
                 if not chunk:
                     continue
                 if task_id and is_task_stopped(task_id):
-                    raise RuntimeError("任务已停止")
+                    raise ColumnTaskStopped("任务已停止")
                 total += len(chunk)
                 if total > max_bytes:
                     raise ValueError("专栏文件超过大小限制")
@@ -959,7 +1014,7 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     
     for retry in range(max_retries):
         if task_id and not await _wait_rate_limit_cooldown(task_id):
-            raise Exception("任务已停止，取消获取下载链接")
+            raise ColumnTaskStopped("任务已停止，取消获取下载链接")
         try:
             resp = await async_requests_get(download_url, headers=mobile_api_headers, timeout=30)
         except Exception as req_err:

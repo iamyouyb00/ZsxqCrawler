@@ -1,5 +1,5 @@
 import os
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 
 from backend.zsxq_columns_database import ZSXQColumnsDatabase
@@ -11,7 +11,7 @@ class SnowflakeIdSerializationTest(unittest.TestCase):
         group_id = 88851415151812
         column_id = 12345678901234567
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with temporary_directory() as tmpdir:
             db_path = os.path.join(tmpdir, "columns.db")
             db = ZSXQColumnsDatabase(db_path)
             try:

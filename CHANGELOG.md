@@ -51,7 +51,11 @@
   - 爬虫 1059 重试前等待账号冷却：`fetch_comments_safe` 与 `fetch_topics_safe` 命中 1059 原本只按 1–30 秒短退避重试，会在账号冷却期内继续请求；现在新增 `_wait_rate_limit_cooldown()`，按 `rate_limit_guard.wait_seconds()` 分段可中断等待，任务停止时立即退出。
   - 文件下载器 1059 重试前等待账号冷却：`get_file_list` / `get_download_url` 命中 1059 后原本只固定睡 15–30 秒就重试；现在重试前新增 `_wait_rate_limit_cooldown()` 按账号冷却剩余时间分段等待，任务停止时立即返回 None。
   - 精华主题采集 1059 重试前等待账号冷却：页内重试命中 1059 原先只睡 15–75 秒就重试；现在调用 `rate_limit_guard.sleep_until_ready(should_stop=...)` 等冷却结束，被停止时立即退出。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（41 项）。
+  - 1059 冷却等待统一收口：爬虫与文件下载器改用 `rate_limit_guard.sleep_until_ready(should_stop=...)`，一次等待只记一条日志（不再每秒刷屏）；`sleep_until_ready` 先检查停止标志再看剩余冷却，已停止任务不会因为冷却刚好过期而继续发请求。
+  - 首次请求前置冷却检查：爬虫评论/话题列表与文件下载器文件列表/下载链接在每次请求前调用 `should_defer(via_user=...)`；后台任务默认等待冷却，用户手动动作（话题刷新/补评论/单文件下载）传 `via_user=True`，命中 1059 登记全局冷却后立即 `RateLimitExceeded` 返回，不再趁冷却期反复重试；手动补评论返回 `rate_limited` 与剩余秒数，单文件下载任务明确提示限流。
+  - 下载/专栏停止不再误计失败：文件下载器新增 `FileDownloadStopped` 专用异常，批量下载遇到停止不再把文件写成 `failed` 或累计 `files_failed`；专栏任务新增 `ColumnTaskStopped`，文件/列表/详情/目录任一步被停止都统一收尾为 `cancelled`，`update_crawl_log(status='cancelled')` 写入 `end_time`，不记录「采集完成」、不触发图片回填、仍关闭数据库。
+  - 测试临时目录统一迁移：新增 `tests/tmp_utils.py` 的 `temporary_directory()`，9 个后端测试文件共 30 处直接使用系统 TEMP 改为走 `ZSXQ_TEST_TMP` → 会话根目录 → 仓库 `.pytest_tmp/base`（conftest 也把仓库目录提前到系统 TEMP 之前），避免受限环境写入系统临时目录。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（53 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

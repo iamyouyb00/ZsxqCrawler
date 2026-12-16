@@ -9,6 +9,7 @@ Description: 专门用于下载知识星球文件的工具
 
 import datetime
 import json
+import math
 import os
 import random
 import sys
@@ -45,8 +46,15 @@ from .zsxq_retry import (
 )
 
 
+class FileDownloadStopped(Exception):
+    """用户停止下载时抛出的专用异常，调用方不得把它计入下载失败。"""
+
+
 class ZSXQFileDownloader:
     """知识星球文件下载器"""
+
+    # 默认后台任务属性；用户手动单文件下载由 file_routes 置为 True
+    via_user = False
 
     @staticmethod
     def _beijing_timezone() -> datetime.timezone:
@@ -216,6 +224,7 @@ class ZSXQFileDownloader:
         self.log_callback = None
         self.stop_check_func = None
         self.stop_flag = False  # 本地停止标志
+        self.via_user = False  # True 表示用户手动动作：不等待冷却，命中 1059 立即返回
 
         # 反检测设置：请求间隔取自系统设置（config.toml [crawl]），见 _crawl_pacing()
         self.min_delay = 2.0  # 最小延迟（秒）
@@ -271,15 +280,21 @@ class ZSXQFileDownloader:
         return self.is_stopped()
 
     def _wait_rate_limit_cooldown(self) -> bool:
-        """1059 命中后等待账号冷却结束；被停止时返回 False。"""
-        while True:
-            if self.check_stop():
-                return False
-            remaining = float(rate_limit_guard.wait_seconds() or 0)
-            if remaining <= 0:
-                return True
-            self.log(f"   ⏳ 账号处于 1059 冷却中（剩余 {int(remaining)} 秒），等待后继续...")
-            time.sleep(min(remaining, 1.0))
+        """1059 命中后等待账号冷却结束；被停止时返回 False。
+
+        统一复用 ``rate_limit_guard.sleep_until_ready``，一次等待只记一条日志。
+        """
+        if self.check_stop():
+            return False
+        remaining = float(rate_limit_guard.wait_seconds() or 0)
+        if remaining <= 0:
+            return True
+        self.log(
+            f"   ⏳ 账号处于 1059 冷却中（剩余 {max(1, math.ceil(remaining))} 秒），等待后继续..."
+        )
+        if not rate_limit_guard.sleep_until_ready(should_stop=self.check_stop):
+            return False
+        return not self.check_stop()
 
     # ---------- 下载目标路径解析 ----------
     def _existing_local_path(self, file_id) -> str:
@@ -582,9 +597,12 @@ class ZSXQFileDownloader:
         self.log(f"   🌐 请求URL: {url}")
 
         for attempt in range(max_retries):
-            if attempt > 0:
+            if self.check_stop():
+                return None
+            if rate_limit_guard.should_defer(via_user=self.via_user):
                 if not self._wait_rate_limit_cooldown():
                     return None
+            if attempt > 0:
                 # 重试延迟：15-30秒
                 retry_delay = random.uniform(15, 30)
                 print(f"   🔄 第{attempt}次重试，等待{retry_delay:.1f}秒...")
@@ -625,6 +643,12 @@ class ZSXQFileDownloader:
                             print(f"   ❌ API返回失败: {error_msg} (代码: {error_code})")
                             if is_global_retry_code(error_code):
                                 rate_limit_guard.mark_1059("file_downloader_files")
+                                if self.via_user:
+                                    self.log(f"   ⏳ 手动文件列表请求命中平台限流（1059）: {error_msg}")
+                                    raise rate_limit_guard.RateLimitExceeded(
+                                        "file_downloader_files",
+                                        f"平台限流（1059）: {error_msg}",
+                                    )
 
                             # 检查是否是可重试的错误，包含全局 API 重试错误码。
                             if is_retryable_error_code(error_code, 500, 502, 503, 504):  # 内部错误、服务器错误等
@@ -655,8 +679,12 @@ class ZSXQFileDownloader:
                     print("   🚫 非可重试HTTP错误，停止重试")
                     return None
 
+            except rate_limit_guard.RateLimitExceeded:
+                raise
             except Exception as e:
                 print(f"   ❌ 请求异常: {e}")
+                if self.check_stop():
+                    return None
                 if attempt < max_retries - 1:
                     print("   🔄 请求异常，准备重试...")
                     continue
@@ -679,9 +707,12 @@ class ZSXQFileDownloader:
         self.log("   📱 使用移动端请求画像获取下载链接")
 
         for attempt in range(max_retries):
-            if attempt > 0:
+            if self.check_stop():
+                return None
+            if rate_limit_guard.should_defer(via_user=self.via_user):
                 if not self._wait_rate_limit_cooldown():
                     return None
+            if attempt > 0:
                 # 重试延迟：15-30秒
                 retry_delay = random.uniform(15, 30)
                 print(f"   🔄 第{attempt}次重试，等待{retry_delay:.1f}秒...")
@@ -725,6 +756,12 @@ class ZSXQFileDownloader:
                             self.log(f"   ❌ API返回失败: {error_msg} (代码: {error_code})")
                             if is_global_retry_code(error_code):
                                 rate_limit_guard.mark_1059("file_downloader_url")
+                                if self.via_user:
+                                    self.log(f"   ⏳ 手动下载请求命中平台限流（1059）: {error_msg}")
+                                    raise rate_limit_guard.RateLimitExceeded(
+                                        "file_downloader_url",
+                                        f"平台限流（1059）: {error_msg}",
+                                    )
 
                             # 1030 通常是“禁止网页端下载文件”，移动端画像仍失败时只跳过当前文件。
                             if is_mobile_only_error(error_code, error_msg):
@@ -760,8 +797,12 @@ class ZSXQFileDownloader:
                     print("   🚫 非可重试HTTP错误，停止重试")
                     return None
 
+            except rate_limit_guard.RateLimitExceeded:
+                raise
             except Exception as e:
                 print(f"   ❌ 请求异常: {e}")
+                if self.check_stop():
+                    return None
                 if attempt < max_retries - 1:
                     print("   🔄 请求异常，准备重试...")
                     continue
@@ -789,7 +830,7 @@ class ZSXQFileDownloader:
         # 检查是否需要停止
         if self.check_stop():
             self.log("🛑 下载任务被停止")
-            return False
+            raise FileDownloadStopped("下载任务被停止")
 
         # 清理文件名：只取 basename、过滤非法字符/保留名/超长，并保证不越出下载目录
         file_path = self._resolve_download_target(file_id, file_name, file_size)
@@ -806,6 +847,9 @@ class ZSXQFileDownloader:
 
         # 只有在需要下载时才获取下载链接
         download_url = self.get_download_url(file_id)
+        if self.check_stop():
+            self.log("🛑 下载任务被停止")
+            raise FileDownloadStopped("下载任务被停止")
         if not download_url:
             self.log("   ❌ 无法获取下载链接")
             return False
@@ -861,7 +905,7 @@ class ZSXQFileDownloader:
                             # 检查是否需要停止
                             if self.check_stop():
                                 self.log("🛑 下载过程中被停止")
-                                return False
+                                raise FileDownloadStopped("下载过程中被停止")
 
                             if downloaded_size % (10 * 1024 * 1024) != 0 and downloaded_size != total_size:
                                 if total_size == 0:
@@ -889,6 +933,8 @@ class ZSXQFileDownloader:
                 self.log(f"   ❌ 下载失败: HTTP {response.status_code}")
                 return False
 
+        except FileDownloadStopped:
+            raise
         except Exception as e:
             self.log(f"   ❌ 下载异常: {e}")
             if os.path.exists(part_path):
@@ -959,7 +1005,11 @@ class ZSXQFileDownloader:
                     self.log(f"【{downloaded_in_batch + 1}/{max_files}】{file_name}")
 
                 # 下载文件
-                result = self.download_file(file_info)
+                try:
+                    result = self.download_file(file_info)
+                except FileDownloadStopped:
+                    self.log("🛑 文件下载过程中被停止")
+                    break
 
                 if result == "skipped":
                     stats['skipped'] += 1
@@ -1640,6 +1690,9 @@ class ZSXQFileDownloader:
                     ''', (file_id,))
                     self.file_db.conn.commit()
 
+            except FileDownloadStopped:
+                self.log("🛑 下载任务被停止")
+                break
             except KeyboardInterrupt:
                 self.log("⏹️ 用户中断下载")
                 break

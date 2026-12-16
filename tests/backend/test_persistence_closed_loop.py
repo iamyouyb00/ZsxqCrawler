@@ -6,6 +6,8 @@ import os
 import tempfile
 import unittest
 
+from tests.tmp_utils import temporary_directory
+
 from backend.zsxq_database import ZSXQDatabase
 
 try:  # 爬虫依赖 loguru 等运行包，缺失时跳过批次级用例
@@ -40,7 +42,7 @@ def _topic(**overrides):
 
 class CommentPendingTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.db = ZSXQDatabase(os.path.join(self.tmp.name, 'topics.db'))
 
     def tearDown(self):
@@ -184,7 +186,7 @@ class CommentPendingTest(unittest.TestCase):
 @unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
 class CommentRetryLoopTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie',
             group_id='999',
@@ -248,7 +250,7 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
     def setUp(self):
         from backend.zsxq_file_database import ZSXQFileDatabase
 
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.db = ZSXQFileDatabase(os.path.join(self.tmp.name, 'files.db'))
 
     def tearDown(self):
@@ -343,7 +345,7 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
     def setUp(self):
         from backend.zsxq_columns_database import ZSXQColumnsDatabase
 
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.db = ZSXQColumnsDatabase(os.path.join(self.tmp.name, 'columns.db'))
 
     def tearDown(self):
@@ -496,7 +498,7 @@ class RefreshTopicCommentPendingTest(unittest.TestCase):
 
 class TopicDatabaseNestedCommentsTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.db = ZSXQDatabase(os.path.join(self.tmp.name, 'topics.db'))
 
     def tearDown(self):
@@ -555,7 +557,7 @@ class TopicSearchRemoveTest(unittest.TestCase):
     def test_remove_topic_drops_fts_row(self):
         from backend import topic_search
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         db = ZSXQDatabase(os.path.join(tmp.name, 'topics.db'))
         try:
             db.cursor.execute(
@@ -847,7 +849,7 @@ class FileSolutionCleanupTest(unittest.TestCase):
     def test_reimport_reuses_solution_and_cleans_old_solution_files(self):
         from backend.zsxq_file_database import ZSXQFileDatabase
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         db = ZSXQFileDatabase(os.path.join(tmp.name, 'files.db'))
         try:
             cur = db.cursor
@@ -1005,7 +1007,7 @@ class ColumnsCommentsPartialPersistTest(unittest.TestCase):
 @unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
 class CrawlerRateLimitRegistrationTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie',
             group_id='999',
@@ -1077,7 +1079,7 @@ class ColumnsFileRateLimitTest(unittest.TestCase):
             def json(self):
                 return {'succeeded': False, 'code': 1059, 'error_message': 'rate limited'}
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         try:
             with mock.patch.object(columns_routes, 'get_db_path_manager', return_value=FakePathManager(tmp.name)), \
                     mock.patch.object(columns_routes, 'async_requests_get', new=mock.AsyncMock(return_value=FakeResp())), \
@@ -1099,7 +1101,7 @@ class ColumnsFileRateLimitTest(unittest.TestCase):
 @unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
 class CrawlerRateLimitSuccessTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie',
             group_id='999',
@@ -1150,7 +1152,7 @@ class CrawlerRateLimitSuccessTest(unittest.TestCase):
 
 class OrphanCommentVisibilityTest(unittest.TestCase):
     def test_topic_db_returns_orphan_comment_at_top_level(self):
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         db = ZSXQDatabase(os.path.join(tmp.name, 'topics.db'))
         try:
             comments = [{
@@ -1172,7 +1174,7 @@ class OrphanCommentVisibilityTest(unittest.TestCase):
     def test_columns_db_returns_orphan_comment_at_top_level(self):
         from backend.zsxq_columns_database import ZSXQColumnsDatabase
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         db = ZSXQColumnsDatabase(os.path.join(tmp.name, 'columns.db'))
         try:
             db.insert_topic_detail(31, {
@@ -1197,7 +1199,7 @@ class FileDatabaseNestedCommentParentTest(unittest.TestCase):
     def test_nested_replies_get_parent_comment_id(self):
         from backend.zsxq_file_database import ZSXQFileDatabase
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         db = ZSXQFileDatabase(os.path.join(tmp.name, 'files.db'))
         try:
             inserted = db.insert_comments(41, [{
@@ -1272,17 +1274,18 @@ class CrawlerRateLimitCooldownWaitTest(unittest.TestCase):
         from unittest import mock
         import backend.zsxq_interactive_crawler as crawler_mod
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie', group_id='999',
             db_path=os.path.join(tmp.name, 'topics.db'),
             log_callback=lambda message: None,
         )
         try:
-            with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', side_effect=[0.5, 0.0]), \
-                    mock.patch.object(crawler, '_interruptible_sleep') as sleeper:
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', return_value=0.5), \
+                    mock.patch.object(crawler_mod.rate_limit_guard, 'sleep_until_ready', return_value=True) as sleeper:
                 self.assertTrue(crawler._wait_rate_limit_cooldown())
-            sleeper.assert_called_once_with(0.5)
+            sleeper.assert_called_once()
+            self.assertEqual(sleeper.call_args.kwargs['should_stop'], crawler.is_stopped)
         finally:
             crawler.db.conn.close()
             tmp.cleanup()
@@ -1291,7 +1294,7 @@ class CrawlerRateLimitCooldownWaitTest(unittest.TestCase):
         from unittest import mock
         import backend.zsxq_interactive_crawler as crawler_mod
 
-        tmp = tempfile.TemporaryDirectory()
+        tmp = temporary_directory()
         crawler = ZSXQInteractiveCrawler(
             cookie='test-cookie', group_id='999',
             db_path=os.path.join(tmp.name, 'topics.db'),
@@ -1300,9 +1303,83 @@ class CrawlerRateLimitCooldownWaitTest(unittest.TestCase):
         try:
             crawler.stop_check_func = lambda: True
             with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', return_value=100), \
-                    mock.patch.object(crawler, '_interruptible_sleep') as sleeper:
+                    mock.patch.object(crawler_mod.rate_limit_guard, 'sleep_until_ready') as sleeper:
                 self.assertFalse(crawler._wait_rate_limit_cooldown())
             sleeper.assert_not_called()
+        finally:
+            crawler.db.conn.close()
+            tmp.cleanup()
+
+    def test_wait_logs_once_for_full_cooldown(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        logs = []
+        tmp = temporary_directory()
+        crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie', group_id='999',
+            db_path=os.path.join(tmp.name, 'topics.db'),
+            log_callback=logs.append,
+        )
+        try:
+            logs.clear()
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'wait_seconds', return_value=600), \
+                    mock.patch.object(crawler_mod.rate_limit_guard, 'sleep_until_ready', return_value=True):
+                self.assertTrue(crawler._wait_rate_limit_cooldown())
+            cooldown_logs = [m for m in logs if '1059 冷却中' in m]
+            self.assertEqual(len(cooldown_logs), 1)
+            self.assertIn('600', cooldown_logs[0])
+        finally:
+            crawler.db.conn.close()
+            tmp.cleanup()
+
+    def test_pre_request_cooldown_blocks_when_wait_interrupted(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        tmp = temporary_directory()
+        crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie', group_id='999',
+            db_path=os.path.join(tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+        try:
+            crawler.get_stealth_headers = lambda: {}
+            crawler.session = mock.Mock(get=mock.Mock())
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'should_defer', return_value=True), \
+                    mock.patch.object(crawler, '_wait_rate_limit_cooldown', return_value=False):
+                result = crawler.fetch_comments_safe(123, count=30)
+            self.assertIsNone(result)
+            crawler.session.get.assert_not_called()
+        finally:
+            crawler.db.conn.close()
+            tmp.cleanup()
+
+    def test_via_user_1059_fails_fast_without_retry(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'error': 'rate limited'}
+
+        tmp = temporary_directory()
+        crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie', group_id='999',
+            db_path=os.path.join(tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+        try:
+            crawler.get_stealth_headers = lambda: {}
+            crawler.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+            with mock.patch.object(crawler_mod.rate_limit_guard, 'mark_1059') as mark:
+                with self.assertRaises(crawler_mod.rate_limit_guard.RateLimitExceeded) as ctx:
+                    crawler.fetch_comments_safe(123, count=30, via_user=True)
+            self.assertEqual(crawler.session.get.call_count, 1)
+            mark.assert_called_once_with('crawler_comments')
+            self.assertEqual(ctx.exception.source, 'crawler_comments')
         finally:
             crawler.db.conn.close()
             tmp.cleanup()
@@ -1323,10 +1400,11 @@ class FileDownloaderRateLimitCooldownWaitTest(unittest.TestCase):
         import backend.zsxq_file_downloader as dl_mod
 
         downloader = self._new_downloader()
-        with mock.patch.object(dl_mod.rate_limit_guard, 'wait_seconds', side_effect=[0.4, 0.0]), \
-                mock.patch.object(dl_mod.time, 'sleep') as sleeper:
+        with mock.patch.object(dl_mod.rate_limit_guard, 'wait_seconds', return_value=0.4), \
+                mock.patch.object(dl_mod.rate_limit_guard, 'sleep_until_ready', return_value=True) as sleeper:
             self.assertTrue(downloader._wait_rate_limit_cooldown())
-        sleeper.assert_called_once_with(0.4)
+        sleeper.assert_called_once()
+        self.assertEqual(sleeper.call_args.kwargs['should_stop'], downloader.check_stop)
 
     def test_wait_stops_when_stopped(self):
         from unittest import mock
@@ -1335,9 +1413,98 @@ class FileDownloaderRateLimitCooldownWaitTest(unittest.TestCase):
         downloader = self._new_downloader()
         downloader.stop_flag = True
         with mock.patch.object(dl_mod.rate_limit_guard, 'wait_seconds', return_value=100), \
-                mock.patch.object(dl_mod.time, 'sleep') as sleeper:
+                mock.patch.object(dl_mod.rate_limit_guard, 'sleep_until_ready') as sleeper:
             self.assertFalse(downloader._wait_rate_limit_cooldown())
         sleeper.assert_not_called()
+
+    def test_pre_request_cooldown_blocks_when_wait_interrupted(self):
+        from unittest import mock
+        import backend.zsxq_file_downloader as dl_mod
+        from backend.zsxq_file_downloader import ZSXQFileDownloader
+
+        tmp = temporary_directory()
+        downloader = ZSXQFileDownloader('a=b', '123', db_path=os.path.join(tmp.name, 'files.db'),
+                                        download_dir=tmp.name)
+        try:
+            downloader.session = mock.Mock(get=mock.Mock())
+            with mock.patch.object(dl_mod.rate_limit_guard, 'should_defer', return_value=True), \
+                    mock.patch.object(downloader, '_wait_rate_limit_cooldown', return_value=False):
+                result = downloader.fetch_file_list()
+            self.assertIsNone(result)
+            downloader.session.get.assert_not_called()
+        finally:
+            downloader.close()
+            tmp.cleanup()
+
+    def test_via_user_1059_fails_fast_without_retry(self):
+        from unittest import mock
+        import backend.zsxq_file_downloader as dl_mod
+        from backend.zsxq_file_downloader import ZSXQFileDownloader
+
+        class FakeResp:
+            status_code = 200
+            text = ''
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'error_message': 'rate limited'}
+
+        tmp = temporary_directory()
+        downloader = ZSXQFileDownloader('a=b', '123', db_path=os.path.join(tmp.name, 'files.db'),
+                                        download_dir=tmp.name)
+        try:
+            downloader.via_user = True
+            downloader.smart_delay = lambda: None
+            downloader.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+            with mock.patch.object(dl_mod.rate_limit_guard, 'mark_1059') as mark:
+                with self.assertRaises(dl_mod.rate_limit_guard.RateLimitExceeded) as ctx:
+                    downloader.get_download_url(456)
+            self.assertEqual(downloader.session.get.call_count, 1)
+            mark.assert_called_once_with('file_downloader_url')
+            self.assertEqual(ctx.exception.source, 'file_downloader_url')
+        finally:
+            downloader.close()
+            tmp.cleanup()
+
+    def test_batch_stop_sentinel_does_not_count_as_failed(self):
+        from unittest import mock
+        from backend.zsxq_file_downloader import FileDownloadStopped, ZSXQFileDownloader
+
+        tmp = temporary_directory()
+        downloader = ZSXQFileDownloader('a=b', '123', db_path=os.path.join(tmp.name, 'files.db'),
+                                        download_dir=tmp.name)
+        try:
+            downloader.file_db.cursor.execute(
+                "INSERT INTO files (file_id, name, size, download_count, create_time, download_status) "
+                "VALUES (?, ?, ?, ?, ?, 'pending')",
+                (777, 'a.txt', 10, 0, '2026-12-16T00:00:00'),
+            )
+            downloader.file_db.conn.commit()
+            downloader.log = lambda _message: None
+            downloader.download_file = mock.Mock(side_effect=FileDownloadStopped('stopped'))
+            stats = downloader.download_files_from_database(max_files=1)
+            self.assertEqual(stats['failed'], 0)
+            self.assertEqual(stats['downloaded'], 0)
+            status = downloader.file_db.cursor.execute(
+                "SELECT download_status FROM files WHERE file_id = 777"
+            ).fetchone()[0]
+            self.assertEqual(status, 'pending')
+        finally:
+            downloader.close()
+            tmp.cleanup()
+
+    def test_download_file_stop_raises_sentinel(self):
+        from backend.zsxq_file_downloader import FileDownloadStopped, ZSXQFileDownloader
+
+        tmp = temporary_directory()
+        downloader = ZSXQFileDownloader('a=b', '123', db_path=os.path.join(tmp.name, 'files.db'),
+                                        download_dir=tmp.name)
+        try:
+            downloader.stop_flag = True
+            with self.assertRaises(FileDownloadStopped):
+                downloader.download_file({'file': {'id': 1, 'name': 'a.txt', 'size': 1}})
+        finally:
+            downloader.close()
+            tmp.cleanup()
 
 
 class DigestFetchRateLimitWaitTest(unittest.TestCase):
@@ -1394,3 +1561,137 @@ class DigestFetchRateLimitWaitTest(unittest.TestCase):
         waiter.assert_called_once()
         self.assertEqual(getter.call_count, 2)
         self.assertEqual(len(completed), 1)
+
+
+class RateLimitSleepOrderTest(unittest.TestCase):
+    def test_sleep_checks_stop_before_zero_remaining(self):
+        from unittest import mock
+        from backend import rate_limit_guard
+
+        with mock.patch.object(rate_limit_guard, 'wait_seconds', return_value=0):
+            self.assertFalse(rate_limit_guard.sleep_until_ready(should_stop=lambda: True))
+            self.assertTrue(rate_limit_guard.sleep_until_ready(should_stop=lambda: False))
+
+
+class ManualCommentRateLimitResultTest(unittest.TestCase):
+    def test_fetch_more_comments_returns_rate_limited_result(self):
+        from unittest import mock
+        import backend.topic_routes as topic_routes
+        from backend import rate_limit_guard
+
+        class FakeConn:
+            def commit(self):
+                pass
+
+        class FakeDB:
+            def __init__(self):
+                self.conn = FakeConn()
+                self.pending = []
+
+            def get_topic_detail(self, topic_id):
+                return {'comments_count': 20}
+
+            def mark_comment_fetch_pending(self, topic_id, target):
+                self.pending.append((topic_id, target))
+
+        class FakeCrawler:
+            def __init__(self):
+                self.db = FakeDB()
+                self.via_user = None
+
+            def fetch_all_comments_with_status(self, topic_id, count, via_user=False):
+                self.via_user = via_user
+                raise rate_limit_guard.RateLimitExceeded(
+                    'crawler_comments', remaining_seconds=42
+                )
+
+        fake = FakeCrawler()
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake):
+            result = topic_routes.fetch_more_comments('123', '456')
+        self.assertTrue(fake.via_user)
+        self.assertFalse(result['success'])
+        self.assertTrue(result['rate_limited'])
+        self.assertIn('42', result['message'])
+        self.assertEqual(fake.db.pending, [(123, 20)])
+
+
+class ColumnTaskCancelledTest(unittest.TestCase):
+    def test_crawl_log_cancelled_sets_end_time(self):
+        from backend.zsxq_columns_database import ZSXQColumnsDatabase
+
+        tmp = temporary_directory()
+        db = ZSXQColumnsDatabase(os.path.join(tmp.name, 'columns.db'))
+        try:
+            log_id = db.start_crawl_log(1, 'full_fetch')
+            db.update_crawl_log(log_id, status='cancelled', error_message='用户停止')
+            status, end_time = db.cursor.execute(
+                'SELECT status, end_time FROM crawl_log WHERE id = ?', (log_id,)
+            ).fetchone()
+            self.assertEqual(status, 'cancelled')
+            self.assertTrue(end_time)
+        finally:
+            db.close()
+            tmp.cleanup()
+
+    def test_download_column_file_stop_raises_dedicated_exception(self):
+        import asyncio
+        from unittest import mock
+        import backend.columns_routes as columns_routes
+
+        class FakePathManager:
+            def __init__(self, path):
+                self.path = path
+
+            def get_group_dir(self, group_id):
+                return self.path
+
+        tmp = temporary_directory()
+        try:
+            with mock.patch.object(columns_routes, 'get_db_path_manager', return_value=FakePathManager(tmp.name)), \
+                    mock.patch.object(columns_routes, '_wait_rate_limit_cooldown',
+                                      new=mock.AsyncMock(return_value=False)):
+                with self.assertRaises(columns_routes.ColumnTaskStopped):
+                    asyncio.run(columns_routes._download_column_file(
+                        '1', 555, 'a.pdf', 10, 22, None, {}, task_id='stopped'
+                    ))
+        finally:
+            tmp.cleanup()
+
+    def test_fetch_columns_task_stop_marks_cancelled_without_completion(self):
+        import asyncio
+        from unittest import mock
+        import backend.columns_routes as columns_routes
+
+        class FakeDB:
+            def __init__(self):
+                self.crawl_log_updates = []
+                self.closed = False
+
+            def start_crawl_log(self, group_id, kind):
+                return 1
+
+            def update_crawl_log(self, log_id, **kwargs):
+                self.crawl_log_updates.append(kwargs)
+
+            def close(self):
+                self.closed = True
+
+        fake_db = FakeDB()
+        task_updates = []
+        logs = []
+        with mock.patch.object(columns_routes, 'get_cookie_for_group', return_value='name=value; token=0123456789abcdef'), \
+                mock.patch.object(columns_routes, 'build_stealth_headers', return_value={}), \
+                mock.patch.object(columns_routes, 'get_columns_db', return_value=fake_db), \
+                mock.patch.object(columns_routes, 'is_task_stopped', return_value=True), \
+                mock.patch.object(columns_routes, 'update_task', side_effect=lambda *a, **k: task_updates.append(a)), \
+                mock.patch.object(columns_routes, 'add_task_log', side_effect=lambda _tid, msg: logs.append(msg)), \
+                mock.patch.object(columns_routes, 'trigger_crawl_image_backfill') as backfill:
+            asyncio.run(columns_routes._fetch_columns_task(
+                'task-stop', '1', columns_routes.ColumnsSettingsRequest()
+            ))
+        self.assertTrue(fake_db.closed)
+        self.assertFalse(any(update[1] == 'completed' for update in task_updates))
+        self.assertEqual(task_updates[-1][1], 'cancelled')
+        self.assertEqual(fake_db.crawl_log_updates[-1]['status'], 'cancelled')
+        self.assertFalse(any('专栏采集完成' in m for m in logs))
+        backfill.assert_not_called()

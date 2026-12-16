@@ -4,7 +4,7 @@
 
 import os
 import sqlite3
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 
 from backend.image_blob_store import (
@@ -188,7 +188,7 @@ class PendingUrlFallbackTest(unittest.TestCase):
 
 class DatabaseImportFallbackTest(unittest.TestCase):
     def test_topics_files_and_columns_store_fallback_url(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_directory() as tmp:
             databases = [
                 ZSXQDatabase(os.path.join(tmp, "topics.db")),
                 ZSXQFileDatabase(os.path.join(tmp, "files.db")),

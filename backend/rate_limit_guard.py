@@ -44,6 +44,23 @@ _last_hit_at: float = 0.0
 _total_hits: int = 0
 
 
+class RateLimitExceeded(RuntimeError):
+    """用户动作命中 1059 时立即向上层返回的专用限流异常。
+
+    用户手动操作不等待长冷却（避免页面被挂住），但也不能在冷却期内继续重试反复
+    冲击平台；调用方捕获后应把剩余冷却秒数如实返回给用户。后台任务仍走
+    ``sleep_until_ready`` 等待，不使用本异常。
+    """
+
+    def __init__(self, source: str = "", message: str = "平台限流（1059），请稍后重试",
+                 remaining_seconds: Optional[float] = None):
+        self.source = source
+        self.remaining_seconds = (
+            float(remaining_seconds) if remaining_seconds is not None else float(wait_seconds())
+        )
+        super().__init__(message)
+
+
 def mark_1059(source: str) -> float:
     """记录一次平台风控，返回本轮生效的冷却秒数。"""
     global _cooldown_until, _strikes, _success_streak, _last_source, _last_hit_at, _total_hits
@@ -114,13 +131,15 @@ def sleep_until_ready(
     """
     deadline_remaining = max_wait
     while True:
+        # 停止检查必须先于 remaining<=0：任务已停止时即使当前没有冷却，
+        # 也必须返回 False，不能因为冷却恰好过期就继续向下发请求。
+        if should_stop is not None and should_stop():
+            return False
         remaining = wait_seconds()
         if remaining <= 0:
             return True
         if deadline_remaining is not None and deadline_remaining <= 0:
             return True
-        if should_stop is not None and should_stop():
-            return False
         step = min(0.5, remaining)
         if deadline_remaining is not None:
             step = min(step, deadline_remaining)

@@ -37,7 +37,9 @@ from fastapi import HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from typing import List, Literal, Optional
 import asyncio
+import math
 import os
+from . import rate_limit_guard
 
 router = APIRouter()
 
@@ -267,7 +269,7 @@ def run_single_file_download_task_with_info(task_id: str, group_id: str, file_id
         # 自动匹配该群组所属账号，获取对应Cookie
         cookie = get_cookie_for_group(group_id)
 
-        from .zsxq_file_downloader import ZSXQFileDownloader
+        from .zsxq_file_downloader import FileDownloadStopped, ZSXQFileDownloader
         from .db_path_manager import get_db_path_manager
 
         path_manager = get_db_path_manager()
@@ -281,6 +283,8 @@ def run_single_file_download_task_with_info(task_id: str, group_id: str, file_id
         # 设置日志回调和停止检查函数
         downloader.log_callback = log_callback
         downloader.stop_check_func = stop_check
+        # 用户手动单文件下载：命中 1059 时不等待长冷却，也绝不继续重试冲击平台
+        downloader.via_user = True
 
         # 将下载器实例存储到全局字典中
         global file_downloader_instances
@@ -335,7 +339,17 @@ def run_single_file_download_task_with_info(task_id: str, group_id: str, file_id
                 }
 
         # 下载文件
-        result = downloader.download_file(file_info)
+        try:
+            result = downloader.download_file(file_info)
+        except FileDownloadStopped:
+            add_task_log(task_id, "🛑 下载任务被停止")
+            return
+        except rate_limit_guard.RateLimitExceeded as e:
+            remaining = max(1, math.ceil(float(e.remaining_seconds or 0)))
+            message = f"平台限流（1059），请约 {remaining} 秒后重试"
+            add_task_log(task_id, f"⏳ {message}")
+            update_task(task_id, "failed", message)
+            return
 
         if result == "skipped":
             add_task_log(task_id, "✅ 文件已存在，跳过下载")

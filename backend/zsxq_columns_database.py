@@ -1316,7 +1316,7 @@ class ZSXQColumnsDatabase:
         if status:
             updates.append('status = ?')
             values.append(status)
-            if status in ('completed', 'failed'):
+            if status in ('completed', 'failed', 'cancelled'):
                 updates.append('end_time = CURRENT_TIMESTAMP')
         if error_message:
             updates.append('error_message = ?')

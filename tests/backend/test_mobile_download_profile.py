@@ -1,5 +1,5 @@
 import os
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 
 from backend.zsxq_file_downloader import ZSXQFileDownloader
@@ -56,7 +56,7 @@ class MobileDownloadProfileTest(unittest.TestCase):
             "resp_data": {"download_url": "https://download.example.test/file.bin"},
         }
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with temporary_directory() as tmpdir:
             db_path = os.path.join(tmpdir, "files.db")
             downloader = ZSXQFileDownloader("a=b", "123", db_path=db_path, download_dir=tmpdir)
             try:
@@ -78,7 +78,7 @@ class MobileDownloadProfileTest(unittest.TestCase):
             "error_message": "Only mobile clients can download this file",
         }
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with temporary_directory() as tmpdir:
             db_path = os.path.join(tmpdir, "files.db")
             downloader = ZSXQFileDownloader("a=b", "123", db_path=db_path, download_dir=tmpdir)
             try:

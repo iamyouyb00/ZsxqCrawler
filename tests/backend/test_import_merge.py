@@ -4,7 +4,7 @@
 
 import os
 import sqlite3
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 
 from backend.import_merge import merge_file_db, merge_group, merge_topic_db
@@ -12,7 +12,7 @@ from backend.import_merge import merge_file_db, merge_group, merge_topic_db
 
 class ImportMergeTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = temporary_directory()
         self.root = self.tmp.name
 
     def tearDown(self):

@@ -5,6 +5,7 @@
 """
 
 import requests
+import math
 import time
 import random
 import json
@@ -177,16 +178,22 @@ class ZSXQInteractiveCrawler:
             time.sleep(0.1)  # 短暂睡眠，允许快速响应停止信号
 
     def _wait_rate_limit_cooldown(self) -> bool:
-        """1059 命中后等待账号冷却结束；被停止时返回 False。"""
-        while True:
-            if self.is_stopped():
-                return False
-            remaining = float(rate_limit_guard.wait_seconds() or 0)
-            if remaining <= 0:
-                return True
-            self.log(f"⏳ 账号处于 1059 冷却中（剩余 {int(remaining)} 秒），等待后继续...")
-            # 分段睡，冷却时间变更/用户停止时能及时退出
-            self._interruptible_sleep(min(remaining, 1.0))
+        """1059 命中后等待账号冷却结束；被停止时返回 False。
+
+        统一复用 ``rate_limit_guard.sleep_until_ready``，一次等待只记一条日志，
+        避免此前每秒打印一条导致 600 秒冷却刷出数百条重复日志。
+        """
+        if self.is_stopped():
+            return False
+        remaining = float(rate_limit_guard.wait_seconds() or 0)
+        if remaining <= 0:
+            return True
+        self.log(
+            f"⏳ 账号处于 1059 冷却中（剩余 {max(1, math.ceil(remaining))} 秒），等待后继续..."
+        )
+        if not rate_limit_guard.sleep_until_ready(should_stop=self.is_stopped):
+            return False
+        return not self.is_stopped()
     
     def clean_cookie(self, cookie: str) -> str:
         """清理Cookie字符串，去除不合法字符
@@ -379,10 +386,20 @@ class ZSXQInteractiveCrawler:
                 actual_duration = (actual_end_time - start_time).total_seconds()
                 self.log(f"   💤 长休眠完成: 预计{long_delay:.1f}秒，实际{actual_duration:.1f}秒 (页面#{self.page_count})")
 
-    def fetch_comments_safe(self, topic_id: int, begin_time: str = None, count: int = 30, max_retries: int = 10) -> Optional[Dict[str, Any]]:
-        """安全获取话题评论，包含重试机制处理反爬"""
+    def fetch_comments_safe(self, topic_id: int, begin_time: str = None, count: int = 30,
+                            max_retries: int = 10, via_user: bool = False) -> Optional[Dict[str, Any]]:
+        """安全获取话题评论，包含重试机制处理反爬。
+
+        ``via_user=True`` 表示用户手动触发：请求前不等待账号冷却，但命中 1059
+        后登记全局冷却并立即抛出 ``RateLimitExceeded``，绝不趁冷却期继续重试。
+        """
         max_retries = ensure_global_max_retries(max_retries)
         for retry in range(max_retries):
+            if self.is_stopped():
+                return None
+            if rate_limit_guard.should_defer(via_user=via_user):
+                if not self._wait_rate_limit_cooldown():
+                    return None
             try:
                 # 构建评论API URL
                 url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments"
@@ -428,6 +445,12 @@ class ZSXQInteractiveCrawler:
                         error_msg = data.get('error', '未知错误')
                         if is_global_retry_code(error_code):
                             rate_limit_guard.mark_1059("crawler_comments")
+                            if via_user:
+                                self.log(f"⏳ 手动评论请求命中平台限流（1059）: {error_msg}")
+                                raise rate_limit_guard.RateLimitExceeded(
+                                    "crawler_comments",
+                                    f"平台限流（1059）: {error_msg}",
+                                )
 
                         if should_retry_api_code(error_code, retry, max_retries):
                             if is_global_retry_code(error_code) and not self._wait_rate_limit_cooldown():
@@ -450,7 +473,11 @@ class ZSXQInteractiveCrawler:
                     self.log(f"📋 响应内容: {response.text[:500]}...")
                     return None
 
+            except rate_limit_guard.RateLimitExceeded:
+                raise
             except Exception as e:
+                if self.is_stopped():
+                    return None
                 if retry < max_retries - 1:
                     wait_time = retry_wait_seconds(retry)
                     self.log(f"❌ 获取评论异常: {str(e)}，等待{wait_time}秒后重试 (第{retry+1}/{max_retries}次)")
@@ -462,7 +489,8 @@ class ZSXQInteractiveCrawler:
 
         return None
 
-    def fetch_all_comments_with_status(self, topic_id: int, comments_count: int) -> tuple:
+    def fetch_all_comments_with_status(self, topic_id: int, comments_count: int,
+                                       via_user: bool = False) -> tuple:
         """获取话题的所有评论，并返回 (comments, complete)。
 
         ``complete=False`` 表示翻页过程中中断（请求失败/风控/停止/缺少时间戳），
@@ -488,7 +516,7 @@ class ZSXQInteractiveCrawler:
             self.log(f"   📄 获取第 {page} 页评论...")
 
             # 获取当前页评论
-            data = self.fetch_comments_safe(topic_id, begin_time, count=30)
+            data = self.fetch_comments_safe(topic_id, begin_time, count=30, via_user=via_user)
             if not data:
                 self.log(f"   ❌ 第 {page} 页获取失败，评论未抓全，稍后重试")
                 complete = False
@@ -533,9 +561,12 @@ class ZSXQInteractiveCrawler:
 
         return all_comments, complete
 
-    def fetch_all_comments(self, topic_id: int, comments_count: int) -> List[Dict[str, Any]]:
+    def fetch_all_comments(self, topic_id: int, comments_count: int,
+                           via_user: bool = False) -> List[Dict[str, Any]]:
         """获取话题的所有评论（兼容旧调用，不区分是否完整；新代码请用带状态版本）。"""
-        comments, _complete = self.fetch_all_comments_with_status(topic_id, comments_count)
+        comments, _complete = self.fetch_all_comments_with_status(
+            topic_id, comments_count, via_user=via_user
+        )
         return comments
 
     def _increment_time(self, time_str: str) -> str:
@@ -571,9 +602,19 @@ class ZSXQInteractiveCrawler:
             return time_str
 
     def fetch_topics_safe(self, scope: str = "all", count: int = 20,
-                         end_time: Optional[str] = None, is_historical: bool = False) -> Optional[Dict[str, Any]]:
-        """安全的话题获取方法"""
-        
+                         end_time: Optional[str] = None, is_historical: bool = False,
+                         via_user: bool = False) -> Optional[Dict[str, Any]]:
+        """安全的话题获取方法
+
+        ``via_user=True`` 时跳过等待账号冷却，但命中 1059 后立即抛出
+        ``RateLimitExceeded``，不再继续短退避重试。
+        """
+        if self.is_stopped():
+            return None
+        if rate_limit_guard.should_defer(via_user=via_user):
+            if not self._wait_rate_limit_cooldown():
+                return None
+
         # 智能延迟
         self.smart_delay(is_historical)
         
@@ -627,6 +668,11 @@ class ZSXQInteractiveCrawler:
 
         max_retries = ensure_global_max_retries()
         for retry in range(max_retries):
+            if self.is_stopped():
+                return None
+            if rate_limit_guard.should_defer(via_user=via_user):
+                if not self._wait_rate_limit_cooldown():
+                    return None
             try:
                 response = self.session.get(
                     url,
@@ -676,6 +722,12 @@ class ZSXQInteractiveCrawler:
 
                         if is_global_retry_code(error_code):
                             rate_limit_guard.mark_1059("crawler_topics")
+                            if via_user:
+                                self.log(f"   ⏳ 手动话题请求命中平台限流（1059）: {error_message}")
+                                raise rate_limit_guard.RateLimitExceeded(
+                                    "crawler_topics",
+                                    f"平台限流（1059）: {error_message}",
+                                )
 
                         if should_retry_api_code(error_code, retry, max_retries):
                             if is_global_retry_code(error_code) and not self._wait_rate_limit_cooldown():

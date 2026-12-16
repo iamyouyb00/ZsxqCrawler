@@ -11,7 +11,7 @@
 
 import os
 import sqlite3
-import tempfile
+from tests.tmp_utils import temporary_directory
 import unittest
 from pathlib import Path
 
@@ -51,7 +51,7 @@ class ConfigCookieTest(unittest.TestCase):
     """config.toml 的 cookie 在磁盘上是密文、在内存里是明文。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = temporary_directory()
         self._backup = os.environ.get("ZSXQ_DATA_DIR")
         os.environ["ZSXQ_DATA_DIR"] = self._tmp.name
 
@@ -107,7 +107,7 @@ class AccountCookieTest(unittest.TestCase):
     """账号库里的 cookie 落盘为密文，读取接口返回明文。"""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = temporary_directory()
         self.db_path = os.path.join(self._tmp.name, "accounts.db")
         self._managers = []
 
