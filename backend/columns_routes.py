@@ -442,6 +442,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         videos_skipped = 0  # 跳过的视频数（已存在）
         details_failed = 0  # 详情获取/入库失败的文章数
         column_list_failures = 0  # 文章列表未完整获取的专栏数
+        files_failed = 0  # 专栏文件下载失败数
+        images_failed = 0  # 专栏图片下载失败数
         request_count = 0  # 请求计数器，用于触发长休眠
         
         # 1. 获取专栏目录列表（带重试机制）
@@ -733,6 +735,7 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                     files_skipped += 1
                                 # "skipped" 时日志已在函数内输出
                             except Exception as fe:
+                                files_failed += 1
                                 log_exception(f"文件下载失败: file_id={file_id}, file_name={file_name}, topic_id={topic_id}")
                                 add_task_log(task_id, f"         ⚠️ 文件下载失败: {fe}")
                 
@@ -758,8 +761,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                     db.update_image_local_path(image_id, str(local_path))
                                     images_count += 1
                                 elif error_msg:
+                                    images_failed += 1
                                     add_task_log(task_id, f"      ⚠️ 图片下载失败: {error_msg}")
                             except Exception as ie:
+                                images_failed += 1
                                 log_exception(f"图片下载失败: image_id={image_id}, url={original_url}")
                                 add_task_log(task_id, f"      ⚠️ 图片下载失败: {ie}")
                 
@@ -809,6 +814,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             add_task_log(task_id, f"   ❌ 文章详情失败: {details_failed} 篇")
         if column_list_failures:
             add_task_log(task_id, f"   ❌ 文章列表未完整获取: {column_list_failures} 个专栏")
+        if files_failed:
+            add_task_log(task_id, f"   ❌ 文件下载失败: {files_failed} 个")
+        if images_failed:
+            add_task_log(task_id, f"   ❌ 图片下载失败: {images_failed} 张")
         add_task_log(task_id, f"   📥 下载文件: {files_count} 个" + (f" (跳过 {files_skipped} 个已存在)" if files_skipped > 0 else ""))
         add_task_log(task_id, f"   🎬 下载视频: {videos_count} 个" + (f" (跳过 {videos_skipped} 个已存在)" if videos_skipped > 0 else ""))
         add_task_log(task_id, f"   🖼️ 下载图片: {images_count} 张")
@@ -827,14 +836,17 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             "details_failed": details_failed,
             "column_list_failures": column_list_failures,
             "files_count": files_count,
+            "files_failed": files_failed,
             "images_count": images_count,
-            "errors": details_failed + column_list_failures,
+            "images_failed": images_failed,
+            "errors": details_failed + column_list_failures + files_failed + images_failed,
         }
-        if details_failed or column_list_failures:
+        total_problems = details_failed + column_list_failures + files_failed + images_failed
+        if total_problems:
             result_payload["partial"] = True
             result_msg = (
-                f"{result_msg}（⚠️ {details_failed} 篇详情失败，"
-                f"{column_list_failures} 个专栏列表不完整）"
+                f"{result_msg}（⚠️ 详情失败 {details_failed} 篇，列表不完整 {column_list_failures} 个专栏，"
+                f"文件失败 {files_failed} 个，图片失败 {images_failed} 张）"
             )
         update_task(task_id, "completed", result_msg, result_payload)
         

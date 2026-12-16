@@ -1533,6 +1533,8 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
             topic_ids = topic_ids[:limit]
         add_task_log(task_id, f"首轮后仍未入库的话题：{len(topic_ids)} 个，尝试刷新链接")
 
+        refreshed = 0
+        failed = 0
         if topic_ids:
             update_task(task_id, "running", f"刷新 {len(topic_ids)} 个话题的图片链接")
             try:
@@ -1542,8 +1544,6 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
                 crawler = None
 
             if crawler is not None:
-                refreshed = 0
-                failed = 0
                 for index, topic_id in enumerate(topic_ids, 1):
                     if is_task_stopped(task_id):
                         add_task_log(task_id, "🛑 修复任务已停止")
@@ -1585,7 +1585,13 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
                 update_task(task_id, "running", "链接刷新后再次入库")
                 run_backfill_round("链接刷新后入库")
 
-        update_task(task_id, "completed", "占位图修复完成")
+        final_message = "占位图修复完成"
+        final_result: Dict[str, Any] = {"cleaned": cleaned, "refreshed": refreshed, "refresh_failed": failed}
+        if failed:
+            final_message += f"（⚠️ 链接刷新成功 {refreshed}，失败 {failed} 个话题，可稍后重试）"
+            final_result["partial"] = True
+            final_result["errors"] = failed
+        update_task(task_id, "completed", final_message, final_result)
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 占位图修复失败: {e}")
