@@ -25,7 +25,8 @@
   - 文件库导入补齐问答类话题：新增 `questions`/`answers` 表并解析 `question`/`answer` 的正文、提问人/答主、图片与附件；`import_file_response` 的 `stats["users"]` 改为真实统计本次导入触达的去重用户数（此前恒为 0）；文件库 `insert_comments` 也展开 `replied_comments` 嵌套回复并按实际写入条数计入 `stats["comments"]`。
   - 专栏库详情入库补齐问答媒体：`question`/`answer` 的作者、图片、附件此前只留在 `raw_json`，现写入 `topic_owners`（`owner_type=question/answer`）、`images`（新增并迁移 `owner_type` 列）与 `files`。
   - 手动补评论接口 `fetch_more_comments` 抓取/写库异常时也调用 `mark_comment_fetch_pending` 落待办（返回 `complete: false`），避免评论数已与平台一致时自动同步不再触发补采。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（9 项）。
+  - 刷新话题 `refresh_topic`：补抓评论异常时也登记 `comment_fetch_pending` 并返回 `comments_complete: false`；刷新话题/单话题补采命中 1059 时登记账号级冷却（单话题补采返回 429）。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（10 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

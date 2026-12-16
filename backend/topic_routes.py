@@ -12,6 +12,7 @@
 （`backend.topic_routes.X`），打 `backend.main` 只会改别名、内部调用不受影响。
 """
 from . import image_blob_store as image_blob_module
+from . import rate_limit_guard
 from . import topic_search
 # 话题图片任务状态的真值在 topic_image_state（与 image_routes 同一份 dict）：
 # 读状态不必依赖整个图片域（secure proxy、BLOB 回填都在那边）。
@@ -19,6 +20,7 @@ from .topic_image_state import active_topic_image_jobs
 from .archive_utils import get_output_dir as _get_output_dir
 from .crawl_helpers import (
     _download_markdown_response,
+    _note_rate_limit,
     _open_local_topics_db,
     _validate_public_https_url,
     async_requests_get,
@@ -44,6 +46,7 @@ from .task_runtime import (
 )
 from .validators import validate_pagination
 from .zsxq_database import ZSXQDatabase
+from .zsxq_retry import normalize_error_code
 from .zsxq_docx_exporter import build_topics_docx
 from .zsxq_markdown_exporter import (
     article_html_to_markdown,
@@ -715,6 +718,7 @@ async def refresh_topic(topic_id: str, group_id: str):
         if response.status_code == 200:
             data = response.json()
             if data.get('succeeded') and data.get('resp_data'):
+                rate_limit_guard.mark_success()
                 topic_data = data['resp_data']['topic']
 
                 # 完整导入抓到的详情：旧版只更新统计字段，正文/图片/标签的变化会被丢弃
@@ -722,6 +726,7 @@ async def refresh_topic(topic_id: str, group_id: str):
                     return {"success": False, "message": "话题写入数据库失败（已回滚）"}
                 crawler.db.conn.commit()
 
+                comments_complete = True
                 if topic_data.get('comments_count', 0) > 8:
                     tid_int = int(topic_id)
                     try:
@@ -733,16 +738,27 @@ async def refresh_topic(topic_id: str, group_id: str):
                         if complete:
                             crawler.db.clear_comment_fetch_pending(tid_int)
                         else:
+                            comments_complete = False
                             crawler.db.mark_comment_fetch_pending(
                                 tid_int, topic_data.get('comments_count', 0) or 0
                             )
                         crawler.db.conn.commit()
                     except Exception as e:
-                        print(f"⚠️ 刷新话题时补抓评论失败: {e}")
+                        # 评论失败不影响已入库的话题，但必须留下待办并如实告知
+                        comments_complete = False
+                        try:
+                            crawler.db.mark_comment_fetch_pending(
+                                tid_int, topic_data.get('comments_count', 0) or 0
+                            )
+                            crawler.db.conn.commit()
+                        except Exception:
+                            pass
+                        log_warning(f"刷新话题时补抓评论失败: {e}")
 
                 return {
                     "success": True,
                     "message": "话题信息已更新",
+                    "comments_complete": comments_complete,
                     "updated_data": {
                         "likes_count": topic_data.get('likes_count', 0),
                         "comments_count": topic_data.get('comments_count', 0),
@@ -751,6 +767,9 @@ async def refresh_topic(topic_id: str, group_id: str):
                     }
                 }
             else:
+                if normalize_error_code(data.get('code')) == 1059:
+                    _note_rate_limit("topic_refresh")
+                    return {"success": False, "message": "平台限流（1059），请稍后重试"}
                 return {"success": False, "message": "API返回数据格式错误"}
         else:
             return {"success": False, "message": f"API请求失败: {response.status_code}"}
@@ -896,7 +915,11 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
 
         data = response.json()
         if not data.get("succeeded") or not data.get("resp_data"):
+            if normalize_error_code(data.get("code")) == 1059:
+                _note_rate_limit("topic_fetch_single")
+                raise HTTPException(status_code=429, detail="平台限流（1059），请稍后重试")
             raise HTTPException(status_code=400, detail="API返回失败")
+        rate_limit_guard.mark_success()
 
         topic = (data.get("resp_data", {}) or {}).get("topic", {}) or {}
 

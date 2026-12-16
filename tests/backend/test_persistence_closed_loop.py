@@ -367,5 +367,54 @@ class FetchMoreCommentsPendingOnErrorTest(unittest.TestCase):
         self.assertEqual(fake.db.pending, [(123, 20)])
 
 
+class RefreshTopicCommentPendingTest(unittest.TestCase):
+    def test_refresh_comment_exception_marks_pending_and_reports_incomplete(self):
+        import asyncio
+        from unittest import mock
+        import backend.topic_routes as topic_routes
+
+        class FakeConn:
+            def commit(self):
+                pass
+
+        class FakeDB:
+            def __init__(self):
+                self.conn = FakeConn()
+                self.pending = []
+
+            def import_topic_data(self, topic, atomic=False):
+                return True
+
+            def mark_comment_fetch_pending(self, topic_id, target):
+                self.pending.append((topic_id, target))
+
+        class FakeCrawler:
+            def __init__(self):
+                self.db = FakeDB()
+
+            def get_stealth_headers(self):
+                return {}
+
+            def fetch_all_comments_with_status(self, topic_id, count):
+                raise RuntimeError('comment api down')
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {
+                    'succeeded': True,
+                    'resp_data': {'topic': {'topic_id': 123, 'comments_count': 20, 'likes_count': 1}},
+                }
+
+        fake = FakeCrawler()
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake), \
+                mock.patch.object(topic_routes, 'async_requests_get', new=mock.AsyncMock(return_value=FakeResponse())):
+            result = asyncio.run(topic_routes.refresh_topic('123', '456'))
+        self.assertTrue(result['success'])
+        self.assertFalse(result['comments_complete'])
+        self.assertEqual(fake.db.pending, [(123, 20)])
+
+
 if __name__ == '__main__':
     unittest.main()
