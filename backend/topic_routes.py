@@ -810,10 +810,17 @@ def fetch_more_comments(topic_id: str, group_id: str):
                 "complete": False
             }
         except Exception as e:
+            # 抓取/写库异常也记待办：否则评论数已与平台一致时，自动同步不会再触发补采
+            try:
+                crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
+                crawler.db.conn.commit()
+            except Exception:
+                pass
             return {
                 "success": False,
-                "message": f"获取评论时出错: {str(e)}",
-                "comments_fetched": 0
+                "message": f"获取评论时出错: {str(e)}（已记待办，稍后自动重试）",
+                "comments_fetched": 0,
+                "complete": False
             }
 
     except HTTPException:

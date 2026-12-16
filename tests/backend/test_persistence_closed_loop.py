@@ -332,5 +332,40 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
         self.assertEqual(rows.get('answer'), 202)
 
 
+class FetchMoreCommentsPendingOnErrorTest(unittest.TestCase):
+    def test_exception_marks_comment_pending(self):
+        from unittest import mock
+        import backend.topic_routes as topic_routes
+
+        class FakeConn:
+            def commit(self):
+                pass
+
+        class FakeDB:
+            def __init__(self):
+                self.conn = FakeConn()
+                self.pending = []
+
+            def get_topic_detail(self, topic_id):
+                return {'comments_count': 20}
+
+            def mark_comment_fetch_pending(self, topic_id, target):
+                self.pending.append((topic_id, target))
+
+        class FakeCrawler:
+            def __init__(self):
+                self.db = FakeDB()
+
+            def fetch_all_comments_with_status(self, topic_id, count):
+                raise RuntimeError('network down')
+
+        fake = FakeCrawler()
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake):
+            result = topic_routes.fetch_more_comments('123', '456')
+        self.assertFalse(result['success'])
+        self.assertFalse(result['complete'])
+        self.assertEqual(fake.db.pending, [(123, 20)])
+
+
 if __name__ == '__main__':
     unittest.main()
