@@ -85,7 +85,10 @@ def test_activity_weekday_and_hour_follow_create_time(activity_db):
     data = group_routes.get_group_activity(GROUP_ID, 30)
     assert sum(data["by_weekday"]) == data["summary"]["topics"]
     assert sum(data["by_hour"]) == data["summary"]["topics"]
-    assert data["by_hour"][9] == 2, "今天 9 点发了两条"
+    # 固定小时 9 的条数必须与插入数据一致；不能写死 2（运行时刻本身就是 9 点时，
+    # 昨天/前天的两条也会落在 9 点，写死会在每天 9 点误报）
+    expected_at_9 = 2 + (2 if datetime.now().hour == 9 else 0)
+    assert data["by_hour"][9] == expected_at_9, "9 点话题数与 create_time 一致"
 
 
 def test_activity_streak_and_authors(activity_db):

@@ -14,6 +14,7 @@ import json
 import os
 import random
 import requests
+from datetime import datetime, timedelta
 from fastapi import Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import Any, Dict, List, Optional
@@ -309,6 +310,84 @@ def fetch_group_columns(group_id: str, request: ColumnsSettingsRequest):
         raise HTTPException(status_code=500, detail=f"启动专栏采集失败: {str(e)}")
 
 
+async def _fetch_column_topics_page(
+    topics_url: str,
+    headers: Dict[str, str],
+    column_id: Any,
+    task_id: str,
+    max_retries: int,
+) -> tuple:
+    """请求专栏文章列表的一页，返回 (topics_list, 实际请求次数)。失败时 topics_list 为 None。"""
+    topics_list = None
+    requests_used = 0
+    for retry in range(max_retries):
+        if is_task_stopped(task_id):
+            break
+
+        if retry > 0:
+            add_task_log(task_id, f"   🔄 重试获取文章列表 ({retry+1}/{max_retries})")
+
+        try:
+            topics_resp = await async_requests_get(topics_url, headers=headers, timeout=30)
+            requests_used += 1
+        except Exception as req_err:
+            log_exception(f"获取专栏文章列表请求异常: column_id={column_id}, url={topics_url}")
+            if retry < max_retries - 1:
+                wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
+                add_task_log(task_id, f"   ⚠️ 请求异常，等待{wait_time}秒后重试 ({retry+1}/{max_retries})")
+                await asyncio.sleep(wait_time)
+                continue
+            add_task_log(task_id, f"   ⚠️ 获取文章列表请求异常: {req_err}")
+            break
+
+        if topics_resp.status_code != 200:
+            log_error(f"获取专栏文章列表失败: column_id={column_id}, HTTP {topics_resp.status_code}, response={topics_resp.text[:500] if topics_resp.text else 'empty'}")
+            if retry < max_retries - 1:
+                wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
+                add_task_log(task_id, f"   ⚠️ HTTP {topics_resp.status_code}，等待{wait_time}秒后重试 ({retry+1}/{max_retries})")
+                await asyncio.sleep(wait_time)
+                continue
+            add_task_log(task_id, f"   ⚠️ 获取文章列表失败: HTTP {topics_resp.status_code}")
+            break
+
+        try:
+            topics_data = topics_resp.json()
+        except Exception as json_err:
+            log_exception(f"解析专栏文章列表JSON失败: column_id={column_id}, response={topics_resp.text[:500] if topics_resp.text else 'empty'}")
+            if retry < max_retries - 1:
+                wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
+                add_task_log(task_id, f"   ⚠️ 解析文章列表失败，等待{wait_time}秒后重试 ({retry+1}/{max_retries})")
+                await asyncio.sleep(wait_time)
+                continue
+            add_task_log(task_id, f"   ⚠️ 解析文章列表失败: {json_err}")
+            break
+
+        if not topics_data.get('succeeded'):
+            error_code = topics_data.get('code', 'unknown')
+            error_message = topics_data.get('error_message', '未知错误')
+
+            if should_retry_api_code(error_code, retry, max_retries):
+                wait_time = retry_wait_seconds(retry)
+                add_task_log(task_id, f"   ⚠️ 命中全局重试错误码 {error_code}，等待{wait_time}秒后重试 ({retry+1}/{max_retries})")
+                await asyncio.sleep(wait_time)
+                continue
+
+            if is_global_retry_code(error_code):
+                log_error(f"获取专栏文章列表重试{max_retries}次后仍失败: column_id={column_id}, code={error_code}, message={error_message}")
+                add_task_log(task_id, f"   ❌ 文章列表重试{max_retries}次后仍失败: {error_message} (code={error_code})")
+                break
+
+            log_error(f"获取专栏文章列表失败: column_id={column_id}, code={error_code}, message={error_message}")
+            add_task_log(task_id, f"   ⚠️ 获取文章列表失败: {error_message} (code={error_code})")
+            break
+
+        topics_list = topics_data.get('resp_data', {}).get('topics', [])
+        if retry > 0:
+            add_task_log(task_id, f"   ✅ 文章列表重试成功 (第{retry+1}次尝试)")
+        break
+    return topics_list, requests_used
+
+
 async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSettingsRequest):
     """专栏采集后台任务"""
     log_id = None
@@ -361,6 +440,8 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         videos_count = 0
         files_skipped = 0  # 跳过的文件数（已存在）
         videos_skipped = 0  # 跳过的视频数（已存在）
+        details_failed = 0  # 详情获取/入库失败的文章数
+        column_list_failures = 0  # 文章列表未完整获取的专栏数
         request_count = 0  # 请求计数器，用于触发长休眠
         
         # 1. 获取专栏目录列表（带重试机制）
@@ -464,78 +545,53 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
             add_task_log(task_id, f"   ⏳ 等待 {delay:.1f} 秒后获取文章列表...")
             await asyncio.sleep(delay)
             
-            # 获取专栏文章列表
-            topics_url = f"https://api.zsxq.com/v2/groups/{group_id}/columns/{column_id}/topics?count=100&sort=default&direction=desc"
-            topics_list = None
-            max_topic_list_retries = GLOBAL_API_MAX_RETRIES
-            for retry in range(max_topic_list_retries):
-                if is_task_stopped(task_id):
+            # 获取专栏文章列表（补翻页：接口一页最多 100 条，旧版只取第一页，超过 100 篇的专栏会漏文章）
+            topics_list: List[Dict[str, Any]] = []
+            seen_topic_ids = set()
+            column_end_time: Optional[str] = None
+            column_pages = 0
+            list_failed = False
+            while column_pages < 50:
+                topics_url = f"https://api.zsxq.com/v2/groups/{group_id}/columns/{column_id}/topics?count=100&sort=default&direction=desc"
+                if column_end_time:
+                    topics_url += f"&end_time={requests.utils.quote(column_end_time, safe='')}"
+                page_topics, requests_used = await _fetch_column_topics_page(
+                    topics_url, headers, column_id, task_id, GLOBAL_API_MAX_RETRIES
+                )
+                request_count += requests_used
+                if page_topics is None:
+                    list_failed = True
                     break
-
-                if retry > 0:
-                    add_task_log(task_id, f"   🔄 重试获取文章列表 ({retry+1}/{max_topic_list_retries})")
-
+                new_topics = []
+                for item in page_topics:
+                    tid = str(item.get('topic_id') or '')
+                    if tid and tid not in seen_topic_ids:
+                        seen_topic_ids.add(tid)
+                        new_topics.append(item)
+                topics_list.extend(new_topics)
+                column_pages += 1
+                if len(page_topics) < 100 or not new_topics:
+                    break
+                last_time = page_topics[-1].get('create_time') or ''
+                if not last_time:
+                    break
                 try:
-                    topics_resp = await async_requests_get(topics_url, headers=headers, timeout=30)
-                    request_count += 1
-                except Exception as req_err:
-                    log_exception(f"获取专栏文章列表请求异常: column_id={column_id}, url={topics_url}")
-                    if retry < max_topic_list_retries - 1:
-                        wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
-                        add_task_log(task_id, f"   ⚠️ 请求异常，等待{wait_time}秒后重试 ({retry+1}/{max_topic_list_retries})")
-                        await asyncio.sleep(wait_time)
-                        continue
-                    add_task_log(task_id, f"   ⚠️ 获取文章列表请求异常: {req_err}")
+                    dt = datetime.fromisoformat(last_time.replace('+0800', '+08:00')) - timedelta(milliseconds=1)
+                    next_end_time = dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
+                except Exception:
                     break
-
-                if topics_resp.status_code != 200:
-                    log_error(f"获取专栏文章列表失败: column_id={column_id}, HTTP {topics_resp.status_code}, response={topics_resp.text[:500] if topics_resp.text else 'empty'}")
-                    if retry < max_topic_list_retries - 1:
-                        wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
-                        add_task_log(task_id, f"   ⚠️ HTTP {topics_resp.status_code}，等待{wait_time}秒后重试 ({retry+1}/{max_topic_list_retries})")
-                        await asyncio.sleep(wait_time)
-                        continue
-                    add_task_log(task_id, f"   ⚠️ 获取文章列表失败: HTTP {topics_resp.status_code}")
+                if next_end_time == column_end_time:
                     break
+                column_end_time = next_end_time
+                await asyncio.sleep(random.uniform(crawl_interval_min, crawl_interval_max))
 
-                try:
-                    topics_data = topics_resp.json()
-                except Exception as json_err:
-                    log_exception(f"解析专栏文章列表JSON失败: column_id={column_id}, response={topics_resp.text[:500] if topics_resp.text else 'empty'}")
-                    if retry < max_topic_list_retries - 1:
-                        wait_time = 2 if retry < 3 else (5 if retry < 6 else 10)
-                        add_task_log(task_id, f"   ⚠️ 解析文章列表失败，等待{wait_time}秒后重试 ({retry+1}/{max_topic_list_retries})")
-                        await asyncio.sleep(wait_time)
-                        continue
-                    add_task_log(task_id, f"   ⚠️ 解析文章列表失败: {json_err}")
-                    break
-
-                if not topics_data.get('succeeded'):
-                    error_code = topics_data.get('code', 'unknown')
-                    error_message = topics_data.get('error_message', '未知错误')
-
-                    if should_retry_api_code(error_code, retry, max_topic_list_retries):
-                        wait_time = retry_wait_seconds(retry)
-                        add_task_log(task_id, f"   ⚠️ 命中全局重试错误码 {error_code}，等待{wait_time}秒后重试 ({retry+1}/{max_topic_list_retries})")
-                        await asyncio.sleep(wait_time)
-                        continue
-
-                    if is_global_retry_code(error_code):
-                        log_error(f"获取专栏文章列表重试{max_topic_list_retries}次后仍失败: column_id={column_id}, code={error_code}, message={error_message}")
-                        add_task_log(task_id, f"   ❌ 文章列表重试{max_topic_list_retries}次后仍失败: {error_message} (code={error_code})")
-                        break
-
-                    log_error(f"获取专栏文章列表失败: column_id={column_id}, code={error_code}, message={error_message}")
-                    add_task_log(task_id, f"   ⚠️ 获取文章列表失败: {error_message} (code={error_code})")
-                    break
-
-                topics_list = topics_data.get('resp_data', {}).get('topics', [])
-                if retry > 0:
-                    add_task_log(task_id, f"   ✅ 文章列表重试成功 (第{retry+1}次尝试)")
-                break
-
-            if topics_list is None:
-                continue
+            if list_failed:
+                column_list_failures += 1
+                add_task_log(task_id, f"   ⚠️ 专栏「{column_name}」文章列表未完整获取（已取回 {len(topics_list)} 篇），计入失败数")
+                if not topics_list:
+                    continue
+            if column_pages > 1:
+                add_task_log(task_id, f"   📚 共翻 {column_pages} 页，去重后 {len(topics_list)} 篇文章")
             add_task_log(task_id, f"   📝 获取到 {len(topics_list)} 篇文章")
             
             # 3. 遍历每篇文章
@@ -620,10 +676,18 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                             add_task_log(task_id, f"      ✅ 重试成功 (第{retry+1}次尝试)")
                         break
                 
-                # 如果没有获取到详情，跳过后续处理
+                # 如果没有获取到详情（或入库失败），计失败数，任务收尾会如实提示
                 if not topic_detail:
+                    details_failed += 1
+                    add_task_log(task_id, f"   ❌ 文章 {topic_id} 详情获取失败，已计入失败数")
                     continue
-                db.insert_topic_detail(int(group_id), topic_detail, json.dumps(topic_detail, ensure_ascii=False))
+                try:
+                    db.insert_topic_detail(int(group_id), topic_detail, json.dumps(topic_detail, ensure_ascii=False))
+                except Exception as db_exc:
+                    details_failed += 1
+                    log_exception(f"文章详情入库失败: topic_id={topic_id}")
+                    add_task_log(task_id, f"   ❌ 文章 {topic_id} 详情入库失败: {db_exc}")
+                    continue
                 details_count += 1
                 
                 # 处理文件下载
@@ -741,6 +805,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
         add_task_log(task_id, f"   📁 专栏目录: {columns_count} 个")
         add_task_log(task_id, f"   📝 文章列表: {topics_count} 篇")
         add_task_log(task_id, f"   📄 文章详情: {details_count} 篇（含刷新已存在）")
+        if details_failed:
+            add_task_log(task_id, f"   ❌ 文章详情失败: {details_failed} 篇")
+        if column_list_failures:
+            add_task_log(task_id, f"   ❌ 文章列表未完整获取: {column_list_failures} 个专栏")
         add_task_log(task_id, f"   📥 下载文件: {files_count} 个" + (f" (跳过 {files_skipped} 个已存在)" if files_skipped > 0 else ""))
         add_task_log(task_id, f"   🎬 下载视频: {videos_count} 个" + (f" (跳过 {videos_skipped} 个已存在)" if videos_skipped > 0 else ""))
         add_task_log(task_id, f"   🖼️ 下载图片: {images_count} 张")
@@ -752,7 +820,23 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
 
         result_msg = f"采集完成: {columns_count} 个专栏, {details_count} 篇文章（含刷新）, {files_count} 个文件, {videos_count} 个视频"
         trigger_crawl_image_backfill(group_id, source_task_id=task_id)
-        update_task(task_id, "completed", result_msg)
+        result_payload = {
+            "columns_count": columns_count,
+            "topics_count": topics_count,
+            "details_count": details_count,
+            "details_failed": details_failed,
+            "column_list_failures": column_list_failures,
+            "files_count": files_count,
+            "images_count": images_count,
+            "errors": details_failed + column_list_failures,
+        }
+        if details_failed or column_list_failures:
+            result_payload["partial"] = True
+            result_msg = (
+                f"{result_msg}（⚠️ {details_failed} 篇详情失败，"
+                f"{column_list_failures} 个专栏列表不完整）"
+            )
+        update_task(task_id, "completed", result_msg, result_payload)
         
     except Exception as e:
         error_msg = str(e)

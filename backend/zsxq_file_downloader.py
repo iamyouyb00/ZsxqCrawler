@@ -1027,6 +1027,7 @@ class ZSXQFileDownloader:
         current_index = None
         page_count = 0
 
+        store_failures = 0
         try:
             while True:
                 page_count += 1
@@ -1059,9 +1060,19 @@ class ZSXQFileDownloader:
                     print(f"      📊 其他数据: 话题+{page_stats.get('topics', 0)}, 用户+{page_stats.get('users', 0)}")
 
                 except Exception as e:
+                    # 存储失败不能原地 continue：那会不推进 current_index 无限重取同一页
+                    store_failures += 1
                     print(f"   ❌ 第{page_count}页存储失败: {e}")
+                    if store_failures >= 3:
+                        print(f"   🛑 连续 {store_failures} 页存储失败，中止收集（已获取的数据不受影响）")
+                        break
+                    if not next_index:
+                        break
+                    current_index = next_index
+                    print(f"   ⏭️ 跳过本页，继续下一页时间戳: {current_index}")
                     continue
 
+                store_failures = 0
                 print(f"   ✅ 第{page_count}页存储完成")
 
                 # 准备下一页
@@ -1192,6 +1203,7 @@ class ZSXQFileDownloader:
         }
         current_index = self._datetime_to_api_index(range_end_dt) if range_end_dt else start_time
         page_count = 0
+        store_failures = 0
 
         try:
             while True:
@@ -1320,6 +1332,7 @@ class ZSXQFileDownloader:
                     for key in total_imported_stats:
                         total_imported_stats[key] += page_stats.get(key, 0)
 
+                    store_failures = 0
                     self.log(f"   ✅ 第{page_count}页存储完成: 文件+{page_stats.get('files', 0)}, 话题+{page_stats.get('topics', 0)}")
 
                     # 如果本页有旧数据，插入新数据后停止
@@ -1333,7 +1346,16 @@ class ZSXQFileDownloader:
                         break
 
                 except Exception as e:
+                    # 存储失败不能原地 continue：那会不推进 current_index 无限重取同一页
+                    store_failures += 1
                     self.log(f"   ❌ 第{page_count}页存储失败: {e}")
+                    if store_failures >= 3:
+                        self.log(f"   🛑 连续 {store_failures} 页存储失败，中止收集（已获取的数据不受影响）")
+                        break
+                    if not next_index:
+                        break
+                    current_index = next_index
+                    self.log(f"   ⏭️ 跳过本页，继续下一页时间戳: {current_index}")
                     continue
 
                 # 准备下一页

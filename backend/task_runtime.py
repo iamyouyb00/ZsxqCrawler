@@ -534,6 +534,22 @@ def complete_crawl_task(
         merged_result["partial"] = True
         merged_result["errors"] = errors
         message = f"{message}（⚠️ {errors} 条未入库，可重试）"
+    try:
+        comment_errors = int(merged_result.get("comment_errors") or 0)
+    except (TypeError, ValueError):
+        comment_errors = 0
+    if comment_errors > 0:
+        merged_result["partial"] = True
+        merged_result["comment_errors"] = comment_errors
+        message = f"{message}（⚠️ {comment_errors} 条话题评论未抓全，稍后同步会自动补采）"
+    try:
+        gap_skips = int(merged_result.get("gap_skips") or 0)
+    except (TypeError, ValueError):
+        gap_skips = 0
+    if gap_skips > 0:
+        merged_result["partial"] = True
+        merged_result["gap_skips"] = gap_skips
+        message = f"{message}（⚠️ 跳过了 {gap_skips} 个时间段，建议按时间范围补采）"
     if warning:
         merged_result["latest_topic_warning"] = warning
         message = f"{message}（⚠️ 最新话题时间未推进）"

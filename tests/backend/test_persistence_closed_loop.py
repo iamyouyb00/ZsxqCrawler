@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""「爬取后必须落库」闭环回归：评论待办、轻量同步字段、嵌套回复、文章正文。"""
+
+import os
+import tempfile
+import unittest
+
+from backend.zsxq_database import ZSXQDatabase
+
+try:  # 爬虫依赖 loguru 等运行包，缺失时跳过批次级用例
+    from backend.zsxq_interactive_crawler import ZSXQInteractiveCrawler
+except ModuleNotFoundError:  # pragma: no cover - 精简环境
+    ZSXQInteractiveCrawler = None  # type: ignore
+
+TOPIC_ID = 987654321098765432
+
+
+def _topic(**overrides):
+    data = {
+        'topic_id': TOPIC_ID,
+        'type': 'talk',
+        'title': '标题',
+        'create_time': '2026-12-15T10:00:00.000+0800',
+        'likes_count': 1,
+        'comments_count': 0,
+        'reading_count': 3,
+        'readers_count': 2,
+        'digested': False,
+        'sticky': False,
+        'group': {'group_id': 999, 'name': '测试群'},
+        'talk': {'owner': {'user_id': 1, 'name': '作者'}, 'text': '正文', 'images': []},
+        'show_comments': [],
+        'tags': [],
+        'user_specific': {},
+    }
+    data.update(overrides)
+    return data
+
+
+class CommentPendingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ZSXQDatabase(os.path.join(self.tmp.name, 'topics.db'))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_mark_clear_and_attempts(self):
+        self.assertIsNone(self.db.get_comment_fetch_pending(TOPIC_ID))
+        self.db.mark_comment_fetch_pending(TOPIC_ID, 50)
+        self.db.conn.commit()
+        self.assertEqual(self.db.get_comment_fetch_pending(TOPIC_ID), 50)
+        self.db.mark_comment_fetch_pending(TOPIC_ID, 60)
+        self.db.cursor.execute(
+            'SELECT attempts, target_count FROM comment_fetch_pending WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.assertEqual(self.db.cursor.fetchone(), (2, 60))
+        self.db.clear_comment_fetch_pending(TOPIC_ID)
+        self.assertIsNone(self.db.get_comment_fetch_pending(TOPIC_ID))
+
+    def test_light_sync_updates_stats_flags_title_and_tags(self):
+        self.db.import_topic_data(_topic(), atomic=True)
+        self.db.conn.commit()
+
+        payload = _topic(
+            title='新标题',
+            likes_count=88,
+            comments_count=5,
+            reading_count=777,
+            readers_count=66,
+            digested=True,
+            sticky=True,
+            talk={
+                'owner': {'user_id': 1, 'name': '作者'},
+                'text': '新正文 <e type="hashtag" hid="1" title="%E6%A0%87%E7%AD%BEA" />',
+                'images': [],
+            },
+        )
+        result = self.db.sync_existing_topic(payload)
+        self.db.conn.commit()
+        self.assertTrue(result['found'])
+
+        self.db.cursor.execute(
+            'SELECT title, likes_count, comments_count, reading_count, readers_count, digested, sticky '
+            'FROM topics WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        row = self.db.cursor.fetchone()
+        self.assertEqual(row[:5], ('新标题', 88, 5, 777, 66))
+        self.assertTrue(row[5])
+        self.assertTrue(row[6])
+        # 正文不随轻量同步覆盖
+        self.db.cursor.execute('SELECT text FROM talks WHERE topic_id = ?', (TOPIC_ID,))
+        self.assertEqual(self.db.cursor.fetchone()[0], '正文')
+        # 标签补齐
+        self.db.cursor.execute('SELECT COUNT(*) FROM topic_tags WHERE topic_id = ?', (TOPIC_ID,))
+        self.assertEqual(self.db.cursor.fetchone()[0], 1)
+
+    def test_show_comments_imports_nested_replies(self):
+        comments = [{
+            'comment_id': 1001,
+            'owner': {'user_id': 2, 'name': '甲'},
+            'text': '顶层',
+            'create_time': '2026-11-01T11:00:00.000+0800',
+            'images': [],
+            'replied_comments': [{
+                'comment_id': 1002,
+                'parent_comment_id': 1001,
+                'owner': {'user_id': 3, 'name': '乙'},
+                'repliee': {'user_id': 2, 'name': '甲'},
+                'text': '嵌套回复',
+                'create_time': '2026-11-01T11:01:00.000+0800',
+                'images': [],
+            }],
+        }]
+        self.db.import_topic_data(_topic(show_comments=comments), atomic=True)
+        self.db.conn.commit()
+        self.db.cursor.execute(
+            'SELECT comment_id, text, parent_comment_id FROM comments ORDER BY comment_id'
+        )
+        rows = self.db.cursor.fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[1], (1002, '嵌套回复', 1001))
+        self.db.cursor.execute('SELECT COUNT(*) FROM users WHERE user_id = 3')
+        self.assertEqual(self.db.cursor.fetchone()[0], 1)
+
+    def test_article_content_saved_and_preserved_on_reimport(self):
+        article_topic = _topic(
+            type='article',
+            talk={
+                'owner': {'user_id': 1, 'name': '作者'},
+                'text': '',
+                'images': [],
+                'article': {
+                    'title': '文章标题',
+                    'article_id': 'a1',
+                    'article_url': 'https://example.com/a',
+                    'inline_article_url': 'https://example.com/a?inline=1',
+                },
+            },
+        )
+        self.db.import_topic_data(article_topic, atomic=True)
+        self.db.conn.commit()
+        self.assertTrue(self.db.save_article_content(TOPIC_ID, '# 正文 Markdown'))
+
+        # 再次全量导入（payload 无 content）不能把已回写的正文冲掉
+        self.db.import_topic_data(article_topic, atomic=True)
+        self.db.conn.commit()
+        detail = self.db.get_topic_detail(str(TOPIC_ID))
+        self.assertEqual(detail['talk']['article']['content'], '# 正文 Markdown')
+
+
+@unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
+class CommentRetryLoopTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie',
+            group_id='999',
+            db_path=os.path.join(self.tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+
+    def tearDown(self):
+        self.crawler.db.conn.close()
+        self.tmp.cleanup()
+
+    def _payload(self, comments_count, topic_id=TOPIC_ID):
+        return {
+            'succeeded': True,
+            'resp_data': {
+                'topics': [_topic(topic_id=topic_id, comments_count=comments_count)]
+            },
+        }
+
+    def test_partial_comments_marked_pending_and_retried_even_without_growth(self):
+        self.crawler.db.import_topic_data(_topic(comments_count=0), atomic=True)
+        self.crawler.db.conn.commit()
+
+        # 第一轮：看似抓到了部分评论，但实际半途失败 → 计 comment_errors + 记待办
+        self.crawler.fetch_all_comments_with_status = (
+            lambda topic_id, count: ([{'comment_id': 1, 'owner': {'user_id': 2, 'name': 'a'},
+                                       'text': 'c1', 'create_time': '2026-11-01T11:00:00.000+0800'}], False)
+        )
+        stats = self.crawler.store_batch_data(self._payload(20), light_sync=True, light_sync_days=30)
+        self.assertEqual(stats['comment_errors'], 1)
+        self.assertIsNotNone(self.crawler.db.get_comment_fetch_pending(TOPIC_ID))
+        # comments_count 已被轻量同步更新为 20，下一轮不会再有「增长」可依赖
+        self.crawler.db.cursor.execute(
+            'SELECT comments_count FROM topics WHERE topic_id = ?', (TOPIC_ID,)
+        )
+        self.assertEqual(self.crawler.db.cursor.fetchone()[0], 20)
+
+        # 第二轮：comments_count 不再增长，但有待办 → 仍然重试并成功清除
+        calls = []
+
+        def complete(topic_id, count):
+            calls.append(count)
+            return ([{'comment_id': 2, 'owner': {'user_id': 2, 'name': 'a'},
+                      'text': 'c2', 'create_time': '2026-11-01T11:05:00.000+0800'}], True)
+
+        self.crawler.fetch_all_comments_with_status = complete
+        stats2 = self.crawler.store_batch_data(self._payload(20), light_sync=True, light_sync_days=30)
+        self.assertEqual(len(calls), 1)
+        self.assertIsNone(self.crawler.db.get_comment_fetch_pending(TOPIC_ID))
+        self.assertEqual(stats2['comment_errors'], 0)
+
+    def test_new_topic_partial_comment_counts_error(self):
+        self.crawler.fetch_all_comments_with_status = lambda topic_id, count: ([], False)
+        stats = self.crawler.store_batch_data(self._payload(20, topic_id=TOPIC_ID + 1))
+        self.assertEqual(stats['new_topics'], 1)
+        self.assertEqual(stats['comment_errors'], 1)
+        self.assertIsNotNone(self.crawler.db.get_comment_fetch_pending(TOPIC_ID + 1))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -321,15 +321,21 @@ async def export_topic_markdown(topic_id: str, group_id: str,
         article_url = article.get("article_url") or article.get("inline_article_url") or ""
         title = topic_detail.get("title") or article.get("title") or f"topic_{topic_id}"
 
-        # 仅当导出格式为 md 且明确请求拉取外部文章时，才尝试外站抓取
-        external_article_md = ""
-        if format == "md" and fetch_article and article_url:
+        # 仅当导出格式为 md 且明确请求拉取外部文章时，才尝试外站抓取；
+        # 已回写到 articles.content 的正文优先复用（平台删文后本地仍可导出），抓取成功也回写库。
+        external_article_md = (article.get("content") or "").strip()
+        if format == "md" and not external_article_md and fetch_article and article_url:
             external_article_md = await asyncio.to_thread(
                 _fetch_article_markdown,
                 article_url,
                 crawler.get_stealth_headers(),
                 title,
             )
+            if external_article_md:
+                try:
+                    crawler.db.save_article_content(int(topic_id), external_article_md)
+                except Exception as save_exc:
+                    log_warning(f"文章正文回写数据库失败: topic={topic_id}, error={save_exc}")
 
         if format == "zip":
             return _download_topic_archive_response(
@@ -711,13 +717,28 @@ async def refresh_topic(topic_id: str, group_id: str):
             if data.get('succeeded') and data.get('resp_data'):
                 topic_data = data['resp_data']['topic']
 
-                # 只更新话题的统计信息，避免创建重复记录
-                success = crawler.db.update_topic_stats(topic_data)
-
-                if not success:
-                    return {"success": False, "message": "话题不存在或更新失败"}
-
+                # 完整导入抓到的详情：旧版只更新统计字段，正文/图片/标签的变化会被丢弃
+                if not crawler.db.import_topic_data(topic_data, atomic=True):
+                    return {"success": False, "message": "话题写入数据库失败（已回滚）"}
                 crawler.db.conn.commit()
+
+                if topic_data.get('comments_count', 0) > 8:
+                    tid_int = int(topic_id)
+                    try:
+                        additional_comments, complete = crawler.fetch_all_comments_with_status(
+                            tid_int, topic_data.get('comments_count', 0) or 0
+                        )
+                        if additional_comments:
+                            crawler.db.import_additional_comments(tid_int, additional_comments)
+                        if complete:
+                            crawler.db.clear_comment_fetch_pending(tid_int)
+                        else:
+                            crawler.db.mark_comment_fetch_pending(
+                                tid_int, topic_data.get('comments_count', 0) or 0
+                            )
+                        crawler.db.conn.commit()
+                    except Exception as e:
+                        print(f"⚠️ 刷新话题时补抓评论失败: {e}")
 
                 return {
                     "success": True,
@@ -759,23 +780,35 @@ def fetch_more_comments(topic_id: str, group_id: str):
             }
 
         # 获取更多评论
+        tid_int = int(topic_id)
         try:
-            additional_comments = crawler.fetch_all_comments(topic_id, comments_count)
+            additional_comments, complete = crawler.fetch_all_comments_with_status(tid_int, comments_count)
             if additional_comments:
-                crawler.db.import_additional_comments(topic_id, additional_comments)
+                crawler.db.import_additional_comments(tid_int, additional_comments)
+            if complete:
+                crawler.db.clear_comment_fetch_pending(tid_int)
                 crawler.db.conn.commit()
-
+                message = (
+                    f"成功获取并导入 {len(additional_comments)} 条评论"
+                    if additional_comments else "没有更多评论"
+                )
                 return {
                     "success": True,
-                    "message": f"成功获取并导入 {len(additional_comments)} 条评论",
-                    "comments_fetched": len(additional_comments)
+                    "message": message,
+                    "comments_fetched": len(additional_comments),
+                    "complete": True
                 }
-            else:
-                return {
-                    "success": False,
-                    "message": "获取评论失败，可能是权限限制或网络问题",
-                    "comments_fetched": 0
-                }
+            crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
+            crawler.db.conn.commit()
+            return {
+                "success": False,
+                "message": (
+                    f"评论未抓全（已获取 {len(additional_comments)} 条），已记待办，"
+                    f"稍后重试将继续补采"
+                ),
+                "comments_fetched": len(additional_comments),
+                "complete": False
+            }
         except Exception as e:
             return {
                 "success": False,
@@ -872,23 +905,43 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
         crawler.db.cursor.execute('SELECT topic_id FROM topics WHERE topic_id = ?', (topic_id,))
         existed = crawler.db.cursor.fetchone() is not None
 
-        # 导入话题完整数据
-        crawler.db.import_topic_data(topic)
+        # 导入话题完整数据（原子写入；失败必须回滚并报错，不能把失败当成功返回）
+        if not crawler.db.import_topic_data(topic, atomic=True):
+            try:
+                crawler.db.conn.rollback()
+            except Exception:
+                pass
+            raise HTTPException(status_code=500, detail="话题写入数据库失败（已回滚）")
         crawler.db.conn.commit()
 
         # 可选：获取完整评论
         comments_fetched = 0
+        comments_complete = True
+        tid_int = int(topic_id)
         if fetch_comments:
             comments_count = topic.get("comments_count", 0) or 0
             if comments_count > 0:
                 try:
-                    additional_comments = crawler.fetch_all_comments(topic_id, comments_count)
+                    additional_comments, complete = crawler.fetch_all_comments_with_status(
+                        tid_int, comments_count
+                    )
                     if additional_comments:
-                        crawler.db.import_additional_comments(topic_id, additional_comments)
-                        crawler.db.conn.commit()
+                        crawler.db.import_additional_comments(tid_int, additional_comments)
                         comments_fetched = len(additional_comments)
+                    comments_complete = complete
+                    if complete:
+                        crawler.db.clear_comment_fetch_pending(tid_int)
+                    else:
+                        crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
+                    crawler.db.conn.commit()
                 except Exception as e:
-                    # 不阻塞主流程
+                    # 评论失败不影响已入库的话题，但必须留下待办并如实告知
+                    comments_complete = False
+                    try:
+                        crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
+                        crawler.db.conn.commit()
+                    except Exception:
+                        pass
                     print(f"⚠️ 单话题评论获取失败: {e}")
 
         return {
@@ -896,7 +949,8 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
             "topic_id": str(topic_id),
             "group_id": int(group_id),
             "imported": "updated" if existed else "created",
-            "comments_fetched": comments_fetched
+            "comments_fetched": comments_fetched,
+            "comments_complete": comments_complete
         }
     except HTTPException:
         raise

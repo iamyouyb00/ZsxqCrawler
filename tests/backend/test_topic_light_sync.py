@@ -70,7 +70,7 @@ class TopicLightSyncTest(unittest.TestCase):
         self.db.conn.close()
         self.tmp.cleanup()
 
-    def test_existing_topic_keeps_body_and_likes_but_syncs_images(self):
+    def test_existing_topic_keeps_body_and_syncs_stats_and_images(self):
         self.db.import_topic_data(
             _topic('旧正文', 5, 10, [_image(IMAGE_OLD, 'https://x/old.jpg?e=100')])
         )
@@ -96,10 +96,11 @@ class TopicLightSyncTest(unittest.TestCase):
         self.db.cursor.execute('SELECT text FROM talks WHERE topic_id = ?', (TOPIC_ID,))
         self.assertEqual(self.db.cursor.fetchone()[0], '旧正文')
 
+        # 轻量同步补齐统计字段（点赞数随同步更新），正文仍保留历史版本
         self.db.cursor.execute(
             'SELECT likes_count, comments_count FROM topics WHERE topic_id = ?', (TOPIC_ID,)
         )
-        self.assertEqual(self.db.cursor.fetchone(), (5, 12))
+        self.assertEqual(self.db.cursor.fetchone(), (99, 12))
 
         self.db.cursor.execute('SELECT original_url FROM images WHERE image_id = ?', (IMAGE_OLD,))
         self.assertTrue(self.db.cursor.fetchone()[0].endswith('e=999'))

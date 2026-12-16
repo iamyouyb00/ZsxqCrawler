@@ -826,7 +826,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
             )
 
         per_page = request.perPage or 20
-        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
+        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'comment_errors': 0, 'pages': 0}
         end_time_param = None  # 从最新开始
         max_retries_per_page = 10
 
@@ -872,6 +872,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
                 # 过滤时间范围
                 from datetime import datetime
                 filtered = []
+                missing_time = 0
                 for t in topics:
                     ts = t.get('create_time')
                     dt = None
@@ -886,6 +887,17 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
                         last_time_dt_in_page = dt  # 该页数据按时间降序；循环结束后持有最后（最老）时间
                         if start_dt <= dt <= end_dt:
                             filtered.append(t)
+                    else:
+                        # 时间戳缺失/无法解析不能静默丢弃：先按范围内处理入库
+                        missing_time += 1
+                        filtered.append(t)
+
+                if missing_time:
+                    add_task_log(
+                        task_id,
+                        f"⚠️ 本页有 {missing_time} 条话题 create_time 缺失或无法解析，"
+                        f"已按范围内处理入库（未静默丢弃）",
+                    )
 
                 # 仅导入时间范围内的数据
                 if filtered:
@@ -894,6 +906,7 @@ def run_crawl_time_range_task(task_id: str, group_id: str, request: "CrawlTimeRa
                     total_stats['new_topics'] += page_stats.get('new_topics', 0)
                     total_stats['updated_topics'] += page_stats.get('updated_topics', 0)
                     total_stats['errors'] += page_stats.get('errors', 0)
+                    total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
 
                 total_stats['pages'] += 1
                 page_processed = True

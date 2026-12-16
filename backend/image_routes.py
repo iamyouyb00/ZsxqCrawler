@@ -1559,7 +1559,13 @@ def run_placeholder_repair_task(task_id: str, group_id: str, limit: int = 0) -> 
                             raise RuntimeError(f"API {response.status_code}: {data.get('error')}")
                         topic = ((data.get("resp_data") or {}).get("topic")) or {}
                         if topic:
-                            crawler.db.import_topic_data(topic)
+                            # 原子导入并检查返回值：写入失败不能计为刷新成功
+                            if not crawler.db.import_topic_data(topic, atomic=True):
+                                try:
+                                    crawler.db.conn.rollback()
+                                except Exception:
+                                    pass
+                                raise RuntimeError("写入数据库失败（已回滚）")
                             crawler.db.conn.commit()
                             refreshed += 1
                     except Exception as exc:

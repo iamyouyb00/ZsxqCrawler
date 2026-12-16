@@ -327,6 +327,14 @@
   并置 `partial=True`，状态仍是 completed（不打断既有前端状态机）。
 - `store_batch_data` 遇到 `succeeded=false` 返回 `errors=1` 并打日志；空 `topics`
   仍返回空统计（空页是合法的翻页结束，不能算错）。
+- **爬取到就必须落库（闭环约定）**：
+  - 评论分页半途失败（`fetch_all_comments_with_status` 返回 `complete=False`）时，已抓到的评论照常入库，同时写 `comment_fetch_pending` 待办并计 `comment_errors`；轻量同步即使 `comments_count` 不再增长也会按待办重试，抓全后清待办。`complete_crawl_task` 会把 `comment_errors`/`gap_skips` 写进 `partial` 与消息。
+  - 轻量同步（`sync_existing_topic`）补齐 `likes_count/reading_count/readers_count/digested/sticky/title` 与标签；正文与点赞明细仍保留历史版本，不覆盖。
+  - `show_comments` 内嵌的 `replied_comments` 会一并入库（含作者/被回复人）。
+  - 文章正文：`articles.content` 存导出时抓到并回写的 Markdown，重导话题时保留不清空；导出优先复用已存正文。
+  - 所有 REST 导入/刷新路径（单话题补采、刷新话题、占位图修复）都必须用 `import_topic_data(..., atomic=True)` 并检查返回值，失败回滚并报错，绝不能当成功返回。
+  - 专栏采集：文章列表按 `end_time` 翻页（最多 50 页、按 topic_id 去重）；详情失败与列表失败计入 `details_failed`/`column_list_failures` 并在任务结果标 `partial`。
+  - 精华采集走 `complete_crawl_task`，1059 登记统一账号冷却；文件列表收集存储失败时推进下一页并设连续失败上限（3 页），不得原地 `continue` 重取同一页。
 - **收藏只缓存 ID，正文靠补采**：`platform_favorites` 不存正文（同步时逐条拉正文必被 1059）。
   `GET /api/groups/{id}/favorites/missing` 查缺失，`POST .../fetch-missing` 按采集节奏逐条补；
   不要在同步收藏的循环里加"顺手拉正文"。

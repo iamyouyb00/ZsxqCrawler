@@ -174,10 +174,19 @@ class ZSXQDatabase:
                 article_id TEXT,
                 article_url TEXT,
                 inline_article_url TEXT,
+                content TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (topic_id) REFERENCES topics (topic_id)
             )
         ''')
+        # content 列迁移（兼容旧库）：导出抓取到的文章正文回写后本地可读，平台删文也不丢
+        try:
+            self.cursor.execute("PRAGMA table_info(articles)")
+            article_cols = {row[1] for row in self.cursor.fetchall()}
+            if 'content' not in article_cols:
+                self.cursor.execute("ALTER TABLE articles ADD COLUMN content TEXT")
+        except sqlite3.Error:
+            pass
         
         # 图片表
         self.cursor.execute('''
@@ -365,6 +374,17 @@ class ZSXQDatabase:
             CREATE TABLE IF NOT EXISTS favorite_removals (
                 topic_id INTEGER PRIMARY KEY,
                 removed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+
+        # 评论补全待办：评论抓取半途失败（分页中断/1059/网络错误）时记下话题，
+        # 后续轻量同步不再只看 comments_count 是否增长，而是按待办重试，直到完整抓完。
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS comment_fetch_pending (
+                topic_id INTEGER PRIMARY KEY,
+                target_count INTEGER DEFAULT 0,
+                attempts INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
 
@@ -713,15 +733,93 @@ class ZSXQDatabase:
             'comments_grew': after > before,
         })
 
+        # 轻量同步补齐统计与状态字段（旧版只更新 comments_count，点赞/阅读/digested/sticky
+        # 与标题变化永远看不到）；正文与点赞明细仍保留历史版本，不覆盖。
+        title = topic_data.get('title')
         self.cursor.execute(
-            'UPDATE topics SET comments_count = ? WHERE topic_id = ?',
-            (after, topic_id),
+            '''UPDATE topics
+               SET comments_count = ?, likes_count = ?, reading_count = ?, readers_count = ?,
+                   digested = ?, sticky = ?, title = COALESCE(NULLIF(?, ''), title),
+                   imported_at = CURRENT_TIMESTAMP
+               WHERE topic_id = ?''',
+            (
+                after,
+                topic_data.get('likes_count', 0),
+                topic_data.get('reading_count', 0),
+                topic_data.get('readers_count', 0),
+                bool(topic_data.get('digested', False)),
+                bool(topic_data.get('sticky', False)),
+                title or '',
+                topic_id,
+            ),
         )
         show_comments = topic_data.get('show_comments')
         if show_comments:
             self._import_comments(topic_id, show_comments)
         self._import_images(topic_id, topic_data)
+        if topic_data.get('tags') is not None:
+            self._import_tags(topic_id, topic_data)
         return result
+
+    # ------------------------------------------------------------------
+    # 评论补全待办（半途失败后下一轮继续补，不依赖 comments_count 是否增长）
+    # ------------------------------------------------------------------
+    def mark_comment_fetch_pending(self, topic_id: int, target_count: int = 0) -> None:
+        """记录评论未完整抓取的话题；重复失败累加 attempts。"""
+        if not topic_id:
+            return
+        self.cursor.execute(
+            '''INSERT INTO comment_fetch_pending (topic_id, target_count, attempts, updated_at)
+               VALUES (?, ?, 1, CURRENT_TIMESTAMP)
+               ON CONFLICT(topic_id) DO UPDATE SET
+                   target_count = excluded.target_count,
+                   attempts = COALESCE(comment_fetch_pending.attempts, 0) + 1,
+                   updated_at = CURRENT_TIMESTAMP''',
+            (int(topic_id), int(target_count or 0)),
+        )
+
+    def clear_comment_fetch_pending(self, topic_id: int) -> None:
+        """评论完整抓取成功后清除待办。"""
+        if not topic_id:
+            return
+        self.cursor.execute('DELETE FROM comment_fetch_pending WHERE topic_id = ?', (int(topic_id),))
+
+    def get_comment_fetch_pending(self, topic_id: int) -> Optional[int]:
+        """该话题是否仍有评论补全待办；返回目标评论数，无待办返回 None。"""
+        if not topic_id:
+            return None
+        try:
+            self.cursor.execute(
+                'SELECT target_count FROM comment_fetch_pending WHERE topic_id = ?',
+                (int(topic_id),),
+            )
+            row = self.cursor.fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return int(row[0] or 0) if row else None
+
+    def set_comments_count(self, topic_id: int, count: int) -> None:
+        """按实际入库评论数回写 topics.comments_count（评论未抓全时让下一轮可重试）。"""
+        if not topic_id:
+            return
+        self.cursor.execute(
+            'UPDATE topics SET comments_count = ? WHERE topic_id = ?',
+            (int(count or 0), int(topic_id)),
+        )
+
+    def save_article_content(self, topic_id: int, content: str) -> bool:
+        """回写文章正文（Markdown），平台删文后本地仍可导出。"""
+        if not topic_id or not content:
+            return False
+        try:
+            self.cursor.execute(
+                'UPDATE articles SET content = ? WHERE topic_id = ?',
+                (content, int(topic_id)),
+            )
+            self.conn.commit()
+            return self.cursor.rowcount > 0
+        except sqlite3.Error:
+            return False
 
     def get_database_stats(self) -> Dict[str, Any]:
         """获取数据库统计信息"""
@@ -933,13 +1031,16 @@ class ZSXQDatabase:
                 if 'owner' in like:
                     self._upsert_user(like['owner'])
         
-        # 导入comments中的用户
+        # 导入comments中的用户（含 replied_comments 内嵌回复的作者/被回复人）
         if 'show_comments' in topic_data:
             for comment in topic_data['show_comments']:
-                if 'owner' in comment:
-                    self._upsert_user(comment['owner'])
-                if 'repliee' in comment:
-                    self._upsert_user(comment['repliee'])
+                for item in (comment, *(comment.get('replied_comments') or [])):
+                    if not isinstance(item, dict):
+                        continue
+                    if 'owner' in item:
+                        self._upsert_user(item['owner'])
+                    if 'repliee' in item:
+                        self._upsert_user(item['repliee'])
     
     def _upsert_talk(self, topic_id: int, talk_data: Dict[str, Any]):
         """插入或更新话题内容"""
@@ -1167,12 +1268,20 @@ class ZSXQDatabase:
             pass  # 数据已导入，无需额外日志
 
     def _import_comments(self, topic_id: int, comments: List[Dict[str, Any]]):
-        """导入评论信息"""
-        for comment in comments:
+        """导入评论信息（含 show_comments 里内嵌的 replied_comments 回复）。"""
+        def _import_one(comment: Dict[str, Any]) -> None:
             self._upsert_comment(topic_id, comment)
             # 导入评论的图片
             if 'images' in comment and comment['images']:
                 self._import_comment_images(topic_id, comment['comment_id'], comment['images'])
+
+        for comment in comments or []:
+            if not isinstance(comment, dict):
+                continue
+            _import_one(comment)
+            for reply in comment.get('replied_comments') or []:
+                if isinstance(reply, dict):
+                    _import_one(reply)
 
         if comments:
             pass  # 数据已导入，无需额外日志
@@ -1343,17 +1452,31 @@ class ZSXQDatabase:
         ''', (topic_id,))
         result = self.cursor.fetchone()
         created_at = result[0] if result else ''
-        
+
+        # INSERT OR REPLACE 会整行替换：payload 里没有正文时保留已回写的 content
+        content = article_data.get('content', '') or ''
+        if not content:
+            try:
+                self.cursor.execute(
+                    'SELECT content FROM articles WHERE topic_id = ? LIMIT 1', (topic_id,)
+                )
+                existing = self.cursor.fetchone()
+                if existing and existing[0]:
+                    content = existing[0]
+            except sqlite3.Error:
+                content = ''
+
         self.cursor.execute('''
             INSERT OR REPLACE INTO articles
-            (topic_id, title, article_id, article_url, inline_article_url, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (topic_id, title, article_id, article_url, inline_article_url, content, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
         ''', (
             topic_id,
             title,
             article_id,
             article_data.get('article_url', ''),
             article_data.get('inline_article_url', ''),
+            content,
             created_at
         ))
 
@@ -1529,19 +1652,31 @@ class ZSXQDatabase:
                     talk_data["files"] = files
 
                 # 读取文章信息（如有）
-                self.cursor.execute('''
-                    SELECT title, article_id, article_url, inline_article_url
-                    FROM articles
-                    WHERE topic_id = ?
-                    LIMIT 1
-                ''', (topic_id,))
-                article_row = self.cursor.fetchone()
+                try:
+                    self.cursor.execute('''
+                        SELECT title, article_id, article_url, inline_article_url, content
+                        FROM articles
+                        WHERE topic_id = ?
+                        LIMIT 1
+                    ''', (topic_id,))
+                    article_row = self.cursor.fetchone()
+                except sqlite3.OperationalError:
+                    # 只读旧库尚未迁移 content 列
+                    self.cursor.execute('''
+                        SELECT title, article_id, article_url, inline_article_url
+                        FROM articles
+                        WHERE topic_id = ?
+                        LIMIT 1
+                    ''', (topic_id,))
+                    legacy_row = self.cursor.fetchone()
+                    article_row = (*legacy_row, None) if legacy_row else None
                 if article_row:
                     talk_data["article"] = {
                         "title": article_row[0],
                         "article_id": article_row[1],
                         "article_url": article_row[2],
-                        "inline_article_url": article_row[3]
+                        "inline_article_url": article_row[3],
+                        "content": article_row[4] or ""
                     }
 
                 topic_detail["talk"] = talk_data

@@ -59,6 +59,7 @@ MODULES: dict[str, dict] = {
         "files": [
             "test_crawl_pacing.py",
             "test_topic_light_sync.py",
+            "test_persistence_closed_loop.py",
             "test_digest_and_must_read_columns.py",
             "test_columns_video_policy.py",
             "test_topic_search_fts.py",

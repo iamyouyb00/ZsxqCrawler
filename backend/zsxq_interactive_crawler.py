@@ -444,21 +444,27 @@ class ZSXQInteractiveCrawler:
 
         return None
 
-    def fetch_all_comments(self, topic_id: int, comments_count: int) -> List[Dict[str, Any]]:
-        """获取话题的所有评论（如果评论数量大于8）"""
+    def fetch_all_comments_with_status(self, topic_id: int, comments_count: int) -> tuple:
+        """获取话题的所有评论，并返回 (comments, complete)。
+
+        ``complete=False`` 表示翻页过程中中断（请求失败/风控/停止/缺少时间戳），
+        返回的列表可能只有前几页；调用方必须把它记为待补办，不能当成抓全。
+        """
         if comments_count <= 8:
-            return []  # 不需要额外获取
+            return [], True  # 不需要额外获取
 
         self.log(f"📝 话题 {topic_id} 有 {comments_count} 条评论，开始获取完整评论列表...")
 
         all_comments = []
         begin_time = None
         page = 1
+        complete = True
 
         while True:
             # 检查停止标志
             if self.is_stopped():
                 self.log("🛑 评论获取已停止")
+                complete = False
                 break
 
             self.log(f"   📄 获取第 {page} 页评论...")
@@ -466,7 +472,8 @@ class ZSXQInteractiveCrawler:
             # 获取当前页评论
             data = self.fetch_comments_safe(topic_id, begin_time, count=30)
             if not data:
-                self.log(f"   ❌ 第 {page} 页获取失败，可能是权限问题，跳过此话题")
+                self.log(f"   ❌ 第 {page} 页获取失败，评论未抓全，稍后重试")
+                complete = False
                 break
 
             comments = data.get('resp_data', {}).get('comments', [])
@@ -497,7 +504,8 @@ class ZSXQInteractiveCrawler:
                 begin_time = self._increment_time(last_time)
                 self.log(f"   ⏭️ 下一页起始时间: {begin_time}")
             else:
-                self.log("   ❌ 无法获取最后评论时间，停止获取")
+                self.log("   ❌ 无法获取最后评论时间，评论可能未抓全")
+                complete = False
                 break
 
             page += 1
@@ -505,7 +513,12 @@ class ZSXQInteractiveCrawler:
             # 评论翻页间隔跟随系统设置（config.toml [crawl]）
             self.smart_delay()
 
-        return all_comments
+        return all_comments, complete
+
+    def fetch_all_comments(self, topic_id: int, comments_count: int) -> List[Dict[str, Any]]:
+        """获取话题的所有评论（兼容旧调用，不区分是否完整；新代码请用带状态版本）。"""
+        comments, _complete = self.fetch_all_comments_with_status(topic_id, comments_count)
+        return comments
 
     def _increment_time(self, time_str: str) -> str:
         """将时间字符串增加1毫秒"""
@@ -739,6 +752,58 @@ class ZSXQInteractiveCrawler:
                 delay = min(delay * 2, STORE_LOCK_MAX_DELAY)
         return None
 
+    def _sync_full_comments_for_topic(self, topic_id: int, comments_count: int, stats: Dict[str, int]) -> None:
+        """抓取完整评论并入库；未抓全时记待办与 comment_errors，下一轮继续补。
+
+        不能只看 ``comments_grew``：上一轮半途失败后平台总评论数已经被写进 topics，
+        下一轮对比不会增长；``comment_fetch_pending`` 就是为这种情况兜底的。
+        """
+        pending_target = self.db.get_comment_fetch_pending(topic_id)
+        target = max(int(comments_count or 0), int(pending_target or 0))
+        if target <= 8:
+            # 评论本来就少，无需补抓；清掉可能残留的待办
+            if pending_target is not None:
+                self._retry_on_lock(
+                    lambda: self.db.clear_comment_fetch_pending(topic_id),
+                    f"话题 {topic_id} 清理评论待办",
+                )
+            return
+        if comments_count > 8:
+            self.log(f"📝 话题 {topic_id} 有 {comments_count} 条评论，尝试获取完整评论列表...")
+        try:
+            additional_comments, complete = self.fetch_all_comments_with_status(topic_id, target)
+            if additional_comments:
+                self._retry_on_lock(
+                    lambda: self.db.import_additional_comments(topic_id, additional_comments),
+                    f"话题 {topic_id} 补录评论",
+                )
+            if complete:
+                self._retry_on_lock(
+                    lambda: self.db.clear_comment_fetch_pending(topic_id),
+                    f"话题 {topic_id} 清理评论待办",
+                )
+                if additional_comments:
+                    self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
+                else:
+                    self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
+            else:
+                self._retry_on_lock(
+                    lambda: self.db.mark_comment_fetch_pending(topic_id, target),
+                    f"话题 {topic_id} 记录评论待办",
+                )
+                stats['comment_errors'] = stats.get('comment_errors', 0) + 1
+                self.log(
+                    f"⚠️ 话题 {topic_id} 评论未完整抓取（已获取 {len(additional_comments)} 条，"
+                    f"目标 {target} 条），已记待办下轮继续补"
+                )
+        except Exception as e:
+            try:
+                self.db.mark_comment_fetch_pending(topic_id, target)
+            except Exception:
+                pass
+            stats['comment_errors'] = stats.get('comment_errors', 0) + 1
+            self.log(f"⚠️ 话题 {topic_id} 获取评论时出错，已记待办下轮重试: {e}")
+
     def store_batch_data(
         self,
         data: Dict[str, Any],
@@ -757,6 +822,7 @@ class ZSXQInteractiveCrawler:
             'errors': 0,
             'skipped_topics': 0,
             'stale_topics': 0,
+            'comment_errors': 0,
         }
 
         # 在数据存储前检查停止标志
@@ -818,23 +884,20 @@ class ZSXQInteractiveCrawler:
                         continue
 
                     comments_count = topic_data.get('comments_count', 0)
-                    if synced['comments_grew'] and comments_count > 8:
-                        self.log(
-                            f"📝 话题 {topic_id} 评论由 {synced['comments_before']} 增至 "
-                            f"{comments_count}，补抓完整评论..."
-                        )
-                        try:
-                            additional_comments = self.fetch_all_comments(topic_id, comments_count)
-                            if additional_comments:
-                                self._retry_on_lock(
-                                    lambda topic_id=topic_id, additional_comments=additional_comments: self.db.import_additional_comments(topic_id, additional_comments),
-                                    f"话题 {topic_id} 补录评论",
-                                )
-                                self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
-                            else:
-                                self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
-                        except Exception as e:
-                            self.log(f"⚠️ 话题 {topic_id} 获取评论时出错: {e}")
+                    pending_target = self.db.get_comment_fetch_pending(topic_id)
+                    need_full_comments = (
+                        (synced['comments_grew'] and comments_count > 8)
+                        or pending_target is not None
+                    )
+                    if need_full_comments:
+                        if synced['comments_grew'] and comments_count > 8:
+                            self.log(
+                                f"📝 话题 {topic_id} 评论由 {synced['comments_before']} 增至 "
+                                f"{comments_count}，补抓完整评论..."
+                            )
+                        elif pending_target is not None:
+                            self.log(f"📝 话题 {topic_id} 上轮评论未抓全，继续补采...")
+                        self._sync_full_comments_for_topic(topic_id, comments_count, stats)
 
                     stats['skipped_topics'] += 1
                     continue
@@ -846,23 +909,10 @@ class ZSXQInteractiveCrawler:
                     self.log(f"   ❌ 话题 {topic_id} 入库失败（已整体回滚，不计为成功）")
                     continue
 
-                # 检查是否需要获取更多评论
+                # 检查是否需要获取更多评论（含上轮未抓全的待办）
                 comments_count = topic_data.get('comments_count', 0)
-                if comments_count > 8:
-                    self.log(f"📝 话题 {topic_id} 有 {comments_count} 条评论，尝试获取完整评论列表...")
-                    try:
-                        additional_comments = self.fetch_all_comments(topic_id, comments_count)
-                        if additional_comments:
-                            self._retry_on_lock(
-                                lambda topic_id=topic_id, additional_comments=additional_comments: self.db.import_additional_comments(topic_id, additional_comments),
-                                f"话题 {topic_id} 补录评论",
-                            )
-                            self.log(f"✅ 成功获取并导入 {len(additional_comments)} 条额外评论")
-                        else:
-                            self.log(f"ℹ️ 话题 {topic_id} 无法获取更多评论，可能是权限限制")
-                    except Exception as e:
-                        self.log(f"⚠️ 话题 {topic_id} 获取评论时出错: {e}")
-                        # 不影响话题本身的导入
+                if comments_count > 8 or self.db.get_comment_fetch_pending(topic_id) is not None:
+                    self._sync_full_comments_for_topic(topic_id, comments_count, stats)
 
                 if exists:
                     stats['updated_topics'] += 1
@@ -894,7 +944,7 @@ class ZSXQInteractiveCrawler:
         """爬取历史数据"""
         self.log(f"\n📚 爬取历史数据: {pages}页 x {per_page}条/页")
         
-        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
+        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'comment_errors': 0, 'gap_skips': 0, 'pages': 0}
         end_time = None
         completed_pages = 0
         max_retries_per_page = 10  # 每页最大重试次数
@@ -940,6 +990,7 @@ class ZSXQInteractiveCrawler:
                     total_stats['new_topics'] += page_stats['new_topics']
                     total_stats['updated_topics'] += page_stats['updated_topics']
                     total_stats['errors'] += page_stats['errors']
+                    total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
                     total_stats['pages'] += 1
                     completed_pages += 1
                     
@@ -1003,10 +1054,15 @@ class ZSXQInteractiveCrawler:
                     try:
                         from datetime import datetime, timedelta
                         dt = datetime.fromisoformat(end_time.replace('+0800', '+08:00'))
+                        skipped_from = dt.strftime('%Y-%m-%dT%H:%M:%S%z')
                         # 大幅度跳过，减去1小时
                         dt = dt - timedelta(hours=1)
                         end_time = dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
-                        self.log(f"   ⏰ 大幅度跳过时间段: {end_time} (减去1小时)")
+                        total_stats['gap_skips'] += 1
+                        self.log(
+                            f"   ⏰ 大幅度跳过时间段: {skipped_from} ~ {end_time}"
+                            f"（该窗口未采集，建议后续用「按时间范围爬取」补采）"
+                        )
                     except Exception as e:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
                 completed_pages += 1  # 跳过这一页
@@ -1061,7 +1117,7 @@ class ZSXQInteractiveCrawler:
 
         self.log("🚀 开始无限历史爬取...")
         
-        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
+        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'comment_errors': 0, 'gap_skips': 0, 'pages': 0}
         end_time = start_end_time  # 使用增量爬取的起始时间戳
         current_page = 0
         max_retries_per_page = 10
@@ -1151,6 +1207,7 @@ class ZSXQInteractiveCrawler:
                     total_stats['new_topics'] += page_stats['new_topics']
                     total_stats['updated_topics'] += page_stats['updated_topics']
                     total_stats['errors'] += page_stats['errors']
+                    total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
                     total_stats['pages'] += 1
                     
                     # 显示进度信息
@@ -1214,9 +1271,14 @@ class ZSXQInteractiveCrawler:
                     try:
                         from datetime import datetime, timedelta
                         dt = datetime.fromisoformat(end_time.replace('+0800', '+08:00'))
+                        skipped_from = dt.strftime('%Y-%m-%dT%H:%M:%S%z')
                         dt = dt - timedelta(hours=1)
                         end_time = dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
-                        self.log(f"   ⏰ 大幅度跳过时间段: {end_time} (减去1小时)")
+                        total_stats['gap_skips'] += 1
+                        self.log(
+                            f"   ⏰ 大幅度跳过时间段: {skipped_from} ~ {end_time}"
+                            f"（该窗口未采集，建议后续用「按时间范围爬取」补采）"
+                        )
                     except Exception as e:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
             else:
@@ -1272,7 +1334,7 @@ class ZSXQInteractiveCrawler:
             start_end_time = oldest_timestamp
         
         # 执行增量爬取
-        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
+        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'comment_errors': 0, 'gap_skips': 0, 'pages': 0}
         end_time = start_end_time
         completed_pages = 0
         max_retries_per_page = 10
@@ -1330,6 +1392,7 @@ class ZSXQInteractiveCrawler:
                     total_stats['new_topics'] += page_stats['new_topics']
                     total_stats['updated_topics'] += page_stats['updated_topics']
                     total_stats['errors'] += page_stats['errors']
+                    total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
                     total_stats['pages'] += 1
                     completed_pages += 1
                     
@@ -1388,13 +1451,18 @@ class ZSXQInteractiveCrawler:
                     return total_stats
 
                 self.log(f"   🚫 页面 {current_page} 达到最大重试次数，跳过此页")
-                # 大幅度跳过问题区域
+                # 如果有人为编辑，时间戳仍可能重复；这里按秒格式化避免类型丢失
                 if end_time:
                     try:
                         dt = datetime.fromisoformat(end_time.replace('+0800', '+08:00'))
+                        skipped_from = dt.strftime('%Y-%m-%dT%H:%M:%S%z')
                         dt = dt - timedelta(hours=1)
                         end_time = dt.strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
-                        self.log(f"   ⏰ 大幅度跳过时间段: {end_time} (减去1小时)")
+                        total_stats['gap_skips'] = total_stats.get('gap_skips', 0) + 1
+                        self.log(
+                            f"   ⏰ 大幅度跳过时间段: {skipped_from} ~ {end_time}"
+                            f"（该窗口未采集，建议后续用「按时间范围爬取」补采）"
+                        )
                     except Exception as e:
                         self.log(f"   ⚠️ 大幅度时间戳调整失败: {e}")
                 completed_pages += 1  # 跳过这一页
@@ -1438,7 +1506,7 @@ class ZSXQInteractiveCrawler:
         self.log(f"   现有话题数: {timestamp_info['total_topics']}")
         self.log(f"   最新时间戳: {timestamp_info['newest_timestamp']}")
         
-        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'pages': 0}
+        total_stats = {'new_topics': 0, 'updated_topics': 0, 'errors': 0, 'comment_errors': 0, 'gap_skips': 0, 'pages': 0}
         end_time = None  # 从最新开始
         current_page = 0
         max_retries_per_page = 10
@@ -1505,6 +1573,7 @@ class ZSXQInteractiveCrawler:
                         total_stats['new_topics'] += refresh_stats['new_topics']
                         total_stats['updated_topics'] += refresh_stats['updated_topics']
                         total_stats['errors'] += refresh_stats['errors']
+                        total_stats['comment_errors'] += refresh_stats.get('comment_errors', 0)
                         total_stats['pages'] += 1
                         self.log(
                             f"   💾 同步完成: 跳过入库 {refresh_stats['skipped_topics']} 个话题"
@@ -1541,12 +1610,14 @@ class ZSXQInteractiveCrawler:
                         total_stats['new_topics'] += page_stats['new_topics']
                         total_stats['updated_topics'] += page_stats['updated_topics']
                         total_stats['errors'] += page_stats['errors']
+                        total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
                     
                     # 累计统计（如果是整页存储）
                     if existing_count == 0:
                         total_stats['new_topics'] += page_stats['new_topics']
                         total_stats['updated_topics'] += page_stats['updated_topics']
                         total_stats['errors'] += page_stats['errors']
+                        total_stats['comment_errors'] += page_stats.get('comment_errors', 0)
                     
                     total_stats['pages'] += 1
                     
@@ -1607,6 +1678,7 @@ class ZSXQInteractiveCrawler:
                     self.log(f"🛑 {self.auth_error or 'Cookie 认证失败'}，采集任务中止")
                     break
                 self.log(f"   🚫 页面 {current_page} 达到最大重试次数，停止获取")
+                self.log("   ⏰ 当前页及之后未继续采集（有漏采风险），建议稍后用「获取最新记录」或「按时间范围爬取」补采")
                 break
             else:
                 # 页面成功处理后进行长休眠检查（基于页面数而非请求数）

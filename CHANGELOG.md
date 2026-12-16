@@ -9,6 +9,15 @@
 
 ## [未发布]
 
+- **闭环修复：爬取数据必须可靠落库**：
+  - 单话题补采 / 刷新话题 / 占位图修复改用 `import_topic_data(..., atomic=True)` 并检查返回值，失败回滚并报错，不再把写入失败当成功；刷新话题改为完整导入（不再只更新统计计数）。
+  - 评论分页半途失败不再静默当成功：新增 `comment_fetch_pending` 待办表，记 `comment_errors`，下一轮轻量同步即使评论数不再增长也会继续补采，抓全后清待办；`show_comments` 内嵌 `replied_comments` 一并入库。
+  - 轻量同步补齐点赞/阅读/`digested`/`sticky`/标题/标签，正文仍保留历史版本；刷新记录 `comment_errors` 并计入 `partial` 提示。
+  - 精华采集累计入库错误并走 `complete_crawl_task`（不再无条件 completed），1059 登记账号级冷却并让路。
+  - 专栏采集文章列表支持翻页（`end_time`，最多 50 页去重），详情/列表失败计入任务结果并提示；修复「详情失败直接 continue 仍显示完成」。
+  - 文件列表收集修复存储失败不推进游标导致无限重取同一页的问题（连续 3 页失败中止并提示）。
+  - 文章正文导出成功后回写 `articles.content`（重导不清空，导出优先复用）；按时间范围采集遇到缺失/无法解析的 `create_time` 不再静默丢弃；历史采集跳过时间段与最新采集中断都在日志/任务结果中明确提示。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（6 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

@@ -27,6 +27,7 @@ from .image_routes import _interruptible_sleep, trigger_crawl_image_backfill
 from .task_runtime import (
     _spawn_background_task,
     add_task_log,
+    complete_crawl_task,
     create_task,
     is_task_stopped,
     update_task,
@@ -269,6 +270,9 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                 total_new = 0
                 total_updated = 0
                 total_skipped = 0
+                total_errors = 0
+                total_comment_errors = 0
+                failed_pages = 0
                 pages = 0
                 # 精华总数通常远小于全量话题；这里用「本页少于 page_size」作为结束条件，
                 # 并额外限制最大翻页数，避免平台异常时无限循环。
@@ -280,6 +284,14 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                     if is_task_stopped(task_id):
                         add_task_log(task_id, "🛑 任务已被用户停止")
                         return
+                    # 账号级 1059 冷却：后台任务让路（用户可随时停止）
+                    if rate_limit_guard.should_defer():
+                        add_task_log(task_id, "⏳ 账号处于 1059 冷却中，等待冷却结束...")
+                        if not rate_limit_guard.sleep_until_ready(
+                            should_stop=lambda: is_task_stopped(task_id)
+                        ):
+                            add_task_log(task_id, "🛑 精华主题采集已停止")
+                            return
 
                     url = f"{base_url}?scope=digests&count={page_size}"
                     if end_time:
@@ -302,6 +314,7 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                             payload = None
                         else:
                             if payload.get("succeeded"):
+                                rate_limit_guard.mark_success()
                                 break
                             code = payload.get("code")
                             detail_text = payload.get("info") or payload.get("error") or "未知错误"
@@ -310,7 +323,10 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                                     task_id,
                                     f"⚠️ 获取精华主题失败（code={code}）: {detail_text}",
                                 )
+                                total_errors += 1
                                 break
+                            # 登记账号级冷却，让其它后台路径（探测/图片/收藏）同步让路
+                            _note_rate_limit("digest_fetch")
                             add_task_log(
                                 task_id,
                                 f"⚠️ 平台风控拦截（code 1059），"
@@ -325,9 +341,14 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                             task_id,
                             f"⚠️ 第 {pages + 1} 页连续 {max_page_retries} 次被风控拦截，停止翻页",
                         )
+                        total_errors += 1
+                        failed_pages += 1
                         break
 
                     if not payload:
+                        if pages == 0:
+                            total_errors += 1
+                            failed_pages += 1
                         break
                     if not payload.get("succeeded"):
                         # 非 1059 的业务失败：已记录日志，结束本轮
@@ -352,6 +373,8 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                     total_new += stats.get("new_topics", 0)
                     total_updated += stats.get("updated_topics", 0)
                     total_skipped += stats.get("skipped_topics", 0)
+                    total_errors += stats.get("errors", 0)
+                    total_comment_errors += stats.get("comment_errors", 0)
                     add_task_log(
                         task_id,
                         f"⭐ 第 {pages} 页：新增 {stats.get('new_topics', 0)}，"
@@ -373,12 +396,18 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                     return
 
                 message = f"精华主题采集完成：新增 {total_new}，更新 {total_updated}，共 {pages} 页"
-                add_task_log(task_id, f"✅ {message}")
+                if total_errors or total_comment_errors:
+                    message += f"（失败页 {failed_pages}，异常 {total_errors} 条）"
+                add_task_log(task_id, f"{'⚠️' if total_errors or total_comment_errors else '✅'} {message}")
                 trigger_crawl_image_backfill(group_id, source_task_id=task_id)
-                update_task(task_id, "completed", message, {
+                # 走统一收口：入库失败/评论未抓全会写进 partial 与消息，不再无条件 completed
+                complete_crawl_task(task_id, group_id, message, {
                     "new_topics": total_new,
                     "updated_topics": total_updated,
                     "skipped_topics": total_skipped,
+                    "errors": total_errors,
+                    "comment_errors": total_comment_errors,
+                    "failed_pages": failed_pages,
                     "pages": pages,
                 })
             except Exception as e:
