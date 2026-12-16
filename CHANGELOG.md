@@ -38,7 +38,10 @@
   - 账号 self 刷新区分 1059（429 + 剩余冷却秒数）与普通抓取/解析失败（502）；新建账号后台预热静默降级。
   - 轻量同步补齐 `tourist_likes_count`/`rewards_count`/`annotation` 与 `user_specific` 的 liked/subscribed，字段缺失时保留旧值。
   - 文件库导入 `stats["images"]` 纳入评论图片；重导解决方案改为按 `(topic_id, task_id)` 更新并清理旧 `solution_files`，避免孤儿行。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（21 项）。
+  - 专栏采集在开启图片缓存/文件下载时覆盖 question/answer 图片、评论树图片（多层回复）、问答附件与语音文件，不再只处理 talk 字段；按 image_id/file_id 去重。
+  - 账号 self 刷新对非 200 但响应体带 1059 的情况同样识别为风控（429 + 冷却秒数），不会被 `raise_for_status()` 吞成 502。
+  - 文件库解决方案重导清理历史重复方案与旧 `solution_files`，避免孤儿行。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（26 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

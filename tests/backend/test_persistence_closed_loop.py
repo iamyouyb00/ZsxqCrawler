@@ -781,3 +781,162 @@ class AccountSelfRateLimitTest(unittest.TestCase):
                 asyncio.run(account_routes.refresh_account_self('acc1'))
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertIn('45', str(ctx.exception.detail))
+
+
+class ColumnsTopicMediaHelpersTest(unittest.TestCase):
+    def test_iter_topic_images_collects_question_answer_and_nested_comments(self):
+        import backend.columns_routes as columns_routes
+
+        detail = {
+            'talk': {'images': [{'image_id': 1}]},
+            'question': {'images': [{'image_id': 2}, {'image_id': 1}]},
+            'answer': {'images': [{'image_id': 3}]},
+            'show_comments': [{
+                'comment_id': 10,
+                'images': [{'image_id': 4}],
+                'replied_comments': [{
+                    'comment_id': 11,
+                    'images': [{'image_id': 5}],
+                    'replied_comments': [{
+                        'comment_id': 12,
+                        'images': [{'image_id': 4}, {'image_id': 6}],
+                    }],
+                }],
+            }],
+        }
+        ids = [img['image_id'] for img in columns_routes._iter_topic_images(detail)]
+        self.assertEqual(ids, [1, 2, 3, 4, 5, 6])
+
+    def test_iter_topic_files_collects_question_answer_voice_and_dedupes(self):
+        import backend.columns_routes as columns_routes
+
+        detail = {
+            'talk': {'files': [{'file_id': 1}, {'file_id': 2}]},
+            'content_voice': {'file_id': 3},
+            'question': {'files': [{'file_id': 4}, {'file_id': 1}]},
+            'answer': {'files': [{'file_id': 5}]},
+        }
+        ids = [f['file_id'] for f in columns_routes._iter_topic_files(detail)]
+        self.assertEqual(ids, [1, 2, 3, 4, 5])
+
+
+class AccountSelfNon200RateLimitTest(unittest.TestCase):
+    def test_non_200_with_1059_body_still_maps_to_rate_limited(self):
+        from unittest import mock
+        import backend.account_routes as account_routes
+
+        class FakeResp:
+            status_code = 429
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059}
+
+            def raise_for_status(self):
+                raise RuntimeError('429 Too Many Requests')
+
+        with mock.patch.object(account_routes.requests, 'get', return_value=FakeResp()), \
+                mock.patch.object(account_routes, '_note_rate_limit') as note, \
+                mock.patch.object(account_routes.rate_limit_guard, 'wait_seconds', return_value=60):
+            with self.assertRaises(account_routes.AccountSelfRateLimited) as ctx:
+                account_routes._fetch_and_store_account_self('acc1', 'name=value; token=0123456789abcdef')
+        self.assertEqual(ctx.exception.remaining_seconds, 60)
+        note.assert_called_once_with('account_self')
+
+
+class FileSolutionCleanupTest(unittest.TestCase):
+    def test_reimport_reuses_solution_and_cleans_old_solution_files(self):
+        from backend.zsxq_file_database import ZSXQFileDatabase
+
+        tmp = tempfile.TemporaryDirectory()
+        db = ZSXQFileDatabase(os.path.join(tmp.name, 'files.db'))
+        try:
+            cur = db.cursor
+            cur.execute(
+                "INSERT INTO solutions (topic_id, task_id, owner_user_id, text) VALUES (22, 5, 1, '旧方案')"
+            )
+            first_id = cur.lastrowid
+            cur.execute(
+                "INSERT INTO solution_files (solution_id, file_id, name) VALUES (?, 8001, 'a.pdf')",
+                (first_id,),
+            )
+            cur.execute(
+                "INSERT INTO solution_files (solution_id, file_id, name) VALUES (?, 8002, 'b.pdf')",
+                (first_id,),
+            )
+            db.conn.commit()
+            db.insert_solution(22, {
+                'task_id': 5,
+                'owner': {'user_id': 1, 'name': '答主'},
+                'text': '新方案',
+                'files': [{'file_id': 8003, 'name': 'c.pdf'}],
+            })
+            db.conn.commit()
+            cur.execute('SELECT id, text FROM solutions WHERE topic_id = 22 AND task_id = 5')
+            solutions = cur.fetchall()
+            self.assertEqual(len(solutions), 1)
+            self.assertEqual(solutions[0][0], first_id)
+            self.assertEqual(solutions[0][1], '新方案')
+            cur.execute('SELECT solution_id, file_id FROM solution_files')
+            self.assertEqual(cur.fetchall(), [(first_id, 8003)])
+        finally:
+            db.conn.close()
+            tmp.cleanup()
+
+
+class FavoritesFetchRateLimitedTest(unittest.TestCase):
+    def test_all_rate_limited_entries_reported_in_result(self):
+        import asyncio
+        from unittest import mock
+        import backend.favorites_routes as fav
+        import backend.crawler_registry as registry
+
+        class FakeDB:
+            def list_platform_favorites_missing_local(self, limit=200):
+                return [444]
+
+            def close(self):
+                pass
+
+        class FakeCrawler:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def smart_delay(self):
+                pass
+
+        class FakePathManager:
+            def get_topics_db_path(self, group_id):
+                return 'fake.db'
+
+        class FakeResp:
+            def json(self):
+                return {'succeeded': False, 'code': 1059}
+
+        captured = {}
+
+        def fake_complete(task_id, group_id, message, result):
+            captured['message'] = message
+            captured['result'] = result
+
+        def fake_spawn(task_id, fn, *args):
+            fn(*args)
+
+        with mock.patch.object(fav, 'open_local_topics_db', return_value=FakeDB()), \
+                mock.patch.object(fav, 'build_stealth_headers', return_value={}), \
+                mock.patch.object(fav, 'note_rate_limit') as note, \
+                mock.patch.object(fav, 'create_task', return_value='t1'), \
+                mock.patch.object(fav, 'update_task'), \
+                mock.patch.object(fav, 'add_task_log'), \
+                mock.patch.object(fav, 'is_task_stopped', return_value=False), \
+                mock.patch.object(fav, 'complete_crawl_task', side_effect=fake_complete), \
+                mock.patch.object(fav, 'spawn_task_worker', side_effect=fake_spawn), \
+                mock.patch.object(fav, 'trigger_crawl_image_backfill'), \
+                mock.patch.object(fav, 'get_db_path_manager', return_value=FakePathManager()), \
+                mock.patch.object(fav, 'ZSXQInteractiveCrawler', FakeCrawler), \
+                mock.patch.object(fav.requests, 'get', return_value=FakeResp()), \
+                mock.patch.object(fav.rate_limit_guard, 'should_defer', return_value=False), \
+                mock.patch.object(registry, 'get_cookie_for_group', return_value='name=value; token=0123456789abcdef'):
+            asyncio.run(fav.fetch_missing_platform_favorites(1, None))
+        note.assert_called_once_with('favorites_fetch')
+        self.assertEqual(captured['result']['rate_limited'], 1)
+        self.assertEqual(captured['result']['errors'], 0)

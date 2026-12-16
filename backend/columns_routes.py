@@ -718,16 +718,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                     continue
                 details_count += 1
                 
-                # 处理文件下载
+                # 处理文件下载（问答附件与语音也属于提取到的数据，不能只下载 talk.files）
                 if download_files:
-                    talk = topic_detail.get('talk', {})
-                    topic_files = talk.get('files', [])
-                    content_voice = topic_detail.get('content_voice')
-                    
-                    all_files = topic_files.copy()
-                    if content_voice:
-                        all_files.append(content_voice)
-                    
+                    all_files = _iter_topic_files(topic_detail)
+
                     for file_info in all_files:
                         if is_task_stopped(task_id):
                             break
@@ -765,11 +759,10 @@ async def _fetch_columns_task(task_id: str, group_id: str, settings: ColumnsSett
                                 log_exception(f"文件下载失败: file_id={file_id}, file_name={file_name}, topic_id={topic_id}")
                                 add_task_log(task_id, f"         ⚠️ 文件下载失败: {fe}")
                 
-                # 下载图片
+                # 下载图片（含问答图片与评论图片树）
                 if cache_images:
-                    talk = topic_detail.get('talk', {}) if 'talk' in topic_detail else {}
-                    topic_images = talk.get('images', [])
-                    
+                    topic_images = _iter_topic_images(topic_detail)
+
                     for image in topic_images:
                         if is_task_stopped(task_id):
                             break
@@ -1112,6 +1105,62 @@ def _normalize_comment_tree(comments: List[Dict[str, Any]]) -> List[Dict[str, An
             processed['replied_comments'] = _normalize_comment_tree(replies)
         normalized.append(processed)
     return normalized
+
+
+def _iter_topic_images(topic_detail: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """收集专栏文章全部图片（talk/question/answer + 评论树，含多层回复），按 image_id 去重。"""
+    images: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def add_images(items: Any) -> None:
+        for image in items or []:
+            if not isinstance(image, dict):
+                continue
+            image_id = image.get('image_id')
+            key = image_id if image_id is not None else id(image)
+            if key in seen:
+                continue
+            seen.add(key)
+            images.append(image)
+
+    for part_name in ('talk', 'question', 'answer'):
+        part = topic_detail.get(part_name)
+        if isinstance(part, dict):
+            add_images(part.get('images'))
+
+    pending = [c for c in (topic_detail.get('show_comments') or []) if isinstance(c, dict)]
+    while pending:
+        comment = pending.pop(0)
+        add_images(comment.get('images'))
+        pending.extend([r for r in (comment.get('replied_comments') or []) if isinstance(r, dict)])
+    return images
+
+
+def _iter_topic_files(topic_detail: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """收集专栏文章全部可下载文件（talk/question/answer 附件 + content_voice），按 file_id 去重。"""
+    files: List[Dict[str, Any]] = []
+    seen: set = set()
+
+    def add_file(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        file_id = item.get('file_id')
+        if not file_id or file_id in seen:
+            return
+        seen.add(file_id)
+        files.append(item)
+
+    talk = topic_detail.get('talk') or {}
+    if isinstance(talk, dict):
+        for file_info in talk.get('files') or []:
+            add_file(file_info)
+    add_file(topic_detail.get('content_voice'))
+    for part_name in ('question', 'answer'):
+        part = topic_detail.get(part_name)
+        if isinstance(part, dict):
+            for file_info in part.get('files') or []:
+                add_file(file_info)
+    return files
 
 
 def _count_comment_tree(comments: List[Dict[str, Any]]) -> int:

@@ -688,12 +688,16 @@ class ZSXQFileDatabase:
         owner_id = self.insert_user(owner)
         task_id = solution_data.get('task_id')
         self.cursor.execute(
-            'SELECT id FROM solutions WHERE topic_id = ? AND task_id IS ? ORDER BY id LIMIT 1',
+            'SELECT id FROM solutions WHERE topic_id = ? AND task_id IS ? ORDER BY id',
             (topic_id, task_id),
         )
-        existing = self.cursor.fetchone()
-        if existing:
-            solution_id = existing[0]
+        existing_ids = [row[0] for row in self.cursor.fetchall()]
+        if existing_ids:
+            solution_id = existing_ids[0]
+            # 清掉历史重复方案及其文件，避免旧导入留下的孤儿 solution_files
+            for duplicate_id in existing_ids[1:]:
+                self.cursor.execute('DELETE FROM solution_files WHERE solution_id = ?', (duplicate_id,))
+                self.cursor.execute('DELETE FROM solutions WHERE id = ?', (duplicate_id,))
             self.cursor.execute(
                 'UPDATE solutions SET owner_user_id = ?, text = ?, created_at = CURRENT_TIMESTAMP WHERE id = ?',
                 (owner_id, solution_data.get('text', ''), solution_id),

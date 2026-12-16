@@ -126,12 +126,17 @@ def _fetch_and_store_account_self(account_id: str, cookie: str) -> Optional[Dict
             return None
         headers = build_stealth_headers(cookie)
         resp = requests.get('https://api.zsxq.com/v3/users/self', headers=headers, timeout=30)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get('succeeded'):
+        # 1059 风控可能以非 200 状态返回，先解析业务码，避免 raise_for_status 把风控吞成 502
+        try:
+            data = resp.json()
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and not data.get('succeeded'):
             if normalize_error_code(data.get('code')) == 1059:
                 _note_rate_limit("account_self")
                 raise AccountSelfRateLimited(int(rate_limit_guard.wait_seconds()))
+        resp.raise_for_status()
+        if not isinstance(data, dict) or not data.get('succeeded'):
             return None
         rate_limit_guard.mark_success()
 
