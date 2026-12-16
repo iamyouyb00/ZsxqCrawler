@@ -13,6 +13,7 @@ class ZSXQFileDatabase:
         self.db_path = db_path
         self.conn = tune_sqlite_conn(sqlite3.connect(db_path, check_same_thread=False))
         self.cursor = self.conn.cursor()
+        self._import_user_ids: Optional[set] = None
         self.create_tables()
     
     def create_tables(self):
@@ -286,6 +287,34 @@ class ZSXQFileDatabase:
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
         ''')
+
+        # 19. 提问/回答表（文件库里的问答类话题，此前只落了 topics 元信息、正文被丢弃）
+        self.cursor.execute('''
+        CREATE TABLE IF NOT EXISTS questions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic_id INTEGER,
+            owner_user_id INTEGER,
+            questionee_user_id INTEGER,
+            text TEXT,
+            expired BOOLEAN DEFAULT FALSE,
+            anonymous BOOLEAN DEFAULT FALSE,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (topic_id) REFERENCES topics (topic_id),
+            FOREIGN KEY (owner_user_id) REFERENCES users (user_id),
+            FOREIGN KEY (questionee_user_id) REFERENCES users (user_id)
+        )
+        ''')
+        self.cursor.execute('''
+        CREATE TABLE IF NOT EXISTS answers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic_id INTEGER,
+            owner_user_id INTEGER,
+            text TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (topic_id) REFERENCES topics (topic_id),
+            FOREIGN KEY (owner_user_id) REFERENCES users (user_id)
+        )
+        ''')
         
         self.conn.commit()
         # 图片 BLOB 入库列迁移（幂等）
@@ -310,6 +339,7 @@ class ZSXQFileDatabase:
         if not user_data or not user_data.get('user_id'):
             return None
             
+        # 记录本次导入触达的用户，用于统计 users
         self.cursor.execute('''
         INSERT OR REPLACE INTO users 
         (user_id, name, alias, avatar_url, description, location, ai_comment_url)
@@ -323,6 +353,9 @@ class ZSXQFileDatabase:
             user_data.get('location'),
             user_data.get('ai_comment_url')
         ))
+        import_ids = getattr(self, '_import_user_ids', None)
+        if import_ids is not None:
+            import_ids.add(user_data.get('user_id'))
         return user_data.get('user_id')
     
     def insert_group(self, group_data: Dict[str, Any]) -> Optional[int]:
@@ -512,6 +545,35 @@ class ZSXQFileDatabase:
             VALUES (?, ?, ?)
             ''', (topic_id, owner_id, like.get('create_time')))
     
+    def insert_question_answer(self, topic_id: int, question: Dict[str, Any], answer: Dict[str, Any]):
+        """插入问答类话题的提问与回答正文（同名先删后插，保证内容更新不重复）"""
+        if question:
+            owner = question.get('owner', {}) or {}
+            owner_id = self.insert_user(owner)
+            questionee = question.get('questionee', {}) or {}
+            questionee_id = self.insert_user(questionee) if questionee else None
+            self.cursor.execute('DELETE FROM questions WHERE topic_id = ?', (topic_id,))
+            self.cursor.execute('''
+            INSERT INTO questions
+            (topic_id, owner_user_id, questionee_user_id, text, expired, anonymous)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ''', (
+                topic_id,
+                owner_id,
+                questionee_id,
+                question.get('text', ''),
+                question.get('expired', False),
+                question.get('anonymous', False)
+            ))
+        if answer:
+            owner = answer.get('owner', {}) or {}
+            owner_id = self.insert_user(owner)
+            self.cursor.execute('DELETE FROM answers WHERE topic_id = ?', (topic_id,))
+            self.cursor.execute('''
+            INSERT INTO answers (topic_id, owner_user_id, text)
+            VALUES (?, ?, ?)
+            ''', (topic_id, owner_id, answer.get('text', '')))
+
     def insert_comments(self, topic_id: int, comments_data: List[Dict[str, Any]]):
         """插入评论信息"""
         for comment in comments_data:
@@ -631,6 +693,8 @@ class ZSXQFileDatabase:
             'columns': 0,
             'solutions': 0
         }
+        # 记录本次导入触达的用户，用于统计 users
+        self._import_user_ids = set()
         
         try:
             # 记录API响应
@@ -690,6 +754,20 @@ class ZSXQFileDatabase:
                         topic_files = talk_data.get('files', [])
                         if topic_files:
                             self.insert_topic_files(topic_id, topic_files)
+
+                    # 处理问答类话题（question / answer），正文与图片/附件一并落库
+                    question_data = topic_data.get('question', {}) or {}
+                    answer_data = topic_data.get('answer', {}) or {}
+                    if question_data or answer_data:
+                        self.insert_question_answer(topic_id, question_data, answer_data)
+                        for part in (question_data, answer_data):
+                            images = part.get('images', [])
+                            if images:
+                                self.insert_images(topic_id, images)
+                                stats['images'] += len(images)
+                            part_files = part.get('files', [])
+                            if part_files:
+                                self.insert_topic_files(topic_id, part_files)
                     
                     # 处理最新点赞
                     latest_likes = topic_data.get('latest_likes', [])
@@ -727,11 +805,14 @@ class ZSXQFileDatabase:
                         if solution_id:
                             stats['solutions'] += 1
             
+            stats['users'] = len(self._import_user_ids or ())
+            self._import_user_ids = None
             self.conn.commit()
             print(f"✅ 数据导入成功: {stats}")
             return stats
             
         except Exception as e:
+            self._import_user_ids = None
             self.conn.rollback()
             print(f"❌ 数据导入失败: {e}")
             raise e

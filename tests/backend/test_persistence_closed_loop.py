@@ -216,5 +216,65 @@ class CommentRetryLoopTest(unittest.TestCase):
         self.assertIsNotNone(self.crawler.db.get_comment_fetch_pending(TOPIC_ID + 1))
 
 
+class FileDatabaseQuestionAnswerTest(unittest.TestCase):
+    def setUp(self):
+        from backend.zsxq_file_database import ZSXQFileDatabase
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ZSXQFileDatabase(os.path.join(self.tmp.name, 'files.db'))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_question_answer_topic_persisted_with_media_and_users(self):
+        payload = {
+            'succeeded': True,
+            'resp_data': {
+                'files': [{
+                    'file': {'file_id': 11, 'name': 'demo.pdf'},
+                    'topic': {
+                        'topic_id': 22,
+                        'type': 'q&a',
+                        'title': '',
+                        'group': {'group_id': 33, 'name': '文件群'},
+                        'question': {
+                            'owner': {'user_id': 101, 'name': '提问者'},
+                            'questionee': {'user_id': 102, 'name': '答主'},
+                            'text': '问题正文',
+                            'images': [{'image_id': 501, 'type': 'png', 'thumbnail': {'url': 't'}, 'large': {'url': 'l'}}],
+                        },
+                        'answer': {
+                            'owner': {'user_id': 102, 'name': '答主'},
+                            'text': '回答正文',
+                            'files': [{'file_id': 12, 'name': 'answer.pdf'}],
+                        },
+                        'show_comments': [{'comment_id': 7, 'owner': {'user_id': 103, 'name': '评论者'}, 'text': '评论'}],
+                        'latest_likes': [{'owner': {'user_id': 104, 'name': '点赞者'}, 'create_time': '2026-12-15T10:00:00.000+0800'}],
+                    },
+                }]
+            },
+        }
+        stats = self.db.import_file_response(payload)
+        cur = self.db.cursor
+        cur.execute('SELECT text, owner_user_id, questionee_user_id FROM questions WHERE topic_id = 22')
+        q = cur.fetchone()
+        self.assertEqual(q[0], '问题正文')
+        cur.execute('SELECT text, owner_user_id FROM answers WHERE topic_id = 22')
+        a = cur.fetchone()
+        self.assertEqual(a[0], '回答正文')
+        cur.execute('SELECT COUNT(*) FROM images WHERE topic_id = 22')
+        self.assertEqual(cur.fetchone()[0], 1)
+        cur.execute('SELECT file_id FROM topic_files WHERE topic_id = 22')
+        self.assertEqual([r[0] for r in cur.fetchall()], [12])
+        self.assertGreaterEqual(stats['users'], 4)
+        # 重复导入不产生重复问答行
+        self.db.import_file_response(payload)
+        cur.execute('SELECT COUNT(*) FROM questions WHERE topic_id = 22')
+        self.assertEqual(cur.fetchone()[0], 1)
+        cur.execute('SELECT COUNT(*) FROM answers WHERE topic_id = 22')
+        self.assertEqual(cur.fetchone()[0], 1)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -22,7 +22,8 @@
   - 文件下载任务收尾改为汇总「列表收集失败次数 + 下载失败个数」，有失败时标 `partial` 并在完成消息提示（下载器记录 `last_collect_errors`，收集网络/存储失败都会累计）；精华采集非 1059 的失败页也计入 `errors`。
   - 专栏采集文件/图片下载失败计入任务结果并提示；占位图修复任务收尾附带链接刷新成功/失败数，失败时标 `partial`。
   - 文章正文导出成功后回写 `articles.content`（重导不清空，导出优先复用）；按时间范围采集遇到缺失/无法解析的 `create_time` 不再静默丢弃；历史采集跳过时间段与最新采集中断都在日志/任务结果中明确提示。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（6 项）。
+  - 文件库导入补齐问答类话题：新增 `questions`/`answers` 表并解析 `question`/`answer` 的正文、提问人/答主、图片与附件；`import_file_response` 的 `stats["users"]` 改为真实统计本次导入触达的去重用户数（此前恒为 0）。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（7 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」
