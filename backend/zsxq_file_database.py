@@ -143,6 +143,7 @@ class ZSXQFileDatabase:
             original_width INTEGER,
             original_height INTEGER,
             original_size INTEGER,
+            comment_id INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (topic_id) REFERENCES topics (topic_id)
         )
@@ -316,6 +317,12 @@ class ZSXQFileDatabase:
         )
         ''')
         
+        # 文件库旧库迁移：images 表补 comment_id 列（评论图片关联）
+        self.cursor.execute("PRAGMA table_info(images)")
+        image_columns = [row[1] for row in self.cursor.fetchall()]
+        if 'comment_id' not in image_columns:
+            self.cursor.execute('ALTER TABLE images ADD COLUMN comment_id INTEGER')
+
         self.conn.commit()
         # 图片 BLOB 入库列迁移（幂等）
         try:
@@ -467,8 +474,8 @@ class ZSXQFileDatabase:
         VALUES (?, ?, ?)
         ''', (topic_id, owner_id, talk_data.get('text', '')))
     
-    def insert_images(self, topic_id: int, images_data: List[Dict[str, Any]]):
-        """插入图片信息"""
+    def insert_images(self, topic_id: int, images_data: List[Dict[str, Any]], comment_id: Optional[int] = None):
+        """插入图片信息（comment_id 非空表示评论图片）"""
         for image in images_data:
             if not image.get('image_id'):
                 continue
@@ -482,8 +489,8 @@ class ZSXQFileDatabase:
             self.cursor.execute('''
             INSERT INTO images 
             (image_id, topic_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
-             large_url, large_width, large_height, original_url, original_width, original_height, original_size)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             large_url, large_width, large_height, original_url, original_width, original_height, original_size, comment_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(image_id) DO UPDATE SET
                 topic_id=excluded.topic_id,
                 type=excluded.type,
@@ -496,7 +503,8 @@ class ZSXQFileDatabase:
                 original_url=excluded.original_url,
                 original_width=excluded.original_width,
                 original_height=excluded.original_height,
-                original_size=excluded.original_size
+                original_size=excluded.original_size,
+                comment_id=excluded.comment_id
             ''', (
                 image.get('image_id'),
                 topic_id,
@@ -510,7 +518,8 @@ class ZSXQFileDatabase:
                 preferred_image_url(image),
                 original.get('width'),
                 original.get('height'),
-                original.get('size')
+                original.get('size'),
+                comment_id
             ))
     
     def insert_topic_files(self, topic_id: int, files_data: List[Dict[str, Any]]):
@@ -613,6 +622,10 @@ class ZSXQFileDatabase:
                 comment.get('replies_count', 0),
                 comment.get('sticky', False)
             ))
+            # 评论图片写入 images，并带 comment_id 关联（旧库自动补列）
+            for image in comment.get('images') or []:
+                if isinstance(image, dict):
+                    self.insert_images(topic_id, [image], comment_id=comment.get('comment_id'))
             inserted += 1
         return inserted
     
@@ -835,7 +848,8 @@ class ZSXQFileDatabase:
             'files', 'groups', 'users', 'topics', 'talks', 'images', 
             'topic_files', 'latest_likes', 'comments', 'like_emojis',
             'user_liked_emojis', 'columns', 'topic_columns', 'solutions',
-            'solution_files', 'file_topic_relations', 'api_responses', 'collection_log'
+            'solution_files', 'file_topic_relations', 'api_responses', 'collection_log',
+            'questions', 'answers'
         ]
         
         for table in tables:

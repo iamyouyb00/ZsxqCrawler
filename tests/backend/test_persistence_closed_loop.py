@@ -253,6 +253,7 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
                             'comment_id': 7,
                             'owner': {'user_id': 103, 'name': '评论者'},
                             'text': '评论',
+                            'images': [{'image_id': 502, 'type': 'png', 'thumbnail': {'url': 'tc'}, 'large': {'url': 'lc'}}],
                             'replied_comments': [{
                                 'comment_id': 8,
                                 'owner': {'user_id': 105, 'name': '回复者'},
@@ -274,8 +275,8 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
         cur.execute('SELECT text, owner_user_id FROM answers WHERE topic_id = 22')
         a = cur.fetchone()
         self.assertEqual(a[0], '回答正文')
-        cur.execute('SELECT COUNT(*) FROM images WHERE topic_id = 22')
-        self.assertEqual(cur.fetchone()[0], 1)
+        cur.execute('SELECT image_id, comment_id FROM images WHERE topic_id = 22 ORDER BY image_id')
+        self.assertEqual([(r[0], r[1]) for r in cur.fetchall()], [(501, None), (502, 7)])
         cur.execute('SELECT file_id FROM topic_files WHERE topic_id = 22')
         self.assertEqual([r[0] for r in cur.fetchall()], [12])
         cur.execute('SELECT text FROM comments WHERE topic_id = 22 ORDER BY comment_id')
