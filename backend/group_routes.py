@@ -351,7 +351,9 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                             failed_pages += 1
                         break
                     if not payload.get("succeeded"):
-                        # 非 1059 的业务失败：已记录日志，结束本轮
+                        # 非 1059 的业务失败：已记录日志，结束本轮；计入失败页
+                        total_errors += 1
+                        failed_pages += 1
                         break
 
                     topics = (payload.get("resp_data") or {}).get("topics") or []

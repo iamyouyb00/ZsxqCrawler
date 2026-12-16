@@ -154,6 +154,8 @@ class ZSXQFileDownloader:
         """
         self.cookie = self.clean_cookie(cookie)
         self.group_id = group_id
+        # 最近一次列表收集过程中发生的失败次数（网络失败/存储失败/中止），供任务结果展示
+        self.last_collect_errors = 0
 
         # 系统设置里的下载节奏（唯一出处：[crawl]）；显式传参优先于它
         try:
@@ -1028,6 +1030,7 @@ class ZSXQFileDownloader:
         page_count = 0
 
         store_failures = 0
+        self.last_collect_errors = 0
         try:
             while True:
                 page_count += 1
@@ -1036,8 +1039,10 @@ class ZSXQFileDownloader:
                 # 获取文件列表
                 data = self.fetch_file_list(count=20, index=current_index)
                 if not data:
+                    self.last_collect_errors += 1
                     print(f"❌ 第{page_count}页获取失败，收集过程中断")
                     print(f"💾 已成功收集前{page_count-1}页的数据")
+                    print("⚠️ 后续页面未收集，任务结果将标记为不完整")
                     break
 
                 files = data.get('resp_data', {}).get('files', [])
@@ -1062,6 +1067,7 @@ class ZSXQFileDownloader:
                 except Exception as e:
                     # 存储失败不能原地 continue：那会不推进 current_index 无限重取同一页
                     store_failures += 1
+                    self.last_collect_errors += 1
                     print(f"   ❌ 第{page_count}页存储失败: {e}")
                     if store_failures >= 3:
                         print(f"   🛑 连续 {store_failures} 页存储失败，中止收集（已获取的数据不受影响）")
@@ -1143,6 +1149,7 @@ class ZSXQFileDownloader:
         **kwargs,
     ) -> Dict[str, int]:
         """按时间顺序收集文件列表到数据库（使用完整的数据库结构）"""
+        self.last_collect_errors = 0
         self.log("📊 开始按时间顺序收集文件列表到完整数据库...")
         self.log(f"   📅 排序方式: {sort}")
         if start_time:
@@ -1218,8 +1225,10 @@ class ZSXQFileDownloader:
                 # 获取文件列表（按时间排序）
                 data = self.fetch_file_list(count=20, index=current_index, sort=sort)
                 if not data:
+                    self.last_collect_errors += 1
                     self.log(f"❌ 第{page_count}页获取失败，收集过程中断")
                     self.log(f"💾 已成功收集前{page_count-1}页的数据")
+                    self.log("⚠️ 后续页面未收集，任务结果将标记为不完整")
                     break
 
                 files = data.get('resp_data', {}).get('files', [])
@@ -1348,6 +1357,7 @@ class ZSXQFileDownloader:
                 except Exception as e:
                     # 存储失败不能原地 continue：那会不推进 current_index 无限重取同一页
                     store_failures += 1
+                    self.last_collect_errors += 1
                     self.log(f"   ❌ 第{page_count}页存储失败: {e}")
                     if store_failures >= 3:
                         self.log(f"   🛑 连续 {store_failures} 页存储失败，中止收集（已获取的数据不受影响）")

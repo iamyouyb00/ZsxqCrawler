@@ -167,6 +167,7 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
             add_task_log(task_id, "🛑 任务在初始化过程中被停止")
             return
 
+        collect_errors = 0
         if collect_mode != "none":
             add_task_log(task_id, "📡 连接到知识星球API...")
             add_task_log(task_id, "🔍 开始收集文件列表...")
@@ -188,7 +189,16 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
             if is_task_stopped(task_id):
                 return
 
-            add_task_log(task_id, f"📊 文件收集完成: {collect_result}")
+            raw_collect_errors = getattr(downloader, "last_collect_errors", 0)
+            try:
+                collect_errors = int(raw_collect_errors or 0)
+            except (TypeError, ValueError):
+                collect_errors = 0
+            add_task_log(
+                task_id,
+                f"📊 文件收集完成: {collect_result}"
+                + (f"（⚠️ 收集失败 {collect_errors} 次，列表可能不完整）" if collect_errors else ""),
+            )
         else:
             add_task_log(task_id, "⏭️ 已跳过文件列表收集，直接使用数据库记录")
         add_task_log(task_id, "🚀 开始下载文件...")
@@ -214,8 +224,22 @@ def run_file_download_task(task_id: str, group_id: str, max_files: Optional[int]
         if is_task_stopped(task_id):
             return
 
-        add_task_log(task_id, "✅ 文件下载完成！")
-        update_task(task_id, "completed", "文件下载完成", {"downloaded_files": result})
+        download_failed = int(result.get("failed", 0) or 0) if isinstance(result, dict) else 0
+        incomplete = collect_errors + download_failed
+        final_message = "文件下载完成"
+        final_payload: Dict[str, Any] = {"downloaded_files": result}
+        if incomplete:
+            final_message += (
+                f"（⚠️ 列表收集失败 {collect_errors} 次，下载失败 {download_failed} 个，可重试）"
+            )
+            final_payload["partial"] = True
+            final_payload["errors"] = incomplete
+            final_payload["collect_errors"] = collect_errors
+            final_payload["download_failed"] = download_failed
+            add_task_log(task_id, f"⚠️ {final_message}")
+        else:
+            add_task_log(task_id, "✅ 文件下载完成！")
+        update_task(task_id, "completed", final_message, final_payload)
     except Exception as e:
         if not is_task_stopped(task_id):
             add_task_log(task_id, f"❌ 文件下载失败: {str(e)}")
