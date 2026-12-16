@@ -290,5 +290,47 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
         self.assertEqual(cur.fetchone()[0], 1)
 
 
+class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
+    def setUp(self):
+        from backend.zsxq_columns_database import ZSXQColumnsDatabase
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ZSXQColumnsDatabase(os.path.join(self.tmp.name, 'columns.db'))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_question_answer_media_files_and_owners_persisted(self):
+        topic = {
+            'topic_id': 31,
+            'type': 'q&a',
+            'create_time': '2026-12-15T10:00:00.000+0800',
+            'question': {
+                'owner': {'user_id': 201, 'name': '提问者'},
+                'text': '问题正文',
+                'images': [{'image_id': 601, 'type': 'png', 'thumbnail': {'url': 't1'}, 'large': {'url': 'l1'}}],
+            },
+            'answer': {
+                'owner': {'user_id': 202, 'name': '答主'},
+                'text': '回答正文',
+                'images': [{'image_id': 602, 'type': 'png', 'thumbnail': {'url': 't2'}, 'large': {'url': 'l2'}}],
+                'files': [{'file_id': 71, 'name': 'answer.pdf'}],
+            },
+        }
+        self.db.insert_topic_detail(31, topic, raw_json='{}')
+        cur = self.db.cursor
+        cur.execute('SELECT full_text FROM topic_details WHERE topic_id = 31')
+        self.assertEqual(cur.fetchone()[0], '回答正文')
+        cur.execute('SELECT image_id, owner_type FROM images WHERE topic_id = 31 ORDER BY image_id')
+        self.assertEqual([(r[0], r[1]) for r in cur.fetchall()], [(601, 'question'), (602, 'answer')])
+        cur.execute('SELECT file_id FROM files WHERE topic_id = 31')
+        self.assertEqual([r[0] for r in cur.fetchall()], [71])
+        cur.execute('SELECT owner_type, user_id FROM topic_owners WHERE topic_id = 31 ORDER BY owner_type')
+        rows = dict(cur.fetchall())
+        self.assertEqual(rows.get('question'), 201)
+        self.assertEqual(rows.get('answer'), 202)
+
+
 if __name__ == '__main__':
     unittest.main()

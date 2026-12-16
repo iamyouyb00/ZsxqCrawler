@@ -312,6 +312,9 @@ class ZSXQColumnsDatabase:
         columns = [row[1] for row in self.cursor.fetchall()]
         if 'comment_id' not in columns:
             self.cursor.execute('ALTER TABLE images ADD COLUMN comment_id INTEGER')
+        # 迁移：区分 talk / question / answer 的图片，避免问答图片被当成正文图片
+        if 'owner_type' not in columns:
+            self.cursor.execute("ALTER TABLE images ADD COLUMN owner_type TEXT DEFAULT 'talk'")
 
         # 为 comment_id 创建索引（新表和迁移后的旧表都需要）
         self.cursor.execute('CREATE INDEX IF NOT EXISTS idx_images_comment_id ON images (comment_id)')
@@ -603,25 +606,25 @@ class ZSXQColumnsDatabase:
                 WHERE topic_id = ?
             ''', (title or None, full_text or None, topic_id))
         
-        # 处理作者信息
-        if talk and talk.get('owner'):
-            owner = talk['owner']
-            user_id = self.insert_user(owner)
-            if user_id:
-                self.cursor.execute('''
-                    INSERT OR REPLACE INTO topic_owners (topic_id, user_id, owner_type)
-                    VALUES (?, ?, 'talk')
-                ''', (topic_id, user_id))
+        # 处理作者信息（talk / question / answer 各自记录，避免问答类话题作者丢失）
+        for owner_type, part in (('talk', talk), ('question', question), ('answer', answer)):
+            owner_data = part.get('owner') if part else None
+            if owner_data:
+                user_id = self.insert_user(owner_data)
+                if user_id:
+                    self.cursor.execute('''
+                        INSERT OR REPLACE INTO topic_owners (topic_id, user_id, owner_type)
+                        VALUES (?, ?, ?)
+                    ''', (topic_id, user_id, owner_type))
         
-        # 处理图片
-        images = talk.get('images', [])
-        for image in images:
-            self._insert_image(topic_id, image)
-        
-        # 处理文件
-        files = talk.get('files', [])
-        for file in files:
-            self._insert_file(topic_id, file)
+        # 处理图片与文件（含问答话题的 question / answer 图片、附件）
+        for owner_type, part in (('talk', talk), ('question', question), ('answer', answer)):
+            if not part:
+                continue
+            for image in part.get('images', []) or []:
+                self._insert_image(topic_id, image, owner_type)
+            for file in part.get('files', []) or []:
+                self._insert_file(topic_id, file)
         
         # 处理语音文件 (content_voice)
         content_voice = topic_data.get('content_voice')
@@ -646,8 +649,8 @@ class ZSXQColumnsDatabase:
         self.conn.commit()
         return topic_id
     
-    def _insert_image(self, topic_id: int, image_data: Dict[str, Any]):
-        """插入图片信息"""
+    def _insert_image(self, topic_id: int, image_data: Dict[str, Any], owner_type: str = 'talk'):
+        """插入图片信息（owner_type 区分 talk/question/answer）"""
         if not image_data or not image_data.get('image_id'):
             return
         
@@ -661,8 +664,8 @@ class ZSXQColumnsDatabase:
             INSERT INTO images 
             (image_id, topic_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
              large_url, large_width, large_height, original_url, original_width, 
-             original_height, original_size)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             original_height, original_size, owner_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(image_id) DO UPDATE SET
                 topic_id=excluded.topic_id,
                 type=excluded.type,
@@ -675,7 +678,8 @@ class ZSXQColumnsDatabase:
                 original_url=excluded.original_url,
                 original_width=excluded.original_width,
                 original_height=excluded.original_height,
-                original_size=excluded.original_size
+                original_size=excluded.original_size,
+                owner_type=excluded.owner_type
         ''', (
             image_data.get('image_id'),
             topic_id,
@@ -689,7 +693,8 @@ class ZSXQColumnsDatabase:
             preferred_image_url(image_data),
             original.get('width'),
             original.get('height'),
-            original.get('size')
+            original.get('size'),
+            owner_type
         ))
     
     def _insert_file(self, topic_id: int, file_data: Dict[str, Any]):
