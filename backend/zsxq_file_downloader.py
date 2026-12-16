@@ -270,6 +270,17 @@ class ZSXQFileDownloader:
         """检查是否需要停止（兼容旧方法名）"""
         return self.is_stopped()
 
+    def _wait_rate_limit_cooldown(self) -> bool:
+        """1059 命中后等待账号冷却结束；被停止时返回 False。"""
+        while True:
+            if self.check_stop():
+                return False
+            remaining = float(rate_limit_guard.wait_seconds() or 0)
+            if remaining <= 0:
+                return True
+            self.log(f"   ⏳ 账号处于 1059 冷却中（剩余 {int(remaining)} 秒），等待后继续...")
+            time.sleep(min(remaining, 1.0))
+
     # ---------- 下载目标路径解析 ----------
     def _existing_local_path(self, file_id) -> str:
         """读取数据库中该文件已登记的本地路径（存在则直接沿用，避免改名后重复下载）。"""
@@ -572,6 +583,8 @@ class ZSXQFileDownloader:
 
         for attempt in range(max_retries):
             if attempt > 0:
+                if not self._wait_rate_limit_cooldown():
+                    return None
                 # 重试延迟：15-30秒
                 retry_delay = random.uniform(15, 30)
                 print(f"   🔄 第{attempt}次重试，等待{retry_delay:.1f}秒...")
@@ -667,6 +680,8 @@ class ZSXQFileDownloader:
 
         for attempt in range(max_retries):
             if attempt > 0:
+                if not self._wait_rate_limit_cooldown():
+                    return None
                 # 重试延迟：15-30秒
                 retry_delay = random.uniform(15, 30)
                 print(f"   🔄 第{attempt}次重试，等待{retry_delay:.1f}秒...")

@@ -1306,3 +1306,35 @@ class CrawlerRateLimitCooldownWaitTest(unittest.TestCase):
         finally:
             crawler.db.conn.close()
             tmp.cleanup()
+
+
+class FileDownloaderRateLimitCooldownWaitTest(unittest.TestCase):
+    def _new_downloader(self):
+        from backend.zsxq_file_downloader import ZSXQFileDownloader
+
+        downloader = object.__new__(ZSXQFileDownloader)
+        downloader.stop_flag = False
+        downloader.stop_check_func = None
+        downloader.log = lambda _message: None
+        return downloader
+
+    def test_wait_returns_after_cooldown_clears(self):
+        from unittest import mock
+        import backend.zsxq_file_downloader as dl_mod
+
+        downloader = self._new_downloader()
+        with mock.patch.object(dl_mod.rate_limit_guard, 'wait_seconds', side_effect=[0.4, 0.0]), \
+                mock.patch.object(dl_mod.time, 'sleep') as sleeper:
+            self.assertTrue(downloader._wait_rate_limit_cooldown())
+        sleeper.assert_called_once_with(0.4)
+
+    def test_wait_stops_when_stopped(self):
+        from unittest import mock
+        import backend.zsxq_file_downloader as dl_mod
+
+        downloader = self._new_downloader()
+        downloader.stop_flag = True
+        with mock.patch.object(dl_mod.rate_limit_guard, 'wait_seconds', return_value=100), \
+                mock.patch.object(dl_mod.time, 'sleep') as sleeper:
+            self.assertFalse(downloader._wait_rate_limit_cooldown())
+        sleeper.assert_not_called()
