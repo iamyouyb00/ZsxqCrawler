@@ -1274,6 +1274,11 @@ class ZSXQDatabase:
     def _import_comments(self, topic_id: int, comments: List[Dict[str, Any]]):
         """导入评论信息（含 show_comments 内嵌的 replied_comments，递归展开多层回复）。"""
         def _import_one(comment: Dict[str, Any]) -> None:
+            # 评论作者/被回复人一并落库：轻量同步等入口不会先跑 _import_all_users
+            if comment.get('owner'):
+                self._upsert_user(comment['owner'])
+            if comment.get('repliee'):
+                self._upsert_user(comment['repliee'])
             self._upsert_comment(topic_id, comment)
             # 导入评论的图片
             if 'images' in comment and comment['images']:
