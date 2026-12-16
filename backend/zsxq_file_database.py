@@ -611,7 +611,16 @@ class ZSXQFileDatabase:
                 continue
             replies = comment.get('replied_comments') or []
             if replies:
-                pending.extend([r for r in replies if isinstance(r, dict)])
+                for reply in replies:
+                    if not isinstance(reply, dict):
+                        continue
+                    child = reply
+                    if child.get('comment_id') and not (
+                        child.get('parent_comment_id') or child.get('reply_comment_id')
+                    ):
+                        child = dict(child)
+                        child['parent_comment_id'] = comment.get('comment_id')
+                    pending.append(child)
 
             owner = comment.get('owner', {})
             owner_id = self.insert_user(owner)

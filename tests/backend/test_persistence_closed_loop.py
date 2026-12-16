@@ -1191,3 +1191,37 @@ class OrphanCommentVisibilityTest(unittest.TestCase):
         finally:
             db.conn.close()
             tmp.cleanup()
+
+
+class FileDatabaseNestedCommentParentTest(unittest.TestCase):
+    def test_nested_replies_get_parent_comment_id(self):
+        from backend.zsxq_file_database import ZSXQFileDatabase
+
+        tmp = tempfile.TemporaryDirectory()
+        db = ZSXQFileDatabase(os.path.join(tmp.name, 'files.db'))
+        try:
+            inserted = db.insert_comments(41, [{
+                'comment_id': 7001,
+                'owner': {'user_id': 1, 'name': 'a'},
+                'text': '父评论',
+                'replied_comments': [{
+                    'comment_id': 7002,
+                    'owner': {'user_id': 2, 'name': 'b'},
+                    'text': '子回复',
+                    'replied_comments': [{
+                        'comment_id': 7003,
+                        'owner': {'user_id': 3, 'name': 'c'},
+                        'text': '孙回复',
+                    }],
+                }],
+            }])
+            self.assertEqual(inserted, 3)
+            rows = dict(db.cursor.execute(
+                'SELECT comment_id, parent_comment_id FROM comments WHERE topic_id = ?', (41,)
+            ).fetchall())
+            self.assertIsNone(rows[7001])
+            self.assertEqual(rows[7002], 7001)
+            self.assertEqual(rows[7003], 7002)
+        finally:
+            db.conn.close()
+            tmp.cleanup()
