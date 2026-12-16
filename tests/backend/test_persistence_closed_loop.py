@@ -321,6 +321,7 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
                 'comment_id': 81,
                 'owner': {'user_id': 203, 'name': '评论者'},
                 'text': '一级评论',
+                'images': [{'image_id': 603, 'type': 'png', 'thumbnail': {'url': 't3'}, 'large': {'url': 'l3'}}],
                 'replied_comments': [{
                     'comment_id': 82,
                     'owner': {'user_id': 204, 'name': '回复者'},
@@ -338,8 +339,11 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
         cur = self.db.cursor
         cur.execute('SELECT full_text FROM topic_details WHERE topic_id = 31')
         self.assertEqual(cur.fetchone()[0], '回答正文')
-        cur.execute('SELECT image_id, owner_type FROM images WHERE topic_id = 31 ORDER BY image_id')
-        self.assertEqual([(r[0], r[1]) for r in cur.fetchall()], [(601, 'question'), (602, 'answer')])
+        cur.execute('SELECT image_id, owner_type, comment_id FROM images WHERE topic_id = 31 ORDER BY image_id')
+        self.assertEqual(
+            [(r[0], r[1], r[2]) for r in cur.fetchall()],
+            [(601, 'question', None), (602, 'answer', None), (603, 'comment', 81)],
+        )
         cur.execute('SELECT file_id FROM files WHERE topic_id = 31')
         self.assertEqual([r[0] for r in cur.fetchall()], [71])
         cur.execute('SELECT owner_type, user_id FROM topic_owners WHERE topic_id = 31 ORDER BY owner_type')

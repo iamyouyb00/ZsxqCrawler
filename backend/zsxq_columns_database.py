@@ -644,8 +644,9 @@ class ZSXQColumnsDatabase:
         self.conn.commit()
         return topic_id
     
-    def _insert_image(self, topic_id: int, image_data: Dict[str, Any], owner_type: str = 'talk'):
-        """插入图片信息（owner_type 区分 talk/question/answer）"""
+    def _insert_image(self, topic_id: int, image_data: Dict[str, Any], owner_type: str = 'talk',
+                      comment_id: Optional[int] = None):
+        """插入图片信息（owner_type 区分 talk/question/answer/comment；评论图片带 comment_id）"""
         if not image_data or not image_data.get('image_id'):
             return
         
@@ -659,8 +660,8 @@ class ZSXQColumnsDatabase:
             INSERT INTO images 
             (image_id, topic_id, type, thumbnail_url, thumbnail_width, thumbnail_height,
              large_url, large_width, large_height, original_url, original_width, 
-             original_height, original_size, owner_type)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             original_height, original_size, owner_type, comment_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(image_id) DO UPDATE SET
                 topic_id=excluded.topic_id,
                 type=excluded.type,
@@ -674,7 +675,8 @@ class ZSXQColumnsDatabase:
                 original_width=excluded.original_width,
                 original_height=excluded.original_height,
                 original_size=excluded.original_size,
-                owner_type=excluded.owner_type
+                owner_type=excluded.owner_type,
+                comment_id=excluded.comment_id
         ''', (
             image_data.get('image_id'),
             topic_id,
@@ -689,7 +691,8 @@ class ZSXQColumnsDatabase:
             original.get('width'),
             original.get('height'),
             original.get('size'),
-            owner_type
+            owner_type,
+            comment_id
         ))
     
     def _insert_file(self, topic_id: int, file_data: Dict[str, Any]):
@@ -769,6 +772,11 @@ class ZSXQColumnsDatabase:
             comment_data.get('replies_count', 0),
             comment_data.get('sticky', False)
         ))
+        # 评论图片此前只存在 raw_json，get_topic_comments 按 comment_id 查不到；
+        # 这里统一写入 images（owner_type=comment），供详情/评论接口读取与入库
+        for image in comment_data.get('images') or []:
+            if isinstance(image, dict):
+                self._insert_image(topic_id, image, 'comment', comment_data.get('comment_id'))
 
     def _insert_comment_tree(self, topic_id: int, comments: List[Dict[str, Any]]) -> int:
         """按父在前顺序递归展开 replied_comments 写入评论（不提交事务），返回写入条数"""
