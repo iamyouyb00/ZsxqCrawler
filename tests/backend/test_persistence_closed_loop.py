@@ -464,6 +464,9 @@ class TopicDatabaseNestedCommentsTest(unittest.TestCase):
             }],
         }]
         self.db._import_comments(TOPIC_ID, comments)
+        self.db._import_all_users({'show_comments': comments})
+        self.db.cursor.execute('SELECT COUNT(*) FROM users WHERE user_id IN (1, 2, 3)')
+        self.assertEqual(self.db.cursor.fetchone()[0], 3)
         extra = [{
             'comment_id': 191,
             'owner': {'user_id': 1, 'name': 'a'},

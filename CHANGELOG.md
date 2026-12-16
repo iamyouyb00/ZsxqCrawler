@@ -26,7 +26,7 @@
   - 专栏库详情入库补齐问答媒体：`question`/`answer` 的作者、图片、附件此前只留在 `raw_json`，现写入 `topic_owners`（`owner_type=question/answer`）、`images`（新增并迁移 `owner_type` 列）与 `files`。
   - 手动补评论接口 `fetch_more_comments` 抓取/写库异常时也调用 `mark_comment_fetch_pending` 落待办（返回 `complete: false`），避免评论数已与平台一致时自动同步不再触发补采。
   - 刷新话题 `refresh_topic`：补抓评论异常时也登记 `comment_fetch_pending` 并返回 `comments_complete: false`；刷新话题/单话题补采命中 1059 时登记账号级冷却（单话题补采返回 429）。
-  - 嵌套评论递归展开：话题库 `_import_comments` / `import_additional_comments`、专栏库 `insert_topic_detail` / `import_comments` 均支持多层 `replied_comments`，并兼容回复只有 `reply_comment_id` 时回填 `parent_comment_id`。
+  - 嵌套评论递归展开：话题库 `_import_comments` / `import_additional_comments`、专栏库 `insert_topic_detail` / `import_comments` 均支持多层 `replied_comments`，并兼容回复只有 `reply_comment_id` 时回填 `parent_comment_id`；话题库 `_import_all_users` 同步递归导入多层回复的作者/被回复人，避免评论作者查不到用户信息。
   - 新增回归 `tests/backend/test_persistence_closed_loop.py`（11 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量

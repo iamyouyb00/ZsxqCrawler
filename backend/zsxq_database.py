@@ -1031,16 +1031,20 @@ class ZSXQDatabase:
                 if 'owner' in like:
                     self._upsert_user(like['owner'])
         
-        # 导入comments中的用户（含 replied_comments 内嵌回复的作者/被回复人）
+        # 导入comments中的用户（递归展开多层 replied_comments 的作者/被回复人）
         if 'show_comments' in topic_data:
-            for comment in topic_data['show_comments']:
-                for item in (comment, *(comment.get('replied_comments') or [])):
-                    if not isinstance(item, dict):
-                        continue
-                    if 'owner' in item:
-                        self._upsert_user(item['owner'])
-                    if 'repliee' in item:
-                        self._upsert_user(item['repliee'])
+            pending_comments: List[Dict[str, Any]] = list(topic_data.get('show_comments') or [])
+            while pending_comments:
+                item = pending_comments.pop(0)
+                if not isinstance(item, dict):
+                    continue
+                if item.get('owner'):
+                    self._upsert_user(item['owner'])
+                if item.get('repliee'):
+                    self._upsert_user(item['repliee'])
+                for reply in item.get('replied_comments') or []:
+                    if isinstance(reply, dict):
+                        pending_comments.append(reply)
     
     def _upsert_talk(self, topic_id: int, talk_data: Dict[str, Any]):
         """插入或更新话题内容"""
