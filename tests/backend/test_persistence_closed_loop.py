@@ -1146,3 +1146,48 @@ class CrawlerRateLimitSuccessTest(unittest.TestCase):
             result = self.crawler.fetch_topics_safe(scope='all', count=20)
         self.assertTrue(result['succeeded'])
         mark.assert_called_once_with()
+
+
+class OrphanCommentVisibilityTest(unittest.TestCase):
+    def test_topic_db_returns_orphan_comment_at_top_level(self):
+        tmp = tempfile.TemporaryDirectory()
+        db = ZSXQDatabase(os.path.join(tmp.name, 'topics.db'))
+        try:
+            comments = [{
+                'comment_id': 5002,
+                'parent_comment_id': 4999,
+                'owner': {'user_id': 1, 'name': 'a'},
+                'text': '孤儿回复',
+                'create_time': '2026-12-15T10:00:00.000+0800',
+            }]
+            db.import_topic_data(_topic(show_comments=comments), atomic=True)
+            db.conn.commit()
+            detail = db.get_topic_detail(TOPIC_ID)
+            ids = [c.get('comment_id') for c in detail.get('show_comments', [])]
+            self.assertEqual(ids, [5002])
+        finally:
+            db.conn.close()
+            tmp.cleanup()
+
+    def test_columns_db_returns_orphan_comment_at_top_level(self):
+        from backend.zsxq_columns_database import ZSXQColumnsDatabase
+
+        tmp = tempfile.TemporaryDirectory()
+        db = ZSXQColumnsDatabase(os.path.join(tmp.name, 'columns.db'))
+        try:
+            db.insert_topic_detail(31, {
+                'topic_id': 31,
+                'type': 'talk',
+                'talk': {'owner': {'user_id': 1, 'name': 'a'}, 'text': '正文'},
+                'show_comments': [{
+                    'comment_id': 6002,
+                    'parent_comment_id': 5999,
+                    'owner': {'user_id': 2, 'name': 'b'},
+                    'text': '孤儿回复',
+                }],
+            }, raw_json='{}')
+            comments = db.get_topic_comments(31)
+            self.assertEqual([c.get('comment_id') for c in comments], [6002])
+        finally:
+            db.conn.close()
+            tmp.cleanup()

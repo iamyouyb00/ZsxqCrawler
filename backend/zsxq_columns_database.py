@@ -1114,7 +1114,9 @@ class ZSXQColumnsDatabase:
             else:
                 parent_comments.append(comment)
 
-        # 构建嵌套结构：将子评论附加到父评论的 replied_comments 中
+        # 构建嵌套结构：将子评论附加到父评论的 replied_comments 中；
+        # 父评论缺失（被删除/分页截断）的孤儿回复提升为顶层，不能从详情/导出里消失
+        attached_children = set()
         for child in child_comments:
             parent_id = child.get("parent_comment_id")
             if parent_id and parent_id in all_comments:
@@ -1122,6 +1124,10 @@ class ZSXQColumnsDatabase:
                 if "replied_comments" not in parent:
                     parent["replied_comments"] = []
                 parent["replied_comments"].append(child)
+                attached_children.add(child.get("comment_id"))
+        for child in child_comments:
+            if child.get("comment_id") not in attached_children:
+                parent_comments.append(child)
 
         return parent_comments
     
