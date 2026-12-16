@@ -317,6 +317,22 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
                 'images': [{'image_id': 602, 'type': 'png', 'thumbnail': {'url': 't2'}, 'large': {'url': 'l2'}}],
                 'files': [{'file_id': 71, 'name': 'answer.pdf'}],
             },
+            'show_comments': [{
+                'comment_id': 81,
+                'owner': {'user_id': 203, 'name': '评论者'},
+                'text': '一级评论',
+                'replied_comments': [{
+                    'comment_id': 82,
+                    'owner': {'user_id': 204, 'name': '回复者'},
+                    'text': '二级回复',
+                    'replied_comments': [{
+                        'comment_id': 83,
+                        'owner': {'user_id': 205, 'name': '再回复'},
+                        'text': '三级回复',
+                        'reply_comment_id': 82,
+                    }],
+                }],
+            }],
         }
         self.db.insert_topic_detail(31, topic, raw_json='{}')
         cur = self.db.cursor
@@ -330,6 +346,11 @@ class ColumnsQuestionAnswerMediaTest(unittest.TestCase):
         rows = dict(cur.fetchall())
         self.assertEqual(rows.get('question'), 201)
         self.assertEqual(rows.get('answer'), 202)
+        cur.execute('SELECT comment_id, parent_comment_id FROM comments WHERE topic_id = 31 ORDER BY comment_id')
+        self.assertEqual(
+            [(r[0], r[1]) for r in cur.fetchall()],
+            [(81, None), (82, 81), (83, 82)],
+        )
 
 
 class FetchMoreCommentsPendingOnErrorTest(unittest.TestCase):
@@ -414,6 +435,61 @@ class RefreshTopicCommentPendingTest(unittest.TestCase):
         self.assertTrue(result['success'])
         self.assertFalse(result['comments_complete'])
         self.assertEqual(fake.db.pending, [(123, 20)])
+
+
+class TopicDatabaseNestedCommentsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = ZSXQDatabase(os.path.join(self.tmp.name, 'topics.db'))
+
+    def tearDown(self):
+        self.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_multi_level_replied_comments_and_reply_comment_id(self):
+        comments = [{
+            'comment_id': 91,
+            'owner': {'user_id': 1, 'name': 'a'},
+            'text': 'l1',
+            'replied_comments': [{
+                'comment_id': 92,
+                'owner': {'user_id': 2, 'name': 'b'},
+                'text': 'l2',
+                'replied_comments': [{
+                    'comment_id': 93,
+                    'owner': {'user_id': 3, 'name': 'c'},
+                    'text': 'l3',
+                    'reply_comment_id': 92,
+                }],
+            }],
+        }]
+        self.db._import_comments(TOPIC_ID, comments)
+        extra = [{
+            'comment_id': 191,
+            'owner': {'user_id': 1, 'name': 'a'},
+            'text': 'l1',
+            'replied_comments': [{
+                'comment_id': 192,
+                'owner': {'user_id': 2, 'name': 'b'},
+                'text': 'l2',
+                'replied_comments': [{
+                    'comment_id': 193,
+                    'owner': {'user_id': 3, 'name': 'c'},
+                    'text': 'l3',
+                    'reply_comment_id': 192,
+                }],
+            }],
+        }]
+        self.db.import_additional_comments(TOPIC_ID + 1, extra)
+        for tid, base in ((TOPIC_ID, 91), (TOPIC_ID + 1, 191)):
+            self.db.cursor.execute(
+                'SELECT comment_id, parent_comment_id FROM comments WHERE topic_id = ? ORDER BY comment_id',
+                (tid,),
+            )
+            self.assertEqual(
+                [(r[0], r[1]) for r in self.db.cursor.fetchall()],
+                [(base, None), (base + 1, base), (base + 2, base + 1)],
+            )
 
 
 if __name__ == '__main__':

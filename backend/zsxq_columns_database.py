@@ -636,15 +636,10 @@ class ZSXQColumnsDatabase:
         if video:
             self._insert_video(topic_id, video)
         
-        # 处理评论（含 show_comments 内嵌的 replied_comments，避免嵌套回复只留在 raw_json 里）
+        # 处理评论（含 show_comments 内嵌的 replied_comments，递归展开多层回复）
         comments = topic_data.get('show_comments', [])
-        for comment in comments or []:
-            if not isinstance(comment, dict):
-                continue
-            self._insert_comment(topic_id, comment)
-            for reply in comment.get('replied_comments') or []:
-                if isinstance(reply, dict):
-                    self._insert_comment(topic_id, reply)
+        if comments:
+            self._insert_comment_tree(topic_id, comments)
         
         self.conn.commit()
         return topic_id
@@ -765,7 +760,7 @@ class ZSXQColumnsDatabase:
             comment_data.get('comment_id'),
             topic_id,
             owner_id,
-            comment_data.get('parent_comment_id'),
+            comment_data.get('parent_comment_id') or comment_data.get('reply_comment_id'),
             repliee_id,
             comment_data.get('text', ''),
             comment_data.get('create_time'),
@@ -775,26 +770,34 @@ class ZSXQColumnsDatabase:
             comment_data.get('sticky', False)
         ))
 
+    def _insert_comment_tree(self, topic_id: int, comments: List[Dict[str, Any]]) -> int:
+        """按父在前顺序递归展开 replied_comments 写入评论（不提交事务），返回写入条数"""
+        count = 0
+        for comment in comments or []:
+            if not isinstance(comment, dict) or not comment.get('comment_id'):
+                continue
+            queue = [dict(comment)]
+            while queue:
+                current = queue.pop(0)
+                parent_id = current.get('parent_comment_id') or current.get('reply_comment_id')
+                if parent_id and not current.get('parent_comment_id'):
+                    current['parent_comment_id'] = parent_id
+                self._insert_comment(topic_id, current)
+                count += 1
+                for reply in current.get('replied_comments') or []:
+                    if not isinstance(reply, dict) or not reply.get('comment_id'):
+                        continue
+                    child = dict(reply)
+                    if not child.get('parent_comment_id'):
+                        child['parent_comment_id'] = current.get('comment_id')
+                    queue.append(child)
+        return count
+
     def import_comments(self, topic_id: int, comments: List[Dict[str, Any]]):
         """导入评论列表（包括嵌套回复），用于持久化从API获取的完整评论"""
         if not comments:
             return 0
-
-        count = 0
-        for comment in comments:
-            # 插入主评论
-            self._insert_comment(topic_id, comment)
-            count += 1
-
-            # 插入嵌套的回复评论
-            replied_comments = comment.get('replied_comments', [])
-            for reply in replied_comments:
-                # 确保子评论有正确的 parent_comment_id
-                if not reply.get('parent_comment_id'):
-                    reply['parent_comment_id'] = comment.get('comment_id')
-                self._insert_comment(topic_id, reply)
-                count += 1
-
+        count = self._insert_comment_tree(topic_id, comments)
         self.conn.commit()
         return count
 

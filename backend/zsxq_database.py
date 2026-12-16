@@ -1268,7 +1268,7 @@ class ZSXQDatabase:
             pass  # 数据已导入，无需额外日志
 
     def _import_comments(self, topic_id: int, comments: List[Dict[str, Any]]):
-        """导入评论信息（含 show_comments 里内嵌的 replied_comments 回复）。"""
+        """导入评论信息（含 show_comments 内嵌的 replied_comments，递归展开多层回复）。"""
         def _import_one(comment: Dict[str, Any]) -> None:
             self._upsert_comment(topic_id, comment)
             # 导入评论的图片
@@ -1276,24 +1276,46 @@ class ZSXQDatabase:
                 self._import_comment_images(topic_id, comment['comment_id'], comment['images'])
 
         for comment in comments or []:
-            if not isinstance(comment, dict):
+            if not isinstance(comment, dict) or not comment.get('comment_id'):
                 continue
-            _import_one(comment)
-            for reply in comment.get('replied_comments') or []:
-                if isinstance(reply, dict):
-                    _import_one(reply)
+            queue: List[Dict[str, Any]] = [dict(comment)]
+            while queue:
+                current = queue.pop(0)
+                parent_id = current.get('parent_comment_id') or current.get('reply_comment_id')
+                if parent_id and not current.get('parent_comment_id'):
+                    current['parent_comment_id'] = parent_id
+                _import_one(current)
+                for reply in current.get('replied_comments') or []:
+                    if not isinstance(reply, dict) or not reply.get('comment_id'):
+                        continue
+                    child = dict(reply)
+                    if not child.get('parent_comment_id'):
+                        child['parent_comment_id'] = current.get('comment_id')
+                    queue.append(child)
 
         if comments:
             pass  # 数据已导入，无需额外日志
 
     def import_additional_comments(self, topic_id: int, comments: List[Dict[str, Any]]):
-        """导入额外获取的评论信息（来自评论API）"""
+        """导入额外获取的评论信息（来自评论API），嵌套 replied_comments 一并展开"""
         if not comments:
             return
 
         print(f"📝 导入话题 {topic_id} 的 {len(comments)} 条额外评论...")
 
-        for comment in comments:
+        pending = list(comments)
+        imported = 0
+        while pending:
+            comment = pending.pop(0)
+            if not isinstance(comment, dict) or not comment.get('comment_id'):
+                continue
+            replies = comment.get('replied_comments') or []
+            if replies:
+                for reply in replies:
+                    if isinstance(reply, dict) and reply.get('comment_id') and not reply.get('parent_comment_id'):
+                        reply = dict(reply)
+                        reply['parent_comment_id'] = comment.get('comment_id')
+                    pending.append(reply)
             # 导入评论作者
             if 'owner' in comment and comment['owner']:
                 self._upsert_user(comment['owner'])
@@ -1304,12 +1326,13 @@ class ZSXQDatabase:
 
             # 导入评论
             self._upsert_comment(topic_id, comment)
+            imported += 1
 
             # 导入评论的图片
             if 'images' in comment and comment['images']:
                 self._import_comment_images(topic_id, comment['comment_id'], comment['images'])
 
-        print(f"✅ 完成导入 {len(comments)} 条评论")
+        print(f"✅ 完成导入 {imported} 条评论")
 
     def _upsert_comment(self, topic_id: int, comment_data: Dict[str, Any]):
         """插入或更新评论信息"""
@@ -1334,7 +1357,7 @@ class ZSXQDatabase:
             comment_id,
             topic_id,
             owner_user_id,
-            comment_data.get('parent_comment_id'),
+            comment_data.get('parent_comment_id') or comment_data.get('reply_comment_id'),
             repliee_user_id,
             comment_data.get('text', ''),
             comment_data.get('create_time', ''),
