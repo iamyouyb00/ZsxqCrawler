@@ -25,6 +25,7 @@ for _stream in (sys.stdout, sys.stderr):
         except Exception:
             pass
 
+from . import rate_limit_guard
 from .zsxq_file_database import ZSXQFileDatabase
 from .crawl_pacing import CrawlPacer, load_crawl_settings, parse_crawl_settings
 from .download_paths import (
@@ -608,6 +609,8 @@ class ZSXQFileDownloader:
                             error_msg = data.get('message', data.get('error', '未知错误'))
                             error_code = data.get('code', 'N/A')
                             print(f"   ❌ API返回失败: {error_msg} (代码: {error_code})")
+                            if is_global_retry_code(error_code):
+                                rate_limit_guard.mark_1059("file_downloader_files")
 
                             # 检查是否是可重试的错误，包含全局 API 重试错误码。
                             if is_retryable_error_code(error_code, 500, 502, 503, 504):  # 内部错误、服务器错误等
@@ -703,6 +706,8 @@ class ZSXQFileDownloader:
                             error_msg = data.get('message', data.get('error', '未知错误'))
                             error_code = data.get('code', 'N/A')
                             self.log(f"   ❌ API返回失败: {error_msg} (代码: {error_code})")
+                            if is_global_retry_code(error_code):
+                                rate_limit_guard.mark_1059("file_downloader_url")
 
                             # 1030 通常是“禁止网页端下载文件”，移动端画像仍失败时只跳过当前文件。
                             if is_mobile_only_error(error_code, error_msg):

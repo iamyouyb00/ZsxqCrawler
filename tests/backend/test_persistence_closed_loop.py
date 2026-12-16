@@ -1000,3 +1000,97 @@ class ColumnsCommentsPartialPersistTest(unittest.TestCase):
         self.assertEqual(fake_db.saved[0], 2)
         self.assertEqual(len(fake_db.saved[1]), 30)
         note.assert_called_once_with('columns_comments')
+
+
+@unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
+class CrawlerRateLimitRegistrationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie',
+            group_id='999',
+            db_path=os.path.join(self.tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+
+    def tearDown(self):
+        self.crawler.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_comments_api_1059_marks_account_cooldown(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'error': 'rate limited'}
+
+        self.crawler.get_stealth_headers = lambda: {}
+        self.crawler.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+        with mock.patch.object(crawler_mod, 'should_retry_api_code', return_value=False), \
+                mock.patch.object(crawler_mod.rate_limit_guard, 'mark_1059') as mark:
+            result = self.crawler.fetch_comments_safe(123, count=30)
+        self.assertIsNone(result)
+        mark.assert_called_once_with('crawler_comments')
+
+    def test_topics_api_1059_marks_account_cooldown(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        class FakeResp:
+            status_code = 200
+            headers = {}
+            content = b'{}'
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'error': 'rate limited'}
+
+        self.crawler.get_stealth_headers = lambda: {}
+        self.crawler.smart_delay = lambda *args, **kwargs: None
+        self.crawler.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+        with mock.patch.object(crawler_mod, 'should_retry_api_code', return_value=False), \
+                mock.patch.object(crawler_mod.rate_limit_guard, 'mark_1059') as mark:
+            result = self.crawler.fetch_topics_safe(scope='all', count=20)
+        self.assertIsNone(result)
+        mark.assert_called_once_with('crawler_topics')
+
+
+class ColumnsFileRateLimitTest(unittest.TestCase):
+    def test_download_url_1059_registers_cooldown(self):
+        import asyncio
+        from unittest import mock
+        import backend.columns_routes as columns_routes
+
+        class FakePathManager:
+            def __init__(self, path):
+                self.path = path
+
+            def get_group_dir(self, group_id):
+                return self.path
+
+        class FakeResp:
+            status_code = 200
+            text = ''
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'error_message': 'rate limited'}
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            with mock.patch.object(columns_routes, 'get_db_path_manager', return_value=FakePathManager(tmp.name)), \
+                    mock.patch.object(columns_routes, 'async_requests_get', new=mock.AsyncMock(return_value=FakeResp())), \
+                    mock.patch.object(columns_routes, '_note_rate_limit') as note, \
+                    mock.patch.object(columns_routes, 'should_retry_api_code', return_value=False):
+                raised = False
+                try:
+                    asyncio.run(columns_routes._download_column_file(
+                        '1', 555, 'a.pdf', 10, 22, None, {}, task_id=None
+                    ))
+                except Exception:
+                    raised = True
+                self.assertTrue(raised)
+            note.assert_called_once_with('columns_file')
+        finally:
+            tmp.cleanup()

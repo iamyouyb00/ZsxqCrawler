@@ -42,7 +42,8 @@
   - 账号 self 刷新对非 200 但响应体带 1059 的情况同样识别为风控（429 + 冷却秒数），不会被 `raise_for_status()` 吞成 502。
   - 文件库解决方案重导清理历史重复方案与旧 `solution_files`，避免孤儿行。
   - 专栏评论分页中途遇到 1059/请求失败/解析失败时，先把已获取的评论页规范化落库再返回错误，不丢掉已抓到的数据。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（27 项）。
+  - 爬虫评论接口 `fetch_comments_safe`、话题列表 `fetch_topics_safe`、文件下载器获取文件列表/下载链接以及专栏文件下载 URL 命中 1059 时，统一登记账号级冷却（`rate_limit_guard.mark_1059`），避免其它后台任务继续顶着风控请求；专栏文件下载重试前也等待账号冷却。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（30 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

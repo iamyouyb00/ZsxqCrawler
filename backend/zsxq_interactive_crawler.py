@@ -25,6 +25,7 @@ from .zsxq_retry import (
     retry_wait_seconds,
     should_retry_api_code,
 )
+from . import rate_limit_guard
 from .secret_store import migrate_config_cookie_file, open_field as _open_secret_field
 
 # 批量写入遇到 database is locked 时的重试策略（与 import_topic_data 一致量级）：
@@ -412,6 +413,8 @@ class ZSXQInteractiveCrawler:
                     else:
                         error_code = data.get('code')
                         error_msg = data.get('error', '未知错误')
+                        if is_global_retry_code(error_code):
+                            rate_limit_guard.mark_1059("crawler_comments")
 
                         if should_retry_api_code(error_code, retry, max_retries):
                             wait_time = retry_wait_seconds(retry)
@@ -654,6 +657,9 @@ class ZSXQInteractiveCrawler:
                         if error_code in (401, 403):
                             self.mark_auth_failed(f"接口返回认证失败（code={error_code}）：{error_message}，请更新 Cookie")
                             return None
+
+                        if is_global_retry_code(error_code):
+                            rate_limit_guard.mark_1059("crawler_topics")
 
                         if should_retry_api_code(error_code, retry, max_retries):
                             wait_time = retry_wait_seconds(retry)

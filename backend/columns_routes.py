@@ -953,6 +953,8 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
     mobile_stream_headers = build_zsxq_file_stream_headers(cookie, group_id, include_cookie=False) if cookie else headers
     
     for retry in range(max_retries):
+        if task_id and not await _wait_rate_limit_cooldown(task_id):
+            raise Exception("任务已停止，取消获取下载链接")
         try:
             resp = await async_requests_get(download_url, headers=mobile_api_headers, timeout=30)
         except Exception as req_err:
@@ -976,6 +978,8 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
         if not data.get('succeeded'):
             error_code = data.get('code')
             error_message = data.get('error_message', '未知错误')
+            if normalize_error_code(error_code) == 1059:
+                _note_rate_limit("columns_file")
             
             if should_retry_api_code(error_code, retry, max_retries):
                 wait_time = retry_wait_seconds(retry)
