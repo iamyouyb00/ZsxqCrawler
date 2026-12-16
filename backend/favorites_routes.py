@@ -11,8 +11,11 @@
 
 1. **同步收藏时不拉正文**。一页 20 条就是 20 次详情请求，必然触发风控。正文由
    独立的 ``favorites_fetch`` 任务按采集节奏逐条补（本模块 ``fetch-missing``）。
-2. **翻页未正常收敛就不许覆盖缓存**。被 1059 打断、整页重复、达到翻页上限都算不完整，
-   只做增量 upsert，由 ``replace_platform_favorites(..., complete=)`` 决定是否删除旧条目。
+2. **同步平台收藏只增不减**。网页端取消收藏或原帖被删除时，本地之前同步的收藏继续保留；
+   同步只对新条目做增量 upsert（``replace_platform_favorites`` 永不 DELETE），翻页是否收敛
+   只影响日志提示。用户主动在桌面端取消收藏走 ``DELETE /favorites/{topic_id}``：同时清掉
+   ``topic_favorites`` 与 ``platform_favorites`` 并写 ``favorite_removals`` 黑名单，后续同步
+   不会把取消过的话题重新加回。
 3. **翻页之间要有最小间隔**，并在命中账号冷却时整轮让路（``rate_limit_guard``）。
 
 main 侧能力全部用 :func:`configure` 注入，本模块不 ``import backend.main``：
@@ -288,8 +291,8 @@ def sync_platform_favorites(group_id: int):
 
         log_info(
             f"平台收藏同步完成: group={group_id}, 写入={sync_result['written']}, "
-            f"移除={sync_result['removed']}, 翻页完整={sync_result['completed']}, "
-            f"守护={sync_result['guarded']}, 收藏合计={total}"
+            f"移除={sync_result['removed']}（只增不减，本地历史收藏保留）, "
+            f"翻页完整={sync_result['completed']}, 收藏合计={total}"
         )
         if not sync_result["completed"]:
             log_warning(
@@ -468,7 +471,7 @@ async def fetch_missing_platform_favorites(group_id: int, request: FavoritesFetc
 
 @router.post("/api/groups/{group_id}/favorites/{topic_id}")
 def add_local_favorite(group_id: int, topic_id: int):
-    """把话题加入本地收藏（仅写入本地数据库）"""
+    """把话题加入本地收藏（仅写入本地数据库；若之前在桌面端取消过则移出黑名单）"""
     try:
         db = open_local_topics_db(str(group_id))
         try:
@@ -481,6 +484,7 @@ def add_local_favorite(group_id: int, topic_id: int):
 
             db.add_local_favorite(topic_id)
             count = db.count_favorites()
+            is_platform = topic_id in db.get_platform_favorite_ids()
         finally:
             db.close()
 
@@ -488,6 +492,7 @@ def add_local_favorite(group_id: int, topic_id: int):
             "success": True,
             "topic_id": str(topic_id),
             "is_local_favorite": True,
+            "is_platform_favorite": is_platform,
             "favorites_count": count,
         }
     except HTTPException:
@@ -497,14 +502,16 @@ def add_local_favorite(group_id: int, topic_id: int):
 
 
 @router.delete("/api/groups/{group_id}/favorites/{topic_id}")
-def remove_local_favorite(group_id: int, topic_id: int):
-    """取消本地收藏（仅操作本地数据库；平台收藏不受影响）"""
+def remove_favorite(group_id: int, topic_id: int):
+    """桌面端取消收藏：本地收藏与平台收藏缓存一起移除，并阻止下次同步重新加回。
+
+    仅改本地数据库，不会去网页端取消收藏。
+    """
     try:
         db = open_local_topics_db(str(group_id))
         try:
-            db.remove_local_favorite(topic_id)
+            db.remove_favorite(topic_id)
             count = db.count_favorites()
-            is_platform = topic_id in db.get_platform_favorite_ids()
         finally:
             db.close()
 
@@ -512,11 +519,10 @@ def remove_local_favorite(group_id: int, topic_id: int):
             "success": True,
             "topic_id": str(topic_id),
             "is_local_favorite": False,
-            # 平台侧仍收藏时，话题继续留在收藏合集里
-            "is_platform_favorite": is_platform,
+            "is_platform_favorite": False,
             "favorites_count": count,
         }
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"取消本地收藏失败: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"取消收藏失败: {str(e)}")

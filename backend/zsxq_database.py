@@ -26,10 +26,6 @@ TOPIC_IMPORT_MAX_ATTEMPTS = 5
 TOPIC_IMPORT_BASE_DELAY = 0.2
 TOPIC_IMPORT_MAX_DELAY = 0.5
 
-# 平台收藏缓存的「骤减保护」阈值：缓存已有这么多条时，若本轮返回不足一半，
-# 视为平台限流导致的不完整回包，只增量写入、不删旧条目。
-PLATFORM_FAVORITE_SHRINK_MIN = 3
-
 
 def _is_database_lock_error(exc: BaseException) -> bool:
     if not isinstance(exc, sqlite3.OperationalError):
@@ -345,8 +341,8 @@ class ZSXQDatabase:
             )
         ''')
 
-        # 平台收藏缓存：从 /v2/users/self/favorites 同步而来（含 favor_time 与群组）。
-        # 本地可访问性以 topic_favorites 为准；两者取并集展示，来源用 source 区分。
+        # 平台收藏缓存：从 /v2/users/self/favorites 同步而来（含 favor_time 与群组），只增不减。
+        # 展示时与本地收藏取并集，用 favorite_source 标明来源。
         self.cursor.execute('''
             CREATE TABLE IF NOT EXISTS platform_favorites (
                 topic_id INTEGER PRIMARY KEY,
@@ -361,6 +357,16 @@ class ZSXQDatabase:
             )
         except sqlite3.Error:
             pass
+
+        # 桌面端取消收藏的「黑名单」：平台收藏同步只增不减（网页端删除/取消收藏的条目
+        # 本地继续保留），但用户主动在桌面端取消收藏的话题不应被下一次同步重新加回，
+        # 这里记下 topic_id 供同步时跳过；再次手动收藏时清除该记录。
+        self.cursor.execute('''
+            CREATE TABLE IF NOT EXISTS favorite_removals (
+                topic_id INTEGER PRIMARY KEY,
+                removed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
 
         # 话题文件表 (talk.files数组)
         self.cursor.execute('''
@@ -2132,31 +2138,35 @@ class ZSXQDatabase:
         items: List[Dict[str, Any]],
         complete: bool = True,
     ) -> Dict[str, Any]:
-        """写入平台收藏缓存。
+        """增量写入平台收藏缓存（只增不减）。
 
         items: [{'topic_id', 'group_id', 'favor_time'}]
 
-        ``complete=True`` 表示本轮翻页正常收敛（拿到不足一页或空页），可以认定这是
-        平台的完整列表，因此删除本次未出现的旧条目；``complete=False``（被 1059
-        风控打断、达到翻页上限、整页重复）时只做增量 upsert，**不动**已有缓存。
+        用户口径（2026-12-16 起）：
+        - 之前从网页同步过的收藏，即使网页端后来取消收藏、或原话题/原帖被删除，
+          本地已同步的条目继续保留；
+        - 同步网页收藏时只新增（刷新已存在条目的 favor_time/synced_at），**绝不删除**
+          本地已有条目，不管本轮翻页是否"完整收敛"（``complete`` 仅保留在返回里，
+          不再触发任何 DELETE）；
+        - 用户主动在桌面端取消收藏走 ``remove_favorite()``，会写 ``favorite_removals``
+          黑名单；黑名单里的 topic_id 在后续同步时跳过，不会被重新加回。
 
-        额外一层「骤减保护」：即使判定为完整，如果本次条数不到已有缓存的一半且缓存
-        本身已有 3 条以上，也不删旧条目。平台在限流/风控下可能 `succeeded=true` 却
-        只回最近 1 条，硬覆盖会把用户看到的收藏从多条直接清成 1 条（2026-12-14 实测
-        出现过，见 CHANGELOG）。真的清空收藏时返回的是空列表，仍按清空处理。
-
-        返回 ``{'written', 'removed', 'completed', 'guarded'}``。
+        返回 ``{'written', 'removed', 'completed', 'guarded'}``：``removed`` 恒为 0，
+        ``guarded`` 恒为 False（保留字段兼容旧调用方与接口）。
         """
         result = {"written": 0, "removed": 0, "completed": bool(complete), "guarded": False}
         try:
             from datetime import datetime, timezone, timedelta
             beijing_tz = timezone(timedelta(hours=8))
             synced_at = datetime.now(beijing_tz).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
+            dismissed_ids = self.get_dismissed_favorite_ids()
             rows = []
             for item in items or []:
                 try:
                     topic_id = int(item.get('topic_id'))
                 except (TypeError, ValueError):
+                    continue
+                if topic_id in dismissed_ids:
                     continue
                 group_id = item.get('group_id')
                 try:
@@ -2164,30 +2174,6 @@ class ZSXQDatabase:
                 except (TypeError, ValueError):
                     group_id = None
                 rows.append((topic_id, group_id, item.get('favor_time'), synced_at))
-
-            fresh_ids = {row[0] for row in rows}
-            existing_ids = {row[0] for row in self.cursor.execute(
-                'SELECT topic_id FROM platform_favorites'
-            ).fetchall()}
-
-            should_replace = bool(complete)
-            if should_replace and fresh_ids and existing_ids:
-                if (
-                    len(existing_ids) >= PLATFORM_FAVORITE_SHRINK_MIN
-                    and len(fresh_ids) * 2 < len(existing_ids)
-                ):
-                    should_replace = False
-                    result["guarded"] = True
-                    print(
-                        f"平台收藏本轮只返回 {len(fresh_ids)} 条（已有 {len(existing_ids)} 条），"
-                        "疑似被限流截断，保留旧缓存只做增量写入"
-                    )
-
-            if should_replace:
-                self.cursor.execute('DELETE FROM platform_favorites')
-                result["removed"] = len(existing_ids - fresh_ids)
-            elif complete is False:
-                result["completed"] = False
 
             if rows:
                 self.cursor.executemany(
@@ -2201,6 +2187,14 @@ class ZSXQDatabase:
         except Exception as e:
             print(f"写入平台收藏缓存失败: {e}")
             return result
+
+    def get_dismissed_favorite_ids(self) -> set:
+        """返回桌面端已取消收藏（同步时需跳过）的 topic_id 集合。"""
+        try:
+            self.cursor.execute('SELECT topic_id FROM favorite_removals')
+            return {row[0] for row in self.cursor.fetchall()}
+        except Exception:
+            return set()
 
     def get_platform_favorite_ids(self) -> set:
         """返回平台收藏的 topic_id 集合"""
@@ -2255,26 +2249,33 @@ class ZSXQDatabase:
     # ---- 本地收藏 ----
 
     def add_local_favorite(self, topic_id: int) -> bool:
-        """加入本地收藏；重复加入不会报错"""
+        """加入本地收藏；重复加入不会报错。同时清除桌面端取消收藏的黑名单，允许后续同步。"""
         try:
             self.cursor.execute(
                 'INSERT OR IGNORE INTO topic_favorites (topic_id) VALUES (?)',
                 (topic_id,)
             )
+            self.cursor.execute('DELETE FROM favorite_removals WHERE topic_id = ?', (topic_id,))
             self.conn.commit()
             return True
         except Exception as e:
             print(f"加入本地收藏失败: {e}")
             return False
 
-    def remove_local_favorite(self, topic_id: int) -> bool:
-        """取消本地收藏"""
+    def remove_favorite(self, topic_id: int) -> bool:
+        """桌面端取消收藏：从本地收藏与平台收藏缓存中一起移除，并记入黑名单防止同步加回。"""
         try:
             self.cursor.execute('DELETE FROM topic_favorites WHERE topic_id = ?', (topic_id,))
+            self.cursor.execute('DELETE FROM platform_favorites WHERE topic_id = ?', (topic_id,))
+            self.cursor.execute(
+                'INSERT OR REPLACE INTO favorite_removals (topic_id, removed_at) '
+                'VALUES (?, CURRENT_TIMESTAMP)',
+                (topic_id,),
+            )
             self.conn.commit()
             return True
         except Exception as e:
-            print(f"取消本地收藏失败: {e}")
+            print(f"取消收藏失败: {e}")
             return False
 
     def get_local_favorite_ids(self) -> set:

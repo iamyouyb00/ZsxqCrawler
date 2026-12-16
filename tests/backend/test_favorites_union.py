@@ -87,24 +87,37 @@ def test_platform_favorites_not_in_local_topics_still_counted(db):
     assert result["pagination"]["total"] == 2
 
 
-def test_remove_local_keeps_platform_favorite(db):
-    """取消本地收藏后，若平台仍收藏，合集仍应包含该话题。"""
+def test_remove_favorite_removes_local_and_platform(db):
+    """桌面端取消收藏：本地收藏与平台收藏缓存一起移除，合集里不再出现。"""
     _insert_topic(db, 4001, "两边都收藏")
     db.add_local_favorite(4001)
     db.replace_platform_favorites([
         {"topic_id": 4001, "group_id": 123, "favor_time": "2026-11-21T10:00:00.000+0800"},
     ])
 
-    db.remove_local_favorite(4001)
+    assert db.remove_favorite(4001) is True
 
     assert db.get_local_favorite_ids() == set()
-    assert db.get_platform_favorite_ids() == {4001}
-    assert db.get_favorite_ids() == {4001}
-    assert db.count_favorites() == 1
+    assert db.get_platform_favorite_ids() == set()
+    assert db.get_favorite_ids() == set()
+    assert db.count_favorites() == 0
+    assert 4001 in db.get_dismissed_favorite_ids()
 
 
-def test_replace_platform_favorites_drops_stale_entries(db):
-    """一次完整同步应移除平台侧已取消的收藏。"""
+def test_remove_platform_only_favorite(db):
+    """仅平台收藏（未加入本地收藏）的话题也能在桌面端取消收藏。"""
+    _insert_topic(db, 4101, "仅平台收藏")
+    db.replace_platform_favorites([
+        {"topic_id": 4101, "group_id": 123, "favor_time": "2026-11-21T10:00:00.000+0800"},
+    ])
+
+    assert db.remove_favorite(4101) is True
+    assert db.get_favorite_ids() == set()
+    assert db.get_favorite_topics(page=1, per_page=20)["pagination"]["total"] == 0
+
+
+def test_replace_platform_favorites_keeps_stale_entries(db):
+    """同步只增不减：网页端取消收藏/删除原帖后，之前同步的收藏继续保留。"""
     db.replace_platform_favorites([
         {"topic_id": 5001, "group_id": 123, "favor_time": "2026-11-21T10:00:00.000+0800"},
         {"topic_id": 5002, "group_id": 123, "favor_time": "2026-11-22T10:00:00.000+0800"},
@@ -114,7 +127,11 @@ def test_replace_platform_favorites_drops_stale_entries(db):
     db.replace_platform_favorites([
         {"topic_id": 5001, "group_id": 123, "favor_time": "2026-11-21T10:00:00.000+0800"},
     ])
-    assert db.get_platform_favorite_ids() == {5001}
+    assert db.get_platform_favorite_ids() == {5001, 5002}
+
+    # 网页端把收藏全部清空后再次同步，本地历史收藏仍然保留
+    db.replace_platform_favorites([])
+    assert db.get_platform_favorite_ids() == {5001, 5002}
 
 
 def test_platform_favorites_last_sync_recorded(db):

@@ -847,7 +847,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     setFavoriteSyncing(true);
     try {
       const result = await apiClient.syncPlatformFavorites(groupId);
-      toast.success(`平台收藏已同步：平台 ${result.favorites_count} 条，合计 ${result.favorites_count}`);
+      toast.success(`平台收藏已同步：本轮写入 ${result.synced} 条，收藏合计 ${result.favorites_count} 条（只增不减）`);
       await loadFavoriteStats();
       await loadFavoriteMissing();
       if (localFavoriteFilter) {
@@ -928,12 +928,13 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
     if (favoritePending.has(id)) return;
 
     const currentTopic = topics.find((t: any) => String(t.topic_id) === id);
-    const wasFavorite = Boolean(currentTopic?.is_local_favorite);
+    // 收藏合集 = 本地收藏 ∪ 平台收藏：任一来源已收藏，按钮就显示为「取消收藏」
+    const wasFavorite = Boolean(currentTopic?.is_local_favorite || currentTopic?.is_platform_favorite);
 
     setFavoritePending((prev) => new Set(prev).add(id));
     try {
       const result = wasFavorite
-        ? await apiClient.removeLocalFavorite(groupId, id)
+        ? await apiClient.removeFavorite(groupId, id)
         : await apiClient.addLocalFavorite(groupId, id);
 
       const nextCount = typeof result?.favorites_count === 'number'
@@ -944,30 +945,34 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
         setTotalPages(Math.max(1, Math.ceil(nextCount / 20)));
       }
 
-      // 取消本地收藏时，若平台侧仍收藏，该话题应继续留在合集里
-      const stillFavorited = !wasFavorite || Boolean((result as any)?.is_platform_favorite);
-      const stillPlatform = Boolean((result as any)?.is_platform_favorite);
+      const nextIsLocal = !wasFavorite;
+      const nextIsPlatform = wasFavorite ? false : Boolean((result as any)?.is_platform_favorite);
+      const nextSource = nextIsLocal
+        ? (nextIsPlatform ? 'local+platform' : 'local')
+        : (nextIsPlatform ? 'platform' : null);
 
       setTopics((prev) => {
         const nextList = prev.map((t: any) => (
           String(t.topic_id) === id
-            ? { ...t, is_local_favorite: !wasFavorite, is_platform_favorite: stillPlatform }
+            ? {
+              ...t,
+              is_local_favorite: nextIsLocal,
+              is_platform_favorite: nextIsPlatform,
+              favorite_source: nextSource,
+            }
             : t
         ));
-        // 在“只看收藏”视图里，仅当两端都不再收藏时才从列表移除
-        return localFavoriteFilter && wasFavorite && !stillFavorited
+        // 在“只看收藏”视图里，取消收藏后该话题即从合集列表移除（本地已取消，同步不会再加回）
+        return localFavoriteFilter && wasFavorite
           ? nextList.filter((t: any) => String(t.topic_id) !== id)
           : nextList;
       });
+      void loadFavoriteStats();
 
-      if (wasFavorite && stillFavorited) {
-        toast.success('已取消本地收藏（平台仍收藏，保留在列表中）');
-      } else {
-        toast.success(wasFavorite ? '已取消本地收藏' : '已加入本地收藏（仅保存在本地数据库）');
-      }
+      toast.success(wasFavorite ? '已取消收藏（仅本地移除，不影响网页端）' : '已加入本地收藏（仅保存在本地数据库）');
     } catch (err: any) {
-      toast.error(err?.message || (wasFavorite ? '取消本地收藏失败' : '加入本地收藏失败'));
-      console.error('切换本地收藏失败:', err);
+      toast.error(err?.message || (wasFavorite ? '取消收藏失败' : '加入本地收藏失败'));
+      console.error('切换收藏失败:', err);
     } finally {
       setFavoritePending((prev) => {
         const nextSet = new Set(prev);
@@ -2433,21 +2438,17 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                           : 'text-gray-500 hover:text-amber-600'
                     }`}
                     title={
-                      topic.is_local_favorite
-                        ? '取消本地收藏（平台收藏不受影响）'
-                        : topic.is_platform_favorite
-                          ? '已在平台收藏；点击可额外加入本地收藏'
-                          : '加入本地收藏（仅保存在本地数据库）'
+                      topic.is_local_favorite || topic.is_platform_favorite
+                        ? '取消收藏（从本地收藏列表移除；不影响网页端，后续同步也不会再加回）'
+                        : '加入本地收藏（仅保存在本地数据库）'
                     }
                   >
                     <Star className={`w-3 h-3 ${topic.is_local_favorite ? 'fill-amber-400' : topic.is_platform_favorite ? 'fill-sky-300' : ''}`} />
                     {favoritePending
                       ? '处理中'
-                      : topic.is_local_favorite
-                        ? '取消本地收藏'
-                        : topic.is_platform_favorite
-                          ? '平台已收藏'
-                          : '本地收藏'}
+                      : topic.is_local_favorite || topic.is_platform_favorite
+                        ? '取消收藏'
+                        : '本地收藏'}
                   </button>
 
                   {/* 话题级图片按需保存 */}
@@ -3220,7 +3221,7 @@ const [pagedPerPage, setPagedPerPage] = useState<number>(20);
                 </Button>
                 <div className="mt-2 flex items-center justify-between gap-2">
                   <p className="text-xs leading-5 text-slate-500">
-                    收藏 = 本地收藏 ∪ 平台收藏
+                    收藏 = 本地收藏 ∪ 平台收藏（同步只增不减，可在桌面端取消收藏）
                     {favoritePlatformCount > 0 ? `（平台 ${favoritePlatformCount} 条）` : ''}
                   </p>
                   <Button

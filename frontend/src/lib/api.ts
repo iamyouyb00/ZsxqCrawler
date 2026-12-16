@@ -1547,12 +1547,14 @@ class ApiClient {
     return stats.count;
   }
 
-  /** 从知识星球同步平台收藏到本地缓存 */
+  /** 从知识星球同步平台收藏到本地缓存（只增不减，不会删除本地已有收藏） */
   async syncPlatformFavorites(groupId: number | string): Promise<{
     success: boolean;
     synced: number;
     favorites_count: number;
     platform_last_sync: string | null;
+    complete?: boolean;
+    guarded?: boolean;
   }> {
     return this.request(`/api/groups/${groupId}/favorites/sync-platform`, { method: 'POST' });
   }
@@ -1576,13 +1578,20 @@ class ApiClient {
     });
   }
 
-  async addLocalFavorite(groupId: number | string, topicId: number | string): Promise<{ success: boolean; favorites_count: number }> {
+  async addLocalFavorite(groupId: number | string, topicId: number | string): Promise<{
+    success: boolean;
+    favorites_count: number;
+    is_local_favorite?: boolean;
+    is_platform_favorite?: boolean;
+  }> {
     return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'POST' });
   }
 
-  async removeLocalFavorite(groupId: number | string, topicId: number | string): Promise<{
+  /** 桌面端取消收藏：本地收藏与平台收藏缓存一起移除，后续同步不会再加回 */
+  async removeFavorite(groupId: number | string, topicId: number | string): Promise<{
     success: boolean;
     favorites_count: number;
+    is_local_favorite?: boolean;
     is_platform_favorite?: boolean;
   }> {
     return this.request(`/api/groups/${groupId}/favorites/${topicId}`, { method: 'DELETE' });

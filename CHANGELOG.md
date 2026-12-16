@@ -9,6 +9,13 @@
 
 ## [未发布]
 
+- **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
+  之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
+  upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」
+  统一生效：点击取消收藏会同时删除 `topic_favorites` 与 `platform_favorites`，并写入新表
+  `favorite_removals` 黑名单，后续同步跳过这些话题不会重新加回；再次手动收藏会清除黑名单。
+  前端同步提示与按钮文案改为「取消收藏（仅本地移除，不影响网页端）」。回归
+  `tests/backend/test_favorites_sync_guard.py`（7 项）与 `tests/backend/test_favorites_union.py`（9 项）。
 - **测试目录集中整理**：全部自动化用例统一收口到仓库根 `tests/` 下，按被测对象划分为
   `tests/backend/`（原 `tests/test_*.py`，52 个）、`tests/frontend/`（原 `frontend/tests/*.test.mjs`，9 个）、
   `tests/electron/`（原 `electron/*.test.js`，3 个）、`tests/scripts/`（原 `scripts/*.test.js`，3 个）、
