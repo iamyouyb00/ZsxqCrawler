@@ -41,7 +41,8 @@
   - 专栏采集在开启图片缓存/文件下载时覆盖 question/answer 图片、评论树图片（多层回复）、问答附件与语音文件，不再只处理 talk 字段；按 image_id/file_id 去重。
   - 账号 self 刷新对非 200 但响应体带 1059 的情况同样识别为风控（429 + 冷却秒数），不会被 `raise_for_status()` 吞成 502。
   - 文件库解决方案重导清理历史重复方案与旧 `solution_files`，避免孤儿行。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（26 项）。
+  - 专栏评论分页中途遇到 1059/请求失败/解析失败时，先把已获取的评论页规范化落库再返回错误，不丢掉已抓到的数据。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（27 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

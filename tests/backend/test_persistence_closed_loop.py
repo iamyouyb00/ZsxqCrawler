@@ -940,3 +940,63 @@ class FavoritesFetchRateLimitedTest(unittest.TestCase):
         note.assert_called_once_with('favorites_fetch')
         self.assertEqual(captured['result']['rate_limited'], 1)
         self.assertEqual(captured['result']['errors'], 0)
+
+
+class ColumnsCommentsPartialPersistTest(unittest.TestCase):
+    def test_fetched_pages_saved_before_later_1059(self):
+        import asyncio
+        from unittest import mock
+        from fastapi import HTTPException
+        import backend.columns_routes as columns_routes
+
+        page_comments = [{
+            'comment_id': 100 + i,
+            'owner': {'user_id': 1, 'name': 'a'},
+            'text': f'c{i}',
+            'create_time': '2026-12-15T10:00:00.000+0800',
+        } for i in range(30)]
+
+        class PageResp:
+            status_code = 200
+            text = ''
+
+            def json(self):
+                return {'succeeded': True, 'resp_data': {'comments': page_comments}}
+
+        class LimitResp:
+            status_code = 200
+            text = ''
+
+            def json(self):
+                return {'succeeded': False, 'code': 1059, 'resp_data': {'code': 1059}}
+
+        class FakeDB:
+            def __init__(self):
+                self.saved = None
+                self.closed = False
+
+            def import_comments(self, topic_id, comments):
+                self.saved = (topic_id, comments)
+                return len(comments)
+
+            def close(self):
+                self.closed = True
+
+        fake_db = FakeDB()
+        with mock.patch.object(columns_routes, 'get_cookie_for_group', return_value='name=value; token=0123456789abcdef'), \
+                mock.patch.object(columns_routes, 'build_stealth_headers', return_value={}), \
+                mock.patch.object(
+                    columns_routes, 'async_requests_get',
+                    new=mock.AsyncMock(side_effect=[PageResp(), LimitResp()]),
+                ), \
+                mock.patch.object(columns_routes, 'get_columns_db', return_value=fake_db), \
+                mock.patch.object(columns_routes, '_note_rate_limit') as note, \
+                mock.patch.object(columns_routes.rate_limit_guard, 'wait_seconds', return_value=30), \
+                mock.patch.object(columns_routes.asyncio, 'sleep', new=mock.AsyncMock()):
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(columns_routes.get_column_topic_full_comments('1', '2'))
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertTrue(fake_db.closed)
+        self.assertEqual(fake_db.saved[0], 2)
+        self.assertEqual(len(fake_db.saved[1]), 30)
+        note.assert_called_once_with('columns_comments')

@@ -1163,6 +1163,22 @@ def _iter_topic_files(topic_detail: Dict[str, Any]) -> List[Dict[str, Any]]:
     return files
 
 
+def _persist_columns_comments(group_id: str, topic_id: str, comments: List[Dict[str, Any]]) -> int:
+    """把已规范化评论树写入专栏库；关闭连接由 finally 保证。"""
+    db = None
+    try:
+        db = get_columns_db(group_id)
+        saved = db.import_comments(int(topic_id), comments)
+        log_info(f"Saved {saved} comments to database for topic {topic_id}")
+        return saved
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+
 def _count_comment_tree(comments: List[Dict[str, Any]]) -> int:
     """统计评论树节点总数（含任意深度回复）。"""
     total = 0
@@ -1189,6 +1205,20 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         comments_base_url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments?sort=asc&count=30&with_sticky=true"
         all_comments: List[Dict[str, Any]] = []
         begin_time: Optional[str] = None
+
+        def _save_partial_comments() -> None:
+            if not all_comments:
+                return
+            try:
+                saved = _persist_columns_comments(
+                    group_id, topic_id, _normalize_comment_tree(all_comments)
+                )
+                log_warning(
+                    f"评论分页中途失败，已先保存已获取的 {len(all_comments)} 条（写入 {saved} 条）：topic={topic_id}"
+                )
+            except Exception as save_exc:
+                log_error(f"Failed to save partial comments for topic {topic_id}: {save_exc}")
+
         for page in range(50):
             comments_url = comments_base_url
             if begin_time:
@@ -1197,6 +1227,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
             try:
                 resp = await async_requests_get(comments_url, headers=headers, timeout=30)
             except Exception as req_exc:
+                _save_partial_comments()
                 raise HTTPException(
                     status_code=502,
                     detail=f"获取完整评论失败（第 {page + 1} 页，已获取 {len(all_comments)} 条）: {req_exc}",
@@ -1204,6 +1235,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
 
             if resp.status_code != 200:
                 log_error(f"Failed to fetch comments: HTTP {resp.status_code}, response={resp.text[:500] if resp.text else 'empty'}")
+                _save_partial_comments()
                 raise HTTPException(
                     status_code=resp.status_code,
                     detail=f"Failed to fetch comments: HTTP {resp.status_code}（第 {page + 1} 页，已获取 {len(all_comments)} 条）",
@@ -1213,6 +1245,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
                 data = resp.json()
             except Exception as json_exc:
                 log_error(f"Failed to parse comments JSON: {json_exc}")
+                _save_partial_comments()
                 raise HTTPException(
                     status_code=502,
                     detail=f"解析评论响应失败（第 {page + 1} 页，已获取 {len(all_comments)} 条）",
@@ -1227,6 +1260,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
                 if normalize_error_code(error_code) == 1059:
                     _note_rate_limit("columns_comments")
                     remaining = int(rate_limit_guard.wait_seconds())
+                    _save_partial_comments()
                     raise HTTPException(
                         status_code=429,
                         detail=(
@@ -1234,6 +1268,7 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
                             f"（第 {page + 1} 页，已获取 {len(all_comments)} 条）"
                         ),
                     )
+                _save_partial_comments()
                 raise HTTPException(status_code=400, detail=f"API error: {error_msg or 'Request failed'} (code: {error_code})")
 
             rate_limit_guard.mark_success()
@@ -1260,20 +1295,11 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         processed_comments = _normalize_comment_tree(comments)
 
         # 持久化评论到数据库：写入失败必须报错，不能前端拿到评论却本地没存却返回成功
-        db = None
         try:
-            db = get_columns_db(group_id)
-            saved_count = db.import_comments(int(topic_id), processed_comments)
-            log_info(f"Saved {saved_count} comments to database for topic {topic_id}")
+            _persist_columns_comments(group_id, topic_id, processed_comments)
         except Exception as e:
             log_error(f"Failed to save comments to database: {e}")
             raise HTTPException(status_code=500, detail=f"评论已获取但写入数据库失败: {e}")
-        finally:
-            if db is not None:
-                try:
-                    db.close()
-                except Exception:
-                    pass
 
         # 计算总评论数（包括任意深度的嵌套回复）
         total_count = _count_comment_tree(processed_comments)
