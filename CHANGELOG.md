@@ -55,7 +55,10 @@
   - 首次请求前置冷却检查：爬虫评论/话题列表与文件下载器文件列表/下载链接在每次请求前调用 `should_defer(via_user=...)`；后台任务默认等待冷却，用户手动动作（话题刷新/补评论/单文件下载）传 `via_user=True`，命中 1059 登记全局冷却后立即 `RateLimitExceeded` 返回，不再趁冷却期反复重试；手动补评论返回 `rate_limited` 与剩余秒数，单文件下载任务明确提示限流。
   - 下载/专栏停止不再误计失败：文件下载器新增 `FileDownloadStopped` 专用异常，批量下载遇到停止不再把文件写成 `failed` 或累计 `files_failed`；专栏任务新增 `ColumnTaskStopped`，文件/列表/详情/目录任一步被停止都统一收尾为 `cancelled`，`update_crawl_log(status='cancelled')` 写入 `end_time`，不记录「采集完成」、不触发图片回填、仍关闭数据库。
   - 测试临时目录统一迁移：新增 `tests/tmp_utils.py` 的 `temporary_directory()`，9 个后端测试文件共 30 处直接使用系统 TEMP 改为走 `ZSXQ_TEST_TMP` → 会话根目录 → 仓库 `.pytest_tmp/base`（conftest 也把仓库目录提前到系统 TEMP 之前），避免受限环境写入系统临时目录。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（53 项）。
+  - 手动评论翻页中途命中 1059 不再丢弃已抓页：新增 `CommentFetchRateLimited`（继承 `RateLimitExceeded`，携带 `partial_comments` 与 `remaining_seconds`）；`refresh_topic` / `fetch_more_comments` / `fetch_single_topic` 先以 SAVEPOINT 落库前几页并写评论待办，写入失败回滚保存点后单独兜底写待办，返回真实保存条数、失败原因与剩余等待秒数（不再虚报已保存或待办已记）；后台 `via_user=False` 路径不变。
+  - 轻量同步字段缺失不再覆盖旧值：`sync_existing_topic` 改为按 payload 字段存在且非 `None` 动态拼接 UPDATE，缺失字段保留库内旧值，显式 `0` / `False` 正常清零或取消标记（含 `comments_count` 缺失时 `comments_grew` 仍正确）。
+  - 精华主题采集失败统计修正：每页失败只计一次 `errors` / `failed_pages`，非 1059 业务失败不再双计；请求异常重试耗尽明确记「连续 5 次请求异常」不再误报风控；1059 重试耗尽等待 4 次后停止且只计一次，重试中途成功不再误记失败页；非 JSON 对象响应按单次业务失败处理并停止翻页。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（66 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

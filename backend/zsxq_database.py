@@ -699,12 +699,11 @@ class ZSXQDatabase:
             return False
 
     def sync_existing_topic(self, topic_data: Dict[str, Any]) -> Dict[str, Any]:
-        """已入库话题的轻量同步：只刷新评论计数与图片元数据。
+        """已入库话题的轻量同步：只刷新统计与图片元数据，不覆盖正文与点赞明细。
 
-        已入库话题不再重写正文/点赞等字段（同 id 直接跳过），只做三件事：
-        - 把 payload 里的 comments_count 落库，作为“评论是否增长”的判据；
-        - 导入 payload 内嵌的 show_comments（同一份响应里就有，零额外请求）；
-        - 按 payload 的图片列表 upsert，保证新增图片与过期签名链接跟随话题同步。
+        - 仅当 payload 明确包含某字段（且值不为 None）时才更新该字段，缺失不覆盖旧值；
+        - 显式 0 / False 属于有效更新，用于清零或取消标记；
+        - 导入 payload 内嵌的 show_comments 与图片、标签元数据。
 
         返回 {'found', 'comments_before', 'comments_after', 'comments_grew'}；
         found=False 表示话题行已不存在（并发删除），调用方应回退到完整导入。
@@ -725,7 +724,10 @@ class ZSXQDatabase:
             return result
 
         before = int(row[0] or 0)
-        after = int(topic_data.get('comments_count') or 0)
+        has_comments_count = (
+            'comments_count' in topic_data and topic_data.get('comments_count') is not None
+        )
+        after = int(topic_data.get('comments_count') or 0) if has_comments_count else before
         result.update({
             'found': True,
             'comments_before': before,
@@ -733,12 +735,34 @@ class ZSXQDatabase:
             'comments_grew': after > before,
         })
 
-        # 轻量同步补齐统计与状态字段（旧版只更新 comments_count，点赞/阅读/digested/sticky
-        # 与标题变化永远看不到）；正文与点赞明细仍保留历史版本，不覆盖。
+        # 按字段存在性动态拼接 UPDATE：缺失字段保留库内旧值，显式 0/False 正常更新。
+        updates: List[str] = ['imported_at = CURRENT_TIMESTAMP']
+        params: List[Any] = []
+        if has_comments_count:
+            updates.append('comments_count = ?')
+            params.append(after)
+        for key in (
+            'likes_count', 'tourist_likes_count', 'rewards_count',
+            'reading_count', 'readers_count',
+        ):
+            if key in topic_data and topic_data.get(key) is not None:
+                updates.append(f'{key} = ?')
+                params.append(topic_data.get(key))
+        for key in ('digested', 'sticky'):
+            if key in topic_data and topic_data.get(key) is not None:
+                updates.append(f'{key} = ?')
+                params.append(bool(topic_data.get(key)))
+
         title = topic_data.get('title')
-        tourist_likes = topic_data.get('tourist_likes_count')
-        rewards = topic_data.get('rewards_count')
+        if 'title' in topic_data:
+            updates.append("title = COALESCE(NULLIF(?, ''), title)")
+            params.append(title if isinstance(title, str) else '')
+
         annotation = topic_data.get('annotation')
+        if isinstance(annotation, str):
+            updates.append('annotation = ?')
+            params.append(annotation)
+
         user_specific = topic_data.get('user_specific')
         user_liked = None
         user_subscribed = None
@@ -747,33 +771,17 @@ class ZSXQDatabase:
                 user_liked = bool(user_specific.get('liked'))
             if 'subscribed' in user_specific:
                 user_subscribed = bool(user_specific.get('subscribed'))
+        if user_liked is not None:
+            updates.append('user_liked = ?')
+            params.append(1 if user_liked else 0)
+        if user_subscribed is not None:
+            updates.append('user_subscribed = ?')
+            params.append(1 if user_subscribed else 0)
+
+        params.append(topic_id)
         self.cursor.execute(
-            '''UPDATE topics
-               SET comments_count = ?, likes_count = ?,
-                   tourist_likes_count = COALESCE(?, tourist_likes_count),
-                   rewards_count = COALESCE(?, rewards_count),
-                   reading_count = ?, readers_count = ?, digested = ?, sticky = ?,
-                   title = COALESCE(NULLIF(?, ''), title),
-                   annotation = COALESCE(?, annotation),
-                   user_liked = COALESCE(?, user_liked),
-                   user_subscribed = COALESCE(?, user_subscribed),
-                   imported_at = CURRENT_TIMESTAMP
-               WHERE topic_id = ?''',
-            (
-                after,
-                topic_data.get('likes_count', 0),
-                tourist_likes,
-                rewards,
-                topic_data.get('reading_count', 0),
-                topic_data.get('readers_count', 0),
-                bool(topic_data.get('digested', False)),
-                bool(topic_data.get('sticky', False)),
-                title or '',
-                annotation if isinstance(annotation, str) else None,
-                user_liked,
-                user_subscribed,
-                topic_id,
-            ),
+            f"UPDATE topics SET {', '.join(updates)} WHERE topic_id = ?",
+            params,
         )
         show_comments = topic_data.get('show_comments')
         if show_comments:

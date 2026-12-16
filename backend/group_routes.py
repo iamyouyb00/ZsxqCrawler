@@ -298,6 +298,7 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                         url += f"&end_time={requests.utils.quote(end_time, safe='')}"
 
                     payload = None
+                    last_failure = None
                     for attempt in range(max_page_retries):
                         if is_task_stopped(task_id):
                             add_task_log(task_id, "🛑 任务已被用户停止")
@@ -312,55 +313,73 @@ def fetch_group_digests(group_id: str, request: DigestFetchRequest):
                                 f"第 {attempt + 1}/{max_page_retries} 次）: {exc}",
                             )
                             payload = None
-                        else:
-                            if payload.get("succeeded"):
-                                rate_limit_guard.mark_success()
-                                break
-                            code = payload.get("code")
-                            detail_text = payload.get("info") or payload.get("error") or "未知错误"
-                            if code != 1059:
-                                add_task_log(
-                                    task_id,
-                                    f"⚠️ 获取精华主题失败（code={code}）: {detail_text}",
-                                )
-                                total_errors += 1
-                                break
-                            # 登记账号级冷却，让其它后台路径（探测/图片/收藏）同步让路
-                            _note_rate_limit("digest_fetch")
+                            last_failure = "exception"
+                            if attempt < max_page_retries - 1:
+                                if not _interruptible_sleep(task_id, 15 + attempt * 15):
+                                    add_task_log(task_id, "🛑 精华主题采集已停止")
+                                    return
+                                continue
+                            break
+
+                        if not isinstance(payload, dict):
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 第 {pages + 1} 页响应格式异常（非 JSON 对象），停止翻页",
+                            )
+                            payload = None
+                            last_failure = "api"
+                            break
+
+                        if payload.get("succeeded"):
+                            rate_limit_guard.mark_success()
+                            last_failure = None
+                            break
+
+                        code = payload.get("code")
+                        detail_text = payload.get("info") or payload.get("error") or "未知错误"
+                        if normalize_error_code(code) != 1059:
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 获取精华主题失败（code={code}）: {detail_text}",
+                            )
+                            last_failure = "api"
+                            break
+
+                        # 登记账号级冷却，让其它后台路径（探测/图片/收藏）同步让路
+                        _note_rate_limit("digest_fetch")
+                        last_failure = "rate_limited"
+                        if attempt < max_page_retries - 1:
                             add_task_log(
                                 task_id,
                                 f"⚠️ 平台风控拦截（code 1059），"
                                 f"等待冷却结束后重试（第 {attempt + 1}/{max_page_retries} 次）",
                             )
-                            if attempt < max_page_retries - 1:
-                                if not rate_limit_guard.sleep_until_ready(
-                                    should_stop=lambda: is_task_stopped(task_id)
-                                ):
-                                    add_task_log(task_id, "🛑 精华主题采集已停止")
-                                    return
-                            continue
-                        if attempt < max_page_retries - 1:
-                            if not _interruptible_sleep(task_id, 15 + attempt * 15):
+                            if not rate_limit_guard.sleep_until_ready(
+                                should_stop=lambda: is_task_stopped(task_id)
+                            ):
                                 add_task_log(task_id, "🛑 精华主题采集已停止")
                                 return
-                    else:
+                            continue
                         add_task_log(
                             task_id,
-                            f"⚠️ 第 {pages + 1} 页连续 {max_page_retries} 次被风控拦截，停止翻页",
+                            f"⚠️ 平台风控拦截（code 1059），重试次数耗尽"
+                            f"（第 {attempt + 1}/{max_page_retries} 次）",
                         )
-                        total_errors += 1
-                        failed_pages += 1
                         break
 
-                    if not payload:
-                        if pages == 0:
-                            total_errors += 1
-                            failed_pages += 1
-                        break
-                    if not payload.get("succeeded"):
-                        # 非 1059 的业务失败：已记录日志，结束本轮；计入失败页
+                    if last_failure is not None:
                         total_errors += 1
                         failed_pages += 1
+                        if last_failure == "rate_limited":
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 第 {pages + 1} 页连续 {max_page_retries} 次被风控拦截，停止翻页",
+                            )
+                        elif last_failure == "exception":
+                            add_task_log(
+                                task_id,
+                                f"⚠️ 第 {pages + 1} 页连续 {max_page_retries} 次请求异常，停止翻页",
+                            )
                         break
 
                     topics = (payload.get("resp_data") or {}).get("topics") or []

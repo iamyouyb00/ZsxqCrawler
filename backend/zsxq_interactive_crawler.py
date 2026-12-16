@@ -48,6 +48,20 @@ except ImportError:
         tomllib = None
 
 
+class CommentFetchRateLimited(rate_limit_guard.RateLimitExceeded):
+    """手动评论翻页中途命中 1059 时携带已抓到的前几页评论。"""
+
+    def __init__(
+        self,
+        source: str = "",
+        message: str = "平台限流（1059），请稍后重试",
+        remaining_seconds: Optional[float] = None,
+        partial_comments: Optional[List[Dict[str, Any]]] = None,
+    ):
+        self.partial_comments = list(partial_comments or [])
+        super().__init__(source, message, remaining_seconds)
+
+
 class ZSXQInteractiveCrawler:
     """知识星球交互式数据采集器"""
     
@@ -516,7 +530,16 @@ class ZSXQInteractiveCrawler:
             self.log(f"   📄 获取第 {page} 页评论...")
 
             # 获取当前页评论
-            data = self.fetch_comments_safe(topic_id, begin_time, count=30, via_user=via_user)
+            try:
+                data = self.fetch_comments_safe(topic_id, begin_time, count=30, via_user=via_user)
+            except rate_limit_guard.RateLimitExceeded as exc:
+                # 手动翻页命中 1059：立即失败，但把已抓到的前几页随异常带出，由调用方先落库再记待办
+                raise CommentFetchRateLimited(
+                    source=exc.source,
+                    message=str(exc),
+                    remaining_seconds=exc.remaining_seconds,
+                    partial_comments=all_comments,
+                ) from exc
             if not data:
                 self.log(f"   ❌ 第 {page} 页获取失败，评论未抓全，稍后重试")
                 complete = False

@@ -129,6 +129,73 @@ class CommentPendingTest(unittest.TestCase):
         )
         self.assertEqual(self.db.cursor.fetchone(), (7, 3, '精选批注', 1, 1))
 
+    def test_light_sync_preserves_all_stats_when_fields_absent(self):
+        self.db.import_topic_data(
+            _topic(
+                comments_count=5,
+                likes_count=9,
+                reading_count=77,
+                readers_count=6,
+                digested=True,
+                sticky=True,
+            ),
+            atomic=True,
+        )
+        self.db.cursor.execute(
+            'UPDATE topics SET tourist_likes_count = 4, rewards_count = 2 WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.db.conn.commit()
+
+        result = self.db.sync_existing_topic({'topic_id': TOPIC_ID})
+        self.db.conn.commit()
+        self.assertTrue(result['found'])
+        self.assertFalse(result['comments_grew'])
+        self.assertEqual(result['comments_before'], 5)
+        self.assertEqual(result['comments_after'], 5)
+        self.db.cursor.execute(
+            'SELECT comments_count, likes_count, tourist_likes_count, rewards_count, '
+            'reading_count, readers_count, digested, sticky FROM topics WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.assertEqual(
+            self.db.cursor.fetchone(),
+            (5, 9, 4, 2, 77, 6, 1, 1),
+        )
+
+    def test_light_sync_explicit_zero_and_false_clear_values(self):
+        self.db.import_topic_data(
+            _topic(
+                comments_count=5,
+                likes_count=9,
+                reading_count=77,
+                readers_count=6,
+                digested=True,
+                sticky=True,
+            ),
+            atomic=True,
+        )
+        self.db.conn.commit()
+
+        result = self.db.sync_existing_topic({
+            'topic_id': TOPIC_ID,
+            'comments_count': 0,
+            'likes_count': 0,
+            'reading_count': 0,
+            'readers_count': 0,
+            'digested': False,
+            'sticky': False,
+        })
+        self.db.conn.commit()
+        self.assertTrue(result['found'])
+        self.assertEqual(result['comments_after'], 0)
+        self.db.cursor.execute(
+            'SELECT comments_count, likes_count, reading_count, readers_count, digested, sticky '
+            'FROM topics WHERE topic_id = ?',
+            (TOPIC_ID,),
+        )
+        self.assertEqual(self.db.cursor.fetchone(), (0, 0, 0, 0, 0, 0))
+
     def test_show_comments_imports_nested_replies(self):
         comments = [{
             'comment_id': 1001,
@@ -244,6 +311,37 @@ class CommentRetryLoopTest(unittest.TestCase):
         self.assertEqual(stats['new_topics'], 1)
         self.assertEqual(stats['comment_errors'], 1)
         self.assertIsNotNone(self.crawler.db.get_comment_fetch_pending(TOPIC_ID + 1))
+
+    def test_rate_limit_exception_carries_previously_fetched_pages(self):
+        from backend import rate_limit_guard
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        calls = []
+
+        def fake_fetch(topic_id, begin_time=None, count=30, via_user=False):
+            calls.append((begin_time, via_user))
+            if len(calls) == 1:
+                return {'resp_data': {'comments': [
+                    {
+                        'comment_id': i + 1,
+                        'owner': {'user_id': 1, 'name': 'a'},
+                        'text': f'c{i + 1}',
+                        'create_time': '2026-11-01T11:00:00.000+0800',
+                    }
+                    for i in range(30)
+                ]}}
+            raise rate_limit_guard.RateLimitExceeded(
+                'crawler_comments', '平台限流（1059）', remaining_seconds=45
+            )
+
+        self.crawler.fetch_comments_safe = fake_fetch
+        self.crawler.smart_delay = lambda *a, **k: None
+        with self.assertRaises(CommentFetchRateLimited) as ctx:
+            self.crawler.fetch_all_comments_with_status(TOPIC_ID, 50, via_user=True)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(call[1] for call in calls))
+        self.assertEqual(len(ctx.exception.partial_comments), 30)
+        self.assertEqual(ctx.exception.remaining_seconds, 45)
 
 
 class FileDatabaseQuestionAnswerTest(unittest.TestCase):
@@ -1562,6 +1660,165 @@ class DigestFetchRateLimitWaitTest(unittest.TestCase):
         self.assertEqual(getter.call_count, 2)
         self.assertEqual(len(completed), 1)
 
+    def _run_digest_case(self, get_side_effect):
+        from unittest import mock
+        from backend import group_routes
+
+        logs = []
+        completed = []
+        updates = []
+
+        class FakeCrawler:
+            def __init__(self, *_a, **_k):
+                self.stop_check_func = None
+
+            def set_custom_intervals(self, **_k):
+                pass
+
+            def get_stealth_headers(self):
+                return {}
+
+            def store_batch_data(self, *_a, **_k):
+                return {
+                    "new_topics": 1, "updated_topics": 0, "skipped_topics": 0,
+                    "errors": 0, "comment_errors": 0,
+                }
+
+            def smart_delay(self):
+                pass
+
+        class FakePathManager:
+            def get_topics_db_path(self, _gid):
+                return "unused_topics.db"
+
+        with mock.patch.object(group_routes, "create_task", return_value="t-dig"), \
+             mock.patch.object(group_routes, "update_task",
+                               side_effect=lambda *a, **k: updates.append(a)), \
+             mock.patch.object(group_routes, "add_task_log",
+                               side_effect=lambda _tid, msg: logs.append(msg)), \
+             mock.patch.object(group_routes, "is_task_stopped", return_value=False), \
+             mock.patch.object(group_routes, "get_cookie_for_group", return_value="cookie"), \
+             mock.patch.object(group_routes, "get_db_path_manager",
+                               return_value=FakePathManager()), \
+             mock.patch.object(group_routes, "ZSXQInteractiveCrawler", FakeCrawler), \
+             mock.patch.object(group_routes, "trigger_crawl_image_backfill"), \
+             mock.patch.object(group_routes, "_note_rate_limit") as note, \
+             mock.patch.object(group_routes, "complete_crawl_task",
+                               side_effect=lambda *a, **k: completed.append(a)), \
+             mock.patch.object(group_routes.rate_limit_guard, "should_defer", return_value=False), \
+             mock.patch.object(group_routes.rate_limit_guard, "sleep_until_ready",
+                               return_value=True) as waiter, \
+             mock.patch.object(group_routes, "_interruptible_sleep", return_value=True), \
+             mock.patch.object(group_routes.requests, "get",
+                               side_effect=get_side_effect) as getter, \
+             mock.patch.object(group_routes.asyncio, "to_thread",
+                               new=lambda fn, *a, **k: (fn(*a, **k), True)[1]), \
+             mock.patch.object(group_routes, "_spawn_background_task",
+                               side_effect=lambda coro, **_k: True):
+            group_routes.fetch_group_digests("123", group_routes.DigestFetchRequest())
+        return {
+            "logs": logs,
+            "completed": completed,
+            "updates": updates,
+            "getter": getter,
+            "waiter": waiter,
+            "note": note,
+        }
+
+    def test_non_1059_failure_counts_once(self):
+        from unittest import mock
+
+        def fake_get(*_a, **_k):
+            return mock.Mock(json=lambda: {
+                "succeeded": False, "code": 400, "error": "bad request"
+            })
+
+        result = self._run_digest_case(fake_get)
+        self.assertEqual(len(result["completed"]), 1)
+        _task_id, _group_id, message, stats = result["completed"][0]
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["failed_pages"], 1)
+        self.assertEqual(result["getter"].call_count, 1)
+        self.assertEqual(
+            sum("获取精华主题失败" in line for line in result["logs"]), 1
+        )
+        self.assertIn("失败页 1", message)
+        self.assertIn("异常 1 条", message)
+        self.assertNotIn("异常 2 条", message)
+
+    def test_request_exception_exhaustion_reports_exception_not_rate_limit(self):
+        def fake_get(*_a, **_k):
+            raise RuntimeError("network down")
+
+        result = self._run_digest_case(fake_get)
+        self.assertEqual(result["getter"].call_count, 5)
+        _task_id, _group_id, _message, stats = result["completed"][0]
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["failed_pages"], 1)
+        joined = "\n".join(result["logs"])
+        self.assertIn("连续 5 次请求异常", joined)
+        self.assertNotIn("被风控拦截", joined)
+
+    def test_1059_exhaustion_counts_once_and_waits_four_times(self):
+        from unittest import mock
+
+        def fake_get(*_a, **_k):
+            return mock.Mock(json=lambda: {
+                "succeeded": False, "code": 1059, "info": "rate limited"
+            })
+
+        result = self._run_digest_case(fake_get)
+        self.assertEqual(result["getter"].call_count, 5)
+        self.assertEqual(result["note"].call_count, 5)
+        self.assertEqual(result["waiter"].call_count, 4)
+        _task_id, _group_id, _message, stats = result["completed"][0]
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["failed_pages"], 1)
+        joined = "\n".join(result["logs"])
+        self.assertIn("连续 5 次被风控拦截", joined)
+
+    def test_non_dict_response_counted_as_single_api_failure(self):
+        from unittest import mock
+
+        def fake_get(*_a, **_k):
+            return mock.Mock(json=lambda: [])
+
+        result = self._run_digest_case(fake_get)
+        self.assertEqual(result["getter"].call_count, 1)
+        _task_id, _group_id, _message, stats = result["completed"][0]
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["failed_pages"], 1)
+        self.assertTrue(any("响应格式异常" in line for line in result["logs"]))
+
+    def test_rate_limit_retry_success_not_counted_as_failure(self):
+        from unittest import mock
+
+        responses = [
+            mock.Mock(json=lambda: {
+                "succeeded": False, "code": 1059, "info": "rate limited"
+            }),
+            mock.Mock(json=lambda: {
+                "succeeded": True,
+                "resp_data": {
+                    "topics": [{
+                        "topic_id": 1,
+                        "create_time": "2026-01-01T00:00:00",
+                    }]
+                },
+            }),
+        ]
+
+        def fake_get(*_a, **_k):
+            return responses.pop(0)
+
+        result = self._run_digest_case(fake_get)
+        self.assertEqual(result["getter"].call_count, 2)
+        self.assertEqual(result["waiter"].call_count, 1)
+        _task_id, _group_id, message, stats = result["completed"][0]
+        self.assertEqual(stats["errors"], 0)
+        self.assertEqual(stats["failed_pages"], 0)
+        self.assertNotIn("失败页", message)
+
 
 class RateLimitSleepOrderTest(unittest.TestCase):
     def test_sleep_checks_stop_before_zero_remaining(self):
@@ -1613,6 +1870,227 @@ class ManualCommentRateLimitResultTest(unittest.TestCase):
         self.assertTrue(result['rate_limited'])
         self.assertIn('42', result['message'])
         self.assertEqual(fake.db.pending, [(123, 20)])
+
+
+class ManualCommentPartialPersistTest(unittest.TestCase):
+    @staticmethod
+    def _partial_comments():
+        return [
+            {
+                'comment_id': i + 1,
+                'owner': {'user_id': 2, 'name': '甲'},
+                'text': f'c{i + 1}',
+                'create_time': '2026-11-01T11:00:00.000+0800',
+            }
+            for i in range(3)
+        ]
+
+    @staticmethod
+    def _fakes(fail_import=False, fail_pending=False):
+        import backend.topic_routes as topic_routes
+
+        class FakeConn:
+            def __init__(self):
+                self.commits = 0
+                self.rollbacks = 0
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                self.rollbacks += 1
+
+        class FakeCursor:
+            def execute(self, *_a, **_k):
+                pass
+
+            def fetchone(self):
+                return None
+
+        class FakeDB:
+            def __init__(self):
+                self.conn = FakeConn()
+                self.cursor = FakeCursor()
+                self.imported = []
+                self.pending = []
+                self.fail_import = fail_import
+                self.fail_pending = fail_pending
+
+            def get_topic_detail(self, _tid):
+                return {'comments_count': 50}
+
+            def import_topic_data(self, _topic, atomic=False):
+                return True
+
+            def import_additional_comments(self, tid, comments):
+                if self.fail_import:
+                    raise RuntimeError('db locked')
+                self.imported.append((tid, comments))
+
+            def mark_comment_fetch_pending(self, tid, target):
+                if self.fail_pending:
+                    raise RuntimeError('pending locked')
+                self.pending.append((tid, target))
+
+            def clear_comment_fetch_pending(self, _tid):
+                pass
+
+        class FakeCrawler:
+            def __init__(self):
+                self.db = FakeDB()
+
+            def get_stealth_headers(self):
+                return {}
+
+        return topic_routes, FakeCrawler
+
+    def test_fetch_more_comments_persists_partial_comments(self):
+        from unittest import mock
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        partial = self._partial_comments()
+        topic_routes, FakeCrawlerCls = self._fakes()
+        fake = FakeCrawlerCls()
+
+        def raise_limit(_tid, _count, via_user=False):
+            fake.via_user = via_user
+            raise CommentFetchRateLimited('crawler_comments', '平台限流（1059）', 45, partial)
+
+        fake.fetch_all_comments_with_status = raise_limit
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake):
+            result = topic_routes.fetch_more_comments('123', '456')
+        self.assertTrue(fake.via_user)
+        self.assertFalse(result['success'])
+        self.assertTrue(result['rate_limited'])
+        self.assertEqual(result['comments_fetched'], 3)
+        self.assertIn('已先保存 3 条', result['message'])
+        self.assertIn('45', result['message'])
+        self.assertEqual(fake.db.imported, [(123, partial)])
+        self.assertEqual(fake.db.pending, [(123, 50)])
+
+    def test_refresh_topic_persists_partial_comments(self):
+        import asyncio
+        from unittest import mock
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        partial = self._partial_comments()
+        topic_routes, FakeCrawlerCls = self._fakes()
+        fake = FakeCrawlerCls()
+
+        def raise_limit(_tid, _count, via_user=False):
+            self.assertTrue(via_user)
+            raise CommentFetchRateLimited('crawler_comments', '平台限流（1059）', 45, partial)
+
+        fake.fetch_all_comments_with_status = raise_limit
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {
+                    'succeeded': True,
+                    'resp_data': {
+                        'topic': {'topic_id': 123, 'comments_count': 50, 'likes_count': 1}
+                    },
+                }
+
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake), \
+                mock.patch.object(topic_routes, 'async_requests_get',
+                                  new=mock.AsyncMock(return_value=FakeResponse())):
+            result = asyncio.run(topic_routes.refresh_topic('123', '456'))
+        self.assertTrue(result['success'])
+        self.assertFalse(result['comments_complete'])
+        self.assertTrue(result['comments_rate_limited'])
+        self.assertEqual(result['comments_fetched'], 3)
+        self.assertIn('已先保存 3 条', result['message'])
+        self.assertEqual(fake.db.imported, [(123, partial)])
+        self.assertEqual(fake.db.pending, [(123, 50)])
+
+    def test_fetch_single_topic_persists_partial_comments(self):
+        import asyncio
+        from unittest import mock
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        partial = self._partial_comments()
+        topic_routes, FakeCrawlerCls = self._fakes()
+        fake = FakeCrawlerCls()
+
+        def raise_limit(_tid, _count, via_user=False):
+            self.assertTrue(via_user)
+            raise CommentFetchRateLimited('crawler_comments', '平台限流（1059）', 45, partial)
+
+        fake.fetch_all_comments_with_status = raise_limit
+
+        class FakeResponse:
+            status_code = 200
+
+            def json(self):
+                return {
+                    'succeeded': True,
+                    'resp_data': {
+                        'topic': {
+                            'topic_id': 123,
+                            'comments_count': 50,
+                            'likes_count': 1,
+                            'group': {'group_id': 456},
+                        }
+                    },
+                }
+
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake), \
+                mock.patch.object(topic_routes, 'async_requests_get',
+                                  new=mock.AsyncMock(return_value=FakeResponse())):
+            result = asyncio.run(topic_routes.fetch_single_topic('456', '123'))
+        self.assertTrue(result['success'])
+        self.assertFalse(result['comments_complete'])
+        self.assertTrue(result['comments_rate_limited'])
+        self.assertEqual(result['comments_fetched'], 3)
+        self.assertIn('已先保存 3 条', result['message'])
+        self.assertIn('45', result['message'])
+        self.assertEqual(fake.db.imported, [(123, partial)])
+        self.assertEqual(fake.db.pending, [(123, 50)])
+
+    def test_partial_comment_save_failure_still_marks_pending(self):
+        from unittest import mock
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        partial = self._partial_comments()
+        topic_routes, FakeCrawlerCls = self._fakes(fail_import=True)
+        fake = FakeCrawlerCls()
+
+        def raise_limit(_tid, _count, via_user=False):
+            raise CommentFetchRateLimited('crawler_comments', '平台限流（1059）', 45, partial)
+
+        fake.fetch_all_comments_with_status = raise_limit
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake):
+            result = topic_routes.fetch_more_comments('123', '456')
+        self.assertFalse(result['success'])
+        self.assertEqual(result['comments_fetched'], 0)
+        self.assertIn('落库失败', result['message'])
+        self.assertIn('已记待办', result['message'])
+        self.assertEqual(fake.db.imported, [])
+        self.assertEqual(fake.db.pending, [(123, 50)])
+
+    def test_partial_comment_pending_failure_not_reported_as_saved(self):
+        from unittest import mock
+        from backend.zsxq_interactive_crawler import CommentFetchRateLimited
+
+        partial = self._partial_comments()
+        topic_routes, FakeCrawlerCls = self._fakes(
+            fail_import=True, fail_pending=True
+        )
+        fake = FakeCrawlerCls()
+
+        def raise_limit(_tid, _count, via_user=False):
+            raise CommentFetchRateLimited('crawler_comments', '平台限流（1059）', 45, partial)
+
+        fake.fetch_all_comments_with_status = raise_limit
+        with mock.patch.object(topic_routes, 'get_crawler_for_group', return_value=fake):
+            result = topic_routes.fetch_more_comments('123', '456')
+        self.assertFalse(result['success'])
+        self.assertEqual(result['comments_fetched'], 0)
+        self.assertIn('待办写入失败', result['message'])
+        self.assertNotIn('已记待办', result['message'])
 
 
 class ColumnTaskCancelledTest(unittest.TestCase):

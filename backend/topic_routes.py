@@ -704,6 +704,74 @@ def download_topics_pdf(task_id: str):
     )
 
 
+def _persist_partial_comments_and_pending(
+    db: Any, tid_int: int, comments: List[Dict[str, Any]], target_count: int
+) -> tuple:
+    """限流中断时先保存已抓评论并记录待办，返回 (已保存条数, 待办是否写入成功)。
+
+    用 SAVEPOINT 包裹失败回滚，避免误伤连接上其它未提交事务；若部分评论写入失败，
+    再单独尝试写待办，且返回真实保存数量，不能虚报。
+    """
+    saved = 0
+    savepoint_started = False
+    try:
+        if hasattr(db, "cursor"):
+            db.cursor.execute("SAVEPOINT topic_comments_partial")
+            savepoint_started = True
+        if comments:
+            db.import_additional_comments(tid_int, comments)
+            saved = len(comments)
+        db.mark_comment_fetch_pending(tid_int, target_count)
+        if savepoint_started:
+            db.cursor.execute("RELEASE SAVEPOINT topic_comments_partial")
+            savepoint_started = False
+        db.conn.commit()
+        return saved, True
+    except Exception as exc:
+        log_warning(f"保存限流前已抓评论失败: topic={tid_int}, error={exc}")
+        if savepoint_started:
+            try:
+                db.cursor.execute("ROLLBACK TO SAVEPOINT topic_comments_partial")
+                db.cursor.execute("RELEASE SAVEPOINT topic_comments_partial")
+            except Exception:
+                pass
+        try:
+            db.mark_comment_fetch_pending(tid_int, target_count)
+            db.conn.commit()
+            return 0, True
+        except Exception as pending_exc:
+            try:
+                db.conn.rollback()
+            except Exception:
+                pass
+            log_warning(f"评论待办写入失败: topic={tid_int}, error={pending_exc}")
+            return 0, False
+
+
+def _persist_rate_limited_comments(
+    db: Any, tid_int: int, target_count: int, exc: Exception
+) -> tuple:
+    partial_comments = list(getattr(exc, "partial_comments", []) or [])
+    saved, pending_saved = _persist_partial_comments_and_pending(
+        db, tid_int, partial_comments, target_count
+    )
+    return partial_comments, saved, pending_saved
+
+
+def _partial_comment_rate_limit_note(
+    partial_comments: List[Dict[str, Any]], saved: int, pending_saved: bool, remaining: int
+) -> str:
+    parts: List[str] = []
+    if partial_comments:
+        if saved:
+            parts.append(f"已先保存 {saved} 条")
+        else:
+            parts.append(f"已获取 {len(partial_comments)} 条但落库失败")
+    parts.append("已记待办" if pending_saved else "待办写入失败")
+    parts.append(f"请约 {remaining} 秒后重试")
+    return "，".join(parts)
+
+
 @router.post("/api/topics/{topic_id}/{group_id}/refresh")
 async def refresh_topic(topic_id: str, group_id: str):
     """实时更新单个话题信息"""
@@ -729,39 +797,46 @@ async def refresh_topic(topic_id: str, group_id: str):
 
                 comments_complete = True
                 comments_rate_limited = False
+                comments_fetched = 0
+                comments_rate_limit_note = ""
                 if topic_data.get('comments_count', 0) > 8:
                     tid_int = int(topic_id)
+                    comments_target = topic_data.get('comments_count', 0) or 0
                     try:
                         additional_comments, complete = crawler.fetch_all_comments_with_status(
-                            tid_int, topic_data.get('comments_count', 0) or 0, via_user=True
+                            tid_int, comments_target, via_user=True
                         )
                         if additional_comments:
                             crawler.db.import_additional_comments(tid_int, additional_comments)
+                            comments_fetched = len(additional_comments)
                         if complete:
                             crawler.db.clear_comment_fetch_pending(tid_int)
                         else:
                             comments_complete = False
                             crawler.db.mark_comment_fetch_pending(
-                                tid_int, topic_data.get('comments_count', 0) or 0
+                                tid_int, comments_target
                             )
                         crawler.db.conn.commit()
                     except rate_limit_guard.RateLimitExceeded as e:
                         comments_complete = False
                         comments_rate_limited = True
-                        try:
-                            crawler.db.mark_comment_fetch_pending(
-                                tid_int, topic_data.get('comments_count', 0) or 0
-                            )
-                            crawler.db.conn.commit()
-                        except Exception:
-                            pass
-                        log_warning(f"刷新话题时补抓评论触发平台限流: {e}")
+                        partial_comments, saved, pending_saved = _persist_rate_limited_comments(
+                            crawler.db, tid_int, comments_target, e
+                        )
+                        comments_fetched = saved
+                        remaining = max(1, math.ceil(float(e.remaining_seconds or 0)))
+                        comments_rate_limit_note = _partial_comment_rate_limit_note(
+                            partial_comments, saved, pending_saved, remaining
+                        )
+                        log_warning(
+                            f"刷新话题时补抓评论触发平台限流: {e}（{comments_rate_limit_note}）"
+                        )
                     except Exception as e:
                         # 评论失败不影响已入库的话题，但必须留下待办并如实告知
                         comments_complete = False
                         try:
                             crawler.db.mark_comment_fetch_pending(
-                                tid_int, topic_data.get('comments_count', 0) or 0
+                                tid_int, comments_target
                             )
                             crawler.db.conn.commit()
                         except Exception:
@@ -771,11 +846,12 @@ async def refresh_topic(topic_id: str, group_id: str):
                 return {
                     "success": True,
                     "message": (
-                        "话题信息已更新（评论抓取触发平台限流，已记待办）"
+                        f"话题信息已更新（评论抓取触发平台限流，{comments_rate_limit_note}）"
                         if comments_rate_limited else "话题信息已更新"
                     ),
                     "comments_complete": comments_complete,
                     "comments_rate_limited": comments_rate_limited,
+                    "comments_fetched": comments_fetched,
                     "updated_data": {
                         "likes_count": topic_data.get('likes_count', 0),
                         "comments_count": topic_data.get('comments_count', 0),
@@ -848,17 +924,26 @@ def fetch_more_comments(topic_id: str, group_id: str):
                 "complete": False
             }
         except rate_limit_guard.RateLimitExceeded as e:
-            try:
-                crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
-                crawler.db.conn.commit()
-            except Exception:
-                pass
+            partial_comments, saved, pending_saved = _persist_rate_limited_comments(
+                crawler.db, tid_int, comments_count, e
+            )
             remaining = max(1, math.ceil(float(e.remaining_seconds or 0)))
+            if partial_comments:
+                saved_note = (
+                    f"已先保存 {saved} 条（共获取 {len(partial_comments)} 条）"
+                    if saved else f"已获取 {len(partial_comments)} 条但落库失败"
+                )
+            else:
+                saved_note = "评论未抓全"
+            pending_note = "已记待办" if pending_saved else "待办写入失败"
             return {
                 "success": False,
                 "rate_limited": True,
-                "message": f"平台限流（1059），评论未抓全，已记待办，请约 {remaining} 秒后重试",
-                "comments_fetched": 0,
+                "message": (
+                    f"平台限流（1059），{saved_note}，{pending_note}，"
+                    f"请约 {remaining} 秒后重试"
+                ),
+                "comments_fetched": saved,
                 "complete": False
             }
         except Exception as e:
@@ -985,6 +1070,7 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
         comments_fetched = 0
         comments_complete = True
         comments_rate_limited = False
+        comments_rate_limit_note = ""
         tid_int = int(topic_id)
         if fetch_comments:
             comments_count = topic.get("comments_count", 0) or 0
@@ -1005,12 +1091,15 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
                 except rate_limit_guard.RateLimitExceeded as e:
                     comments_complete = False
                     comments_rate_limited = True
-                    try:
-                        crawler.db.mark_comment_fetch_pending(tid_int, comments_count)
-                        crawler.db.conn.commit()
-                    except Exception:
-                        pass
-                    print(f"⚠️ 单话题评论获取触发平台限流: {e}")
+                    partial_comments, saved, pending_saved = _persist_rate_limited_comments(
+                        crawler.db, tid_int, comments_count, e
+                    )
+                    comments_fetched = saved
+                    remaining = max(1, math.ceil(float(e.remaining_seconds or 0)))
+                    comments_rate_limit_note = _partial_comment_rate_limit_note(
+                        partial_comments, saved, pending_saved, remaining
+                    )
+                    log_warning(f"单话题评论获取触发平台限流: {e}（{comments_rate_limit_note}）")
                 except Exception as e:
                     # 评论失败不影响已入库的话题，但必须留下待办并如实告知
                     comments_complete = False
@@ -1028,7 +1117,11 @@ async def fetch_single_topic(group_id: str, topic_id: str, fetch_comments: bool 
             "imported": "updated" if existed else "created",
             "comments_fetched": comments_fetched,
             "comments_complete": comments_complete,
-            "comments_rate_limited": comments_rate_limited
+            "comments_rate_limited": comments_rate_limited,
+            "message": (
+                f"评论抓取触发平台限流，{comments_rate_limit_note}"
+                if comments_rate_limited else ""
+            ),
         }
     except HTTPException:
         raise
