@@ -633,10 +633,15 @@ class ZSXQColumnsDatabase:
         if video:
             self._insert_video(topic_id, video)
         
-        # 处理评论
+        # 处理评论（含 show_comments 内嵌的 replied_comments，避免嵌套回复只留在 raw_json 里）
         comments = topic_data.get('show_comments', [])
-        for comment in comments:
+        for comment in comments or []:
+            if not isinstance(comment, dict):
+                continue
             self._insert_comment(topic_id, comment)
+            for reply in comment.get('replied_comments') or []:
+                if isinstance(reply, dict):
+                    self._insert_comment(topic_id, reply)
         
         self.conn.commit()
         return topic_id

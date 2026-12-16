@@ -1060,27 +1060,65 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         # 使用与专栏采集相同的请求头构建方式
         headers = build_stealth_headers(cookie)
 
-        # 获取完整评论（参数与官网一致）
-        comments_url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments?sort=asc&count=30&with_sticky=true"
-        log_info(f"Fetching comments from: {comments_url}")
-        resp = await async_requests_get(comments_url, headers=headers, timeout=30)
+        # 获取完整评论（参数与官网一致；分页拉取直到不足一页，避免只拿前 30 条）
+        comments_base_url = f"https://api.zsxq.com/v2/topics/{topic_id}/comments?sort=asc&count=30&with_sticky=true"
+        all_comments: List[Dict[str, Any]] = []
+        begin_time: Optional[str] = None
+        for page in range(50):
+            comments_url = comments_base_url
+            if begin_time:
+                comments_url += f"&begin_time={requests.utils.quote(begin_time, safe='')}"
+            log_info(f"Fetching comments from: {comments_url}")
+            try:
+                resp = await async_requests_get(comments_url, headers=headers, timeout=30)
+            except Exception as req_exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"获取完整评论失败（第 {page + 1} 页，已获取 {len(all_comments)} 条）: {req_exc}",
+                )
 
-        if resp.status_code != 200:
-            log_error(f"Failed to fetch comments: HTTP {resp.status_code}, response={resp.text[:500] if resp.text else 'empty'}")
-            raise HTTPException(status_code=resp.status_code, detail=f"Failed to fetch comments: HTTP {resp.status_code}")
+            if resp.status_code != 200:
+                log_error(f"Failed to fetch comments: HTTP {resp.status_code}, response={resp.text[:500] if resp.text else 'empty'}")
+                raise HTTPException(
+                    status_code=resp.status_code,
+                    detail=f"Failed to fetch comments: HTTP {resp.status_code}（第 {page + 1} 页，已获取 {len(all_comments)} 条）",
+                )
 
-        data = resp.json()
-        log_debug(f"Comments API response: succeeded={data.get('succeeded')}, resp_data keys={list(data.get('resp_data', {}).keys()) if data.get('resp_data') else 'None'}")
+            try:
+                data = resp.json()
+            except Exception as json_exc:
+                log_error(f"Failed to parse comments JSON: {json_exc}")
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"解析评论响应失败（第 {page + 1} 页，已获取 {len(all_comments)} 条）",
+                )
+            log_debug(f"Comments API response: succeeded={data.get('succeeded')}, resp_data keys={list(data.get('resp_data', {}).keys()) if data.get('resp_data') else 'None'}")
 
-        if not data.get('succeeded'):
-            # 尝试多种错误消息格式
-            resp_data = data.get('resp_data', {})
-            error_msg = resp_data.get('message') or resp_data.get('error_msg') or data.get('error_msg') or data.get('message')
-            error_code = resp_data.get('code') or resp_data.get('error_code') or data.get('code')
-            log_error(f"Comments API failed: code={error_code}, message={error_msg}, full_response={json.dumps(data, ensure_ascii=False)[:500]}")
-            raise HTTPException(status_code=400, detail=f"API error: {error_msg or 'Request failed'} (code: {error_code})")
+            if not data.get('succeeded'):
+                resp_data = data.get('resp_data', {})
+                error_msg = resp_data.get('message') or resp_data.get('error_msg') or data.get('error_msg') or data.get('message')
+                error_code = resp_data.get('code') or resp_data.get('error_code') or data.get('code')
+                log_error(f"Comments API failed: code={error_code}, message={error_msg}, full_response={json.dumps(data, ensure_ascii=False)[:500]}")
+                raise HTTPException(status_code=400, detail=f"API error: {error_msg or 'Request failed'} (code: {error_code})")
 
-        comments = data.get('resp_data', {}).get('comments', [])
+            page_comments = data.get('resp_data', {}).get('comments', []) or []
+            all_comments.extend(page_comments)
+            if len(page_comments) < 30:
+                break
+            last_time = page_comments[-1].get('create_time')
+            if not last_time:
+                break
+            try:
+                last_dt = datetime.fromisoformat(last_time.replace('+0800', '+08:00'))
+                next_begin = (last_dt + timedelta(milliseconds=1)).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + '+0800'
+            except Exception:
+                break
+            if next_begin == begin_time:
+                break
+            begin_time = next_begin
+            await asyncio.sleep(1)
+
+        comments = all_comments
 
         # 处理评论数据，包括 replied_comments
         processed_comments = []
@@ -1118,15 +1156,21 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
 
             processed_comments.append(processed)
 
-        # 持久化评论到数据库
+        # 持久化评论到数据库：写入失败必须报错，不能前端拿到评论却本地没存却返回成功
+        db = None
         try:
             db = get_columns_db(group_id)
             saved_count = db.import_comments(int(topic_id), processed_comments)
-            db.close()
             log_info(f"Saved {saved_count} comments to database for topic {topic_id}")
         except Exception as e:
             log_error(f"Failed to save comments to database: {e}")
-            # 不阻断流程，评论仍然返回给前端
+            raise HTTPException(status_code=500, detail=f"评论已获取但写入数据库失败: {e}")
+        finally:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
 
         # 计算总评论数（包括嵌套回复）
         total_count = sum(1 + len(c.get('replied_comments', [])) for c in processed_comments)
@@ -1134,7 +1178,8 @@ async def get_column_topic_full_comments(group_id: str, topic_id: str):
         return {
             'success': True,
             'comments': processed_comments,
-            'total': total_count
+            'total': total_count,
+            'complete': True
         }
 
     except HTTPException:
