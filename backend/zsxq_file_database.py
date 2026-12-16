@@ -574,12 +574,21 @@ class ZSXQFileDatabase:
             VALUES (?, ?, ?)
             ''', (topic_id, owner_id, answer.get('text', '')))
 
-    def insert_comments(self, topic_id: int, comments_data: List[Dict[str, Any]]):
-        """插入评论信息"""
-        for comment in comments_data:
-            if not comment.get('comment_id'):
+    def insert_comments(self, topic_id: int, comments_data: List[Dict[str, Any]]) -> int:
+        """插入评论信息（含 show_comments 内嵌的 replied_comments），返回实际写入条数"""
+        inserted = 0
+        # 父评论先于子回复入栈，保证顺序
+        pending: List[Dict[str, Any]] = []
+        for comment in comments_data or []:
+            pending.append(comment)
+        while pending:
+            comment = pending.pop(0)
+            if not isinstance(comment, dict) or not comment.get('comment_id'):
                 continue
-                
+            replies = comment.get('replied_comments') or []
+            if replies:
+                pending.extend([r for r in replies if isinstance(r, dict)])
+
             owner = comment.get('owner', {})
             owner_id = self.insert_user(owner)
             
@@ -595,7 +604,7 @@ class ZSXQFileDatabase:
                 comment.get('comment_id'),
                 topic_id,
                 owner_id,
-                comment.get('parent_comment_id'),
+                comment.get('parent_comment_id') or comment.get('reply_comment_id'),
                 repliee_id,
                 comment.get('text', ''),
                 comment.get('create_time'),
@@ -604,6 +613,8 @@ class ZSXQFileDatabase:
                 comment.get('replies_count', 0),
                 comment.get('sticky', False)
             ))
+            inserted += 1
+        return inserted
     
     def insert_like_emojis(self, topic_id: int, likes_detail: Dict[str, Any]):
         """插入点赞表情详情"""
@@ -778,8 +789,7 @@ class ZSXQFileDatabase:
                     # 处理评论
                     comments = topic_data.get('show_comments', [])
                     if comments:
-                        self.insert_comments(topic_id, comments)
-                        stats['comments'] += len(comments)
+                        stats['comments'] += self.insert_comments(topic_id, comments)
                     
                     # 处理点赞详情
                     likes_detail = topic_data.get('likes_detail', {})

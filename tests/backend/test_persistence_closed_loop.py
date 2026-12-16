@@ -249,7 +249,18 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
                             'text': '回答正文',
                             'files': [{'file_id': 12, 'name': 'answer.pdf'}],
                         },
-                        'show_comments': [{'comment_id': 7, 'owner': {'user_id': 103, 'name': '评论者'}, 'text': '评论'}],
+                        'show_comments': [{
+                            'comment_id': 7,
+                            'owner': {'user_id': 103, 'name': '评论者'},
+                            'text': '评论',
+                            'replied_comments': [{
+                                'comment_id': 8,
+                                'owner': {'user_id': 105, 'name': '回复者'},
+                                'repliee': {'user_id': 103, 'name': '评论者'},
+                                'text': '嵌套回复',
+                                'parent_comment_id': 7,
+                            }],
+                        }],
                         'latest_likes': [{'owner': {'user_id': 104, 'name': '点赞者'}, 'create_time': '2026-12-15T10:00:00.000+0800'}],
                     },
                 }]
@@ -267,7 +278,10 @@ class FileDatabaseQuestionAnswerTest(unittest.TestCase):
         self.assertEqual(cur.fetchone()[0], 1)
         cur.execute('SELECT file_id FROM topic_files WHERE topic_id = 22')
         self.assertEqual([r[0] for r in cur.fetchall()], [12])
-        self.assertGreaterEqual(stats['users'], 4)
+        cur.execute('SELECT text FROM comments WHERE topic_id = 22 ORDER BY comment_id')
+        self.assertEqual([r[0] for r in cur.fetchall()], ['评论', '嵌套回复'])
+        self.assertEqual(stats['comments'], 2)
+        self.assertGreaterEqual(stats['users'], 5)
         # 重复导入不产生重复问答行
         self.db.import_file_response(payload)
         cur.execute('SELECT COUNT(*) FROM questions WHERE topic_id = 22')
