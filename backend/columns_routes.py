@@ -998,6 +998,7 @@ async def _download_column_file(group_id: str, file_id: int, file_name: str, fil
                 log_error(error_msg)
                 raise Exception(f"获取下载链接失败: {error_message} (code={error_code})")
         else:
+            rate_limit_guard.mark_success()
             real_url = data.get('resp_data', {}).get('download_url')
             break
     

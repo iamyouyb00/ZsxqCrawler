@@ -407,6 +407,7 @@ class ZSXQInteractiveCrawler:
                 if response.status_code == 200:
                     data = response.json()
                     if data.get('succeeded'):
+                        rate_limit_guard.mark_success()
                         if retry > 0:
                             self.log(f"✅ 评论API重试成功 (第{retry+1}次尝试)")
                         return data
@@ -636,6 +637,7 @@ class ZSXQInteractiveCrawler:
 
                         data = response.json()
                         if data.get('succeeded'):
+                            rate_limit_guard.mark_success()
                             topics = data.get('resp_data', {}).get('topics', [])
                             if retry > 0:
                                 self.log(f"   ✅ 全局重试成功: 第{retry+1}次尝试获取到 {len(topics)} 个话题")

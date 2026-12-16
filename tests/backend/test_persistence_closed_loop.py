@@ -1094,3 +1094,55 @@ class ColumnsFileRateLimitTest(unittest.TestCase):
             note.assert_called_once_with('columns_file')
         finally:
             tmp.cleanup()
+
+
+@unittest.skipIf(ZSXQInteractiveCrawler is None, '缺少 loguru 等运行依赖')
+class CrawlerRateLimitSuccessTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.crawler = ZSXQInteractiveCrawler(
+            cookie='test-cookie',
+            group_id='999',
+            db_path=os.path.join(self.tmp.name, 'topics.db'),
+            log_callback=lambda message: None,
+        )
+
+    def tearDown(self):
+        self.crawler.db.conn.close()
+        self.tmp.cleanup()
+
+    def test_comments_api_success_marks_success(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        class FakeResp:
+            status_code = 200
+
+            def json(self):
+                return {'succeeded': True, 'resp_data': {'comments': []}}
+
+        self.crawler.get_stealth_headers = lambda: {}
+        self.crawler.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+        with mock.patch.object(crawler_mod.rate_limit_guard, 'mark_success') as mark:
+            result = self.crawler.fetch_comments_safe(123, count=30)
+        self.assertTrue(result['succeeded'])
+        mark.assert_called_once_with()
+
+    def test_topics_api_success_marks_success(self):
+        from unittest import mock
+        import backend.zsxq_interactive_crawler as crawler_mod
+
+        class FakeResp:
+            status_code = 200
+            content = b'{}'
+
+            def json(self):
+                return {'succeeded': True, 'resp_data': {'topics': []}}
+
+        self.crawler.get_stealth_headers = lambda: {}
+        self.crawler.smart_delay = lambda *args, **kwargs: None
+        self.crawler.session = mock.Mock(get=mock.Mock(return_value=FakeResp()))
+        with mock.patch.object(crawler_mod.rate_limit_guard, 'mark_success') as mark:
+            result = self.crawler.fetch_topics_safe(scope='all', count=20)
+        self.assertTrue(result['succeeded'])
+        mark.assert_called_once_with()

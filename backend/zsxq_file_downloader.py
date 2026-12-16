@@ -599,6 +599,7 @@ class ZSXQFileDownloader:
                             print(f"   📋 响应内容: {json.dumps(data, ensure_ascii=False, indent=2)}")
 
                         if data.get('succeeded'):
+                            rate_limit_guard.mark_success()
                             files = data.get('resp_data', {}).get('files', [])
                             if attempt > 0:
                                 print(f"   ✅ 重试成功！第{attempt}次重试获取到文件列表")
@@ -693,6 +694,7 @@ class ZSXQFileDownloader:
                             print(f"   📋 响应内容: {json.dumps(data, ensure_ascii=False, indent=2)}")
 
                         if data.get('succeeded'):
+                            rate_limit_guard.mark_success()
                             download_url = data.get('resp_data', {}).get('download_url')
                             if download_url:
                                 if attempt > 0:
