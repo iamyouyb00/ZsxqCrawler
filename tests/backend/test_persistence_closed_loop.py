@@ -499,5 +499,33 @@ class TopicDatabaseNestedCommentsTest(unittest.TestCase):
             )
 
 
+class TopicSearchRemoveTest(unittest.TestCase):
+    def test_remove_topic_drops_fts_row(self):
+        from backend import topic_search
+
+        tmp = tempfile.TemporaryDirectory()
+        db = ZSXQDatabase(os.path.join(tmp.name, 'topics.db'))
+        try:
+            db.cursor.execute(
+                "INSERT INTO topics (topic_id, group_id, type, title, create_time) "
+                "VALUES (?, ?, 'talk', '测试', '2026-12-15T10:00:00.000+0800')",
+                (TOPIC_ID, 999),
+            )
+            db.cursor.execute(
+                "INSERT INTO talks (topic_id, owner_user_id, text) VALUES (?, 1, '评论增长测试')",
+                (TOPIC_ID,),
+            )
+            db.conn.commit()
+            self.assertTrue(topic_search.index_topic(db.conn, TOPIC_ID))
+            db.conn.commit()
+            self.assertEqual(topic_search.search_topic_ids(db.conn, '增长'), [str(TOPIC_ID)])
+            self.assertTrue(topic_search.remove_topic(db.conn, TOPIC_ID))
+            db.conn.commit()
+            self.assertEqual(topic_search.search_topic_ids(db.conn, '增长'), [])
+        finally:
+            db.conn.close()
+            tmp.cleanup()
+
+
 if __name__ == '__main__':
     unittest.main()

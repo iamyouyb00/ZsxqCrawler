@@ -30,7 +30,8 @@
   - 专栏库评论图片落库：`_insert_comment` 把 `comment.images` 写入 `images`（`owner_type=comment`、`comment_id` 关联评论），补上 `get_topic_comments` 按 `comment_id` 查图却从未写入的缺口。
 - 文件库评论图片落库：`images` 表新增并迁移 `comment_id` 列，`insert_comments` 展开评论时写入 `comment.images`；`get_database_stats` 补上 `questions`/`answers` 计数（旧库启动时自动补列；升级后新导入/重导的评论图片会写入，历史评论图片仍只存在 raw_json 中，需重导补齐）。
   - 话题库 `_import_comments` 自身同步写入评论作者/被回复人到 `users`：轻量同步 `sync_existing_topic`、刷新等入口不会先跑 `_import_all_users`，此前新评论作者会缺失用户名。
-  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（11 项）。
+  - 删除单个话题时同步清理 `comment_fetch_pending` 待办与 FTS 搜索索引（新增 `topic_search.remove_topic`），避免已删话题残留索引/待办。
+  - 新增回归 `tests/backend/test_persistence_closed_loop.py`（12 项）。
 - **收藏策略调整（同步只增不减 + 桌面端可取消收藏）**：`replace_platform_favorites()` 改为永不删除，
   之前从网页同步的收藏即使网页端取消收藏、原帖被删除或收藏被清空，本地继续保留；同步只做增量
   upsert（`removed` 恒 0，`complete/guarded` 仅保留兼容）。桌面端星标按钮对「本地收藏 ∪ 平台收藏」

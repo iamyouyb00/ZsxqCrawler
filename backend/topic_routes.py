@@ -876,7 +876,8 @@ def delete_single_topic(topic_id: str, group_id: str):
             'talks',
             'topic_files',
             'topic_tags',
-            'topic_favorites'
+            'topic_favorites',
+            'comment_fetch_pending'
         ]
 
         for table in tables_to_clean:
@@ -884,6 +885,7 @@ def delete_single_topic(topic_id: str, group_id: str):
 
         # 最后删除话题本身（限定群组）
         crawler.db.cursor.execute('DELETE FROM topics WHERE topic_id = ? AND group_id = ?', (topic_id, group_id))
+        topic_search.remove_topic(crawler.db.conn, topic_id)
 
         deleted = crawler.db.cursor.rowcount
         crawler.db.conn.commit()

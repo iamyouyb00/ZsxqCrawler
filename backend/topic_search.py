@@ -143,6 +143,17 @@ def index_topic(conn: sqlite3.Connection, topic_id: Any) -> bool:
         return False
 
 
+def remove_topic(conn: sqlite3.Connection, topic_id: Any) -> bool:
+    """删除单条话题索引（话题被删除时调用）；调用方负责事务与提交。"""
+    try:
+        if not table_exists(conn):
+            return False
+        conn.execute(f"DELETE FROM {FTS_TABLE} WHERE rowid = ?", (topic_id,))
+        return True
+    except sqlite3.Error:
+        return False
+
+
 def match_condition(text: Optional[str], alias: str = "t") -> Optional[Tuple[str, List[Any]]]:
     """返回可直接拼进 WHERE 的条件与参数；不可用时返回 None（走 LIKE）。"""
     expression = build_match(text)
